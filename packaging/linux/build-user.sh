@@ -29,6 +29,7 @@ else
     $SRC_DIR/src/wsm-runtime/src/shell_integration_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/provisioner_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/smbios.cpp \
+    $SRC_DIR/src/wsm-runtime/src/disk_import.cpp \
     $SRC_DIR/src/wsm-runtime/src/webdav_server_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/updater_linux.cpp"
   # shellcheck disable=SC2086

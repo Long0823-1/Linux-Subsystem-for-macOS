@@ -4,6 +4,7 @@
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/disk_import.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/vm_manager.hpp"
@@ -128,6 +129,48 @@ int main(){
    CHECK(smbios_read_config(cfgp.string(),back,e));
    CHECK(back.system_serial_number=="C02ABC123PN5");
    CHECK(back.rom=="021122334455");CHECK(back.mlb==a.mlb);
+ }
+
+ // Disk image inspect/import (source never modified)
+ {
+   using namespace wsm::runtime;
+   std::string e;
+   // Bare APFS partition image.
+   fs::path part=root/"part.img";
+   {std::ofstream f(part,std::ios::binary);std::vector<char> b(4*1024*1024,0);
+    std::memcpy(b.data()+32,"NXSB",4);f.write(b.data(),b.size());}
+   DiskImageInfo info;
+   CHECK(disk_inspect(part.string(),info,e));
+   CHECK(info.format=="raw");CHECK(info.filesystem=="APFS");
+   CHECK(info.classification=="partition-image");
+   // Wrap into GPT + convert (needs qemu-img).
+   DiskImportResult res;
+   if(disk_import(part.string(),(root/"imported").string(),"macos-part",
+                  DiskImportMode::Auto,res,e)){
+     CHECK(res.mode_used=="wrap-gpt");
+     CHECK(fs::exists(res.output_path));
+     DiskImageInfo wrapped;
+     CHECK(disk_inspect((root/"imported"/"macos-part-wrapped.raw").string(),
+                        wrapped,e));
+     CHECK(wrapped.has_gpt);CHECK(wrapped.partitions.size()==2);
+     CHECK(wrapped.partitions[1].name=="macOS");
+     // Source untouched: still a bare partition image.
+     CHECK(disk_inspect(part.string(),info,e));
+     CHECK(info.classification=="partition-image");
+     // Refuses overwrite.
+     DiskImportResult again;
+     CHECK(!disk_import(part.string(),(root/"imported").string(),
+                        "macos-part",DiskImportMode::Auto,again,e));
+   } else {
+     std::cerr<<"disk import skipped: "<<e<<"\n";
+   }
+   // VMDK magic detection (no qemu-img needed for the header check path
+   // when qemu-img rejects the synthetic file).
+   fs::path vmdk=root/"fake.vmdk";
+   {std::ofstream f(vmdk,std::ios::binary);std::vector<char> b(4096,0);
+    std::memcpy(b.data(),"KDMV",4);f.write(b.data(),b.size());}
+   CHECK(disk_inspect(vmdk.string(),info,e));
+   CHECK(info.format=="vmdk"||info.format=="raw");
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

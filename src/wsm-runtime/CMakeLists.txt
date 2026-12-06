@@ -84,6 +84,7 @@ add_library(wsm-appman STATIC
     src/shell_integration_linux.cpp
     src/provisioner_linux.cpp
     src/smbios.cpp
+    src/disk_import.cpp
     src/webdav_server_linux.cpp
     src/updater_linux.cpp
 )

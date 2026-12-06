@@ -8,6 +8,7 @@
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/disk_import.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/version.hpp"
@@ -83,6 +84,7 @@ std::string vm_state_name(wsm::core::VmState s){
 }
 struct Settings{
  uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
+ std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
 };
 struct InstallJob{
  std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
@@ -106,12 +108,14 @@ struct Daemon{
    while(std::getline(f,line)){auto eq=line.find('=');if(eq==std::string::npos)continue;std::string k=line.substr(0,eq),v=line.substr(eq+1);
      try{if(k=="cpus")settings.cpus=std::stoul(v);else if(k=="ram_mb")settings.ram_mb=std::stoul(v);
      else if(k=="ui_scale")settings.ui_scale=v;else if(k=="idle_shutdown")settings.idle_shutdown=(v=="on");
-     else if(k=="auto_start")settings.auto_start=(v=="on");}catch(...){}}
+     else if(k=="auto_start")settings.auto_start=(v=="on");
+     else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;}catch(...){}}
  }
  void save_settings(){
    std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(config_dir()/"linux-settings.txt",std::ios::trunc);
    f<<"cpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
-    <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")<<"\n";
+    <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
+    <<"\ndisplay_mode="<<settings.display_mode<<"\n";
  }
  void build_cfg(){
    cfg=wsm::core::VmConfig{};cfg.vcpus=settings.cpus;cfg.ram_mb=settings.ram_mb;
@@ -306,7 +310,18 @@ struct Daemon{
    if(path=="/api/vm/cmdline"){type="text/plain; charset=utf-8";build_cfg();return vm.build_qemu_command(cfg);}
    if(method=="POST"&&path=="/api/vm/start"){
      std::string resp;if(vm.send_qmp_command("{\"execute\":\"cont\"}",resp))return ok_json(true);
-     build_cfg();std::string err;if(vm.start(cfg,err))return ok_json(true);code=409;return err_json(err);
+     build_cfg();
+     // reims-ctl VM present: desktop mode opens the full macOS desktop
+     // window; window mode starts headless and apps appear rootless via
+     // the guest bridge/compositor.
+     if(fs::exists(cfg.system_disk)&&fs::exists(cfg.opencore_disk)){
+       std::string out;std::string args="start wsm-default";
+       if(settings.display_mode=="window")args+=" --headless";
+       int rc=provisioner.reims(args,&out);
+       if(rc==0)return ok_json(true,",\"display_mode\":\""+settings.display_mode+"\"");
+       if(rc!=127){code=409;return err_json("reims-ctl start failed: "+out);}
+     }
+     std::string err;if(vm.start(cfg,err))return ok_json(true);code=409;return err_json(err);
    }
    if(method=="POST"&&path=="/api/vm/sleep"){
      std::string resp;bool ok=vm.send_qmp_command("{\"execute\":\"stop\"}",resp);
@@ -373,6 +388,17 @@ struct Daemon{
      std::ostringstream o;o<<"{\"cpus\":"<<settings.cpus<<",\"memory_mib\":"<<settings.ram_mb
        <<",\"host_cpus\":"<<host.logical_cpus<<",\"host_mib\":"<<host.total_ram_bytes/1048576
        <<",\"max_cpus\":"<<host.logical_cpus<<",\"max_mib\":"<<host.total_ram_bytes/1048576<<"}";return o.str();
+   }
+   if(path=="/api/settings/display-mode"){
+     if(method=="POST"){
+       std::string mode=body;
+       while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
+       if(mode!="window"&&mode!="desktop"){code=400;return err_json("display mode must be window or desktop");}
+       settings.display_mode=mode;save_settings();
+       bool running=vm.status().pid!=0;
+       return ok_json(true,",\"display_mode\":\""+mode+"\",\"applies\":\""+(running?"next-start":"immediately")+"\"");
+     }
+     return "{\"display_mode\":\""+settings.display_mode+"\",\"modes\":[\"window\",\"desktop\"]}";
    }
    if(path=="/api/settings/ui-scale"){
      if(method=="POST"){settings.ui_scale=body.empty()?"auto":body;save_settings();
@@ -499,6 +525,25 @@ struct Daemon{
      std::string out;int rc=provisioner.reims(args,&out);
      if(rc==127){code=409;return err_json("reims-ctl is not installed; run packaging/linux/install-reims.sh");}
      return std::string("{\"ok\":")+(rc==0?"true":"false")+",\"exit_code\":"+std::to_string(rc)+",\"output\":\""+esc(out)+"\"}";
+   }
+
+   if(path=="/api/disk/inspect"){
+     wsm::runtime::DiskImageInfo info;std::string err;
+     if(!wsm::runtime::disk_inspect(query_get(query,"path"),info,err)){code=404;return err_json(err);}
+     return wsm::runtime::disk_info_json(info);
+   }
+   if(method=="POST"&&path=="/api/disk/import"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     std::string dest=kv.count("dest")?kv["dest"]:root+"/runtime/reims-ctl/vms/wsm-default/imported";
+     std::string name=kv.count("name")?kv["name"]:"imported";
+     auto mode=wsm::runtime::DiskImportMode::Auto;
+     if(kv["mode"]=="system")mode=wsm::runtime::DiskImportMode::System;
+     else if(kv["mode"]=="data")mode=wsm::runtime::DiskImportMode::Data;
+     else if(kv["mode"]=="wrap-gpt")mode=wsm::runtime::DiskImportMode::WrapGpt;
+     wsm::runtime::DiskImportResult res;std::string err;
+     if(!wsm::runtime::disk_import(kv["path"],dest,name,mode,res,err)){code=409;return err_json(err);}
+     return "{\"ok\":true,\"mode\":\""+res.mode_used+"\",\"output\":\""+esc(res.output_path)+"\",\"note\":\""+esc(res.note)+"\",\"info\":"+wsm::runtime::disk_info_json(res.info)+"}";
    }
    if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
    code=404;return err_json("unknown route: "+method+" "+path);

@@ -6,6 +6,7 @@
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/disk_import.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/version.hpp"
 #include "wsm/vm_manager.hpp"
@@ -80,7 +81,10 @@ void usage(){
   <<"  wsm smbios generate [--model iMac20,1] [--seed N]\n"
   <<"  wsm smbios show <config.plist>\n"
   <<"  wsm smbios set <config.plist> [--product X] [--serial X] [--mlb X] [--uuid X] [--rom HEX] [--board-product X]\n"
-  <<"  wsm smbios apply <config.plist> --model iMac20,1 [--seed N]  Generate + apply (backup kept)\n";
+  <<"  wsm smbios apply <config.plist> --model iMac20,1 [--seed N]  Generate + apply (backup kept)\n"
+  <<"  wsm disk inspect <image>  Detect format/partition table/filesystem\n"
+  <<"  wsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR]\n"
+  <<"  wsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n";
 }
 int manager(bool setup){
  if(!ensure_daemon()){std::cerr<<"wsmd could not be started\n";return 1;}
@@ -193,6 +197,11 @@ int main(int argc,char** argv){
    if(ctl.empty())ctl="reims-ctl";
    ::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);
    ::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
+   if(const char*home=std::getenv("HOME");home&&*home){
+     std::string deps=std::string(home)+"/.local/opt/reims-deps/usr/lib";
+     if(::access(deps.c_str(),F_OK)==0){
+       const char*old=std::getenv("LD_LIBRARY_PATH");
+       ::setenv("LD_LIBRARY_PATH",(deps+(old&&*old?":"+std::string(old):"")).c_str(),1);}}
    std::vector<std::string> a={ctl};
    if(argc<3)a.push_back("doctor");
    for(int i=2;i<argc;++i)a.emplace_back(argv[i]);
@@ -245,6 +254,53 @@ int main(int argc,char** argv){
      std::cout<<smbios_to_json(back)<<"\nBackup: "<<backup<<"\n";return 0;
    }
    std::cerr<<"usage: wsm smbios models|generate|show|set|apply ...\n";return 2;
+ }
+
+ if(cmd=="disk"){
+   using namespace wsm::runtime;
+   std::string sub=argc>=3?argv[2]:"";
+   if(sub=="inspect"&&argc>=4){
+     DiskImageInfo info;std::string err;
+     if(!disk_inspect(argv[3],info,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<disk_info_json(info)<<"\n";return 0;
+   }
+   if(sub=="import"&&argc>=4){
+     auto opt=[&](const char* n)->std::string{
+       for(int i=4;i+1<argc;++i)if(std::string(argv[i])==n)return argv[i+1];
+       return {};};
+     std::string root=wsm::core::resolve_wsm_root();
+     std::string dest=opt("--dest");
+     if(dest.empty())dest=root+"/runtime/reims-ctl/vms/wsm-default/imported";
+     std::string name=opt("--name");if(name.empty())name="imported";
+     std::string mode_s=opt("--mode");
+     DiskImportMode mode=DiskImportMode::Auto;
+     if(mode_s=="system")mode=DiskImportMode::System;
+     else if(mode_s=="data")mode=DiskImportMode::Data;
+     else if(mode_s=="wrap-gpt")mode=DiskImportMode::WrapGpt;
+     else if(!mode_s.empty()&&mode_s!="auto"){
+       std::cerr<<"Error: --mode must be auto|system|data|wrap-gpt\n";return 2;}
+     DiskImportResult res;std::string err;
+     if(!disk_import(argv[3],dest,name,mode,res,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<disk_info_json(res.info)<<"\n";
+     std::cout<<"Imported ("<<res.mode_used<<"): "<<res.output_path<<"\n"
+              <<res.note<<"\nSource image unchanged.\n";
+     return 0;
+   }
+   std::cerr<<"usage: wsm disk inspect|import <image> ...\n";return 2;
+ }
+
+ if(cmd=="display-mode"){
+   if(!ensure_daemon()){std::cerr<<"wsmd could not be started\n";return 1;}
+   if(argc>=3){
+     std::string mode=argv[2];
+     if(mode!="window"&&mode!="desktop"){
+       std::cerr<<"Error: display mode must be window or desktop\n";return 2;}
+     std::string resp=http_request("POST","/api/settings/display-mode",mode);
+     std::cout<<resp<<"\n";
+     return resp.find("\"ok\":true")!=std::string::npos?0:1;
+   }
+   std::cout<<http_request("GET","/api/settings/display-mode")<<"\n";return 0;
  }
  usage();return cmd=="--help"||cmd=="-h"||cmd=="help"?0:2;
 }

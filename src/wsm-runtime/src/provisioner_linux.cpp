@@ -27,6 +27,12 @@ std::string find_in_path(const char* name){
 int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
  int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
  if(pid==0){if(!root.empty()){::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);}
+   // User-local dependency extraction (no sudo) for QEMU's libraries.
+   if(const char* home=std::getenv("HOME");home&&*home){
+     std::string deps=std::string(home)+"/.local/opt/reims-deps/usr/lib";
+     if(::access(deps.c_str(),F_OK)==0){
+       const char* old=std::getenv("LD_LIBRARY_PATH");
+       ::setenv("LD_LIBRARY_PATH",(deps+(old&&*old?":"+std::string(old):"")).c_str(),1);}}
    ::dup2(pipefd[1],STDOUT_FILENO);::dup2(pipefd[1],STDERR_FILENO);int dn=::open("/dev/null",O_RDONLY);if(dn>=0)::dup2(dn,STDIN_FILENO);::close(pipefd[0]);::close(pipefd[1]);
    std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);}
  ::close(pipefd[1]);char buf[4096];ssize_t n;out.clear();while((n=::read(pipefd[0],buf,sizeof(buf)))>0){out.append(buf,static_cast<size_t>(n));if(out.size()>262144)out.erase(0,out.size()-262144);}

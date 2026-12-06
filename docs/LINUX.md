@@ -130,3 +130,47 @@ Daemon: `GET /api/smbios/models`, `GET /api/smbios/generate?model=iMac20,1`,
 `path`, `model`, `seed`, `product`, `serial`, `mlb`, `uuid`, `rom`,
 `board_product`). Generated serials/MLBs are format-consistent for the
 model, not Apple-registered identifiers.
+
+## Importing existing disk images
+
+Hackintosh-era images import without modifying the source: format,
+capacity and partition table are inspected read-only, then the image is
+copy-converted to qcow2 with `qemu-img convert`.
+
+```sh
+wsm disk inspect /path/to/macos.vmdk
+wsm disk import  /path/to/macos.vmdk --name system
+wsm disk import  /path/to/partition.img --mode wrap-gpt
+wsm disk import  /path/to/data.vdi --mode data
+```
+
+Supported: raw/img (including bare partition images), VMDK, VDI, qcow2,
+VHD/VHDX and anything else `qemu-img` reads. A bare partition image
+(APFS/HFS+/FAT/... with no GPT/MBR) is not bootable alone: `--mode auto`
+wraps it into a GPT disk (512 MiB ESP + the partition; the ESP is
+unformatted because OpenCore boots from WSM's `opencore.qcow2`), or use
+`--mode data` to attach it as a data disk. Output goes to
+`runtime/reims-ctl/vms/wsm-default/imported/<name>.qcow2` by default and
+existing outputs are never overwritten. Daemon:
+`GET /api/disk/inspect?path=...`, `POST /api/disk/import` (key=value
+lines: `path`, `name`, `mode`, `dest`).
+
+## Display modes
+
+Like Parallels' Coherence vs full-screen desktop:
+
+- `window` mode: macOS apps appear as individual rootless windows on the
+  Linux desktop (guest bridge + X11/Xwayland compositor); the VM starts
+  headless (`reims-ctl start --headless`).
+- `desktop` mode: the whole macOS desktop in one window
+  (`reims-ctl start` with its display window).
+
+```sh
+wsm display-mode            # show current mode
+wsm display-mode desktop    # or: window
+```
+
+The mode is saved in `runtime/config/linux-settings.txt`
+(`display_mode=`) and exposed at `GET/POST /api/settings/display-mode`.
+Switching while the VM runs applies at the next VM start (reported as
+`"applies":"next-start"`); otherwise it applies immediately.
