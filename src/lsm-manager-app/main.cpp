@@ -79,6 +79,13 @@ public:
     explicit LsmWebEnginePage(QObject* parent = nullptr)
         : QWebEnginePage(parent) {}
 
+    // Verification only (--picker-test-select=<path>): after the native
+    // dialog maps, select that path and accept it, exercising the exact
+    // selectedFiles()-after-exec() path a user selection takes.
+    void set_picker_test_select(const QString& path) {
+        picker_test_select_ = path;
+    }
+
     void pick_path(const QString& kind, const QString& token,
                    const QString& title, const QString& filter,
                    const QString& start) {
@@ -120,7 +127,10 @@ public:
         dialog_ = dialog;
         dialog_token_ = token;
         dialog_kind_ = kind;
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        // Do not set WA_DeleteOnClose: exec() returns after the dialog
+        // closes, and selectedFiles() below would then read a deleted
+        // dialog (the folder-selection crash). We deleteLater() ourselves
+        // once the result has been captured.
         dialog->resize(1000, 700);
         dialog->setWindowModality(Qt::WindowModal);
         dialog->setFileMode(kind == "directory" ? QFileDialog::Directory
@@ -134,6 +144,17 @@ public:
         dialog->show();
         dialog->raise();
         dialog->activateWindow();
+        if (!picker_test_select_.isEmpty()) {
+            QString select = picker_test_select_;
+            QTimer::singleShot(1500, dialog, [dialog, select] {
+                if (QFileInfo(select).isDir()) dialog->setDirectory(select);
+                else dialog->selectFile(select);
+                // QFileDialog::accept() is protected; invoke it through
+                // the meta-object so its validation still runs.
+                QMetaObject::invokeMethod(dialog, "accept",
+                                          Qt::DirectConnection);
+            });
+        }
         int result = dialog->exec();
         QString path;
         if (result == QDialog::Accepted && !dialog->selectedFiles().isEmpty())
@@ -215,6 +236,7 @@ private:
     QFileDialog* dialog_ = nullptr;
     QString dialog_token_;
     QString dialog_kind_;
+    QString picker_test_select_;
 };
 
 class LsmDialogSchemeHandler : public QWebEngineUrlSchemeHandler {
@@ -255,7 +277,7 @@ private:
 int main(int argc, char** argv) {
     bool smoke = false, setup = false, setup_account = false, vm_settings = false;
     bool setup_review = false, setup_import = false;
-    QString screenshot_path, dialog_test, picker_test;
+    QString screenshot_path, dialog_test, picker_test, picker_test_select;
     for (int i = 1; i < argc; ++i) {
         QString a = argv[i];
         if (a == "--smoke") smoke = true;
@@ -267,6 +289,7 @@ int main(int argc, char** argv) {
         else if (a.startsWith("--screenshot=")) screenshot_path = a.mid(13);
         else if (a.startsWith("--dialog-test=")) dialog_test = a.mid(14);
         else if (a.startsWith("--picker-test=")) picker_test = a.mid(14);
+        else if (a.startsWith("--picker-test-select=")) picker_test_select = a.mid(21);
     }
     if (!dialog_test.isEmpty() && dialog_test != "directory" &&
         dialog_test != "file") {
@@ -319,6 +342,7 @@ int main(int argc, char** argv) {
     window.resize(win_w >= 420 ? win_w : 1180, win_h >= 480 ? win_h : 800);
     auto* view = new QWebEngineView(&window);
     auto* page = new LsmWebEnginePage(view);
+    if (!picker_test.isEmpty()) page->set_picker_test_select(picker_test_select);
     view->setPage(page);
     page->profile()->installUrlSchemeHandler(
         "lsm-dialog", new LsmDialogSchemeHandler(page, &window));
@@ -333,8 +357,11 @@ int main(int argc, char** argv) {
     window.show();
     if (!screenshot_path.isEmpty()) {
         QObject::connect(view, &QWebEngineView::loadFinished, &window,
-                         [&window, screenshot_path, dialog_test, picker_test](bool ok) {
-            QTimer::singleShot(picker_test.isEmpty() ? 2500 : 5000, &window,
+                         [&window, screenshot_path, dialog_test, picker_test,
+                          picker_test_select](bool ok) {
+            QTimer::singleShot(picker_test.isEmpty() ? 2500
+                               : picker_test_select.isEmpty() ? 5000 : 9000,
+                               &window,
                                [&window, screenshot_path, dialog_test, picker_test, ok] {
                 QPixmap shot;
                 // The picker is a separate top-level window, so a plain

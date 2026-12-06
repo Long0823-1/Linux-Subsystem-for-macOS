@@ -23,6 +23,30 @@ std::map<std::string,std::string> toml(const fs::path&p){std::map<std::string,st
 int toint(const std::map<std::string,std::string>&m,const char*k){auto i=m.find(k);if(i==m.end())return 0;try{return std::stoi(i->second);}catch(...){return 0;}}
 std::string get(const std::map<std::string,std::string>&m,const char*k,const std::string&d=""){auto i=m.find(k);return i==m.end()?d:i->second;}
 fs::path resolve_ref(const fs::path&dir,const std::string&v){if(v.empty())return {};fs::path p=expand(v);return p.is_absolute()?canon(p):canon(dir/p);}
+// A moved/renamed LSM root keeps stale absolute paths in vm.toml (for
+// example the system disk under the old root). When the recorded path no
+// longer exists, rebase the well-known suffix onto the selected root /
+// VM folder instead of reporting the disk as missing.
+fs::path rebase_missing(const fs::path&dir,const fs::path&root,const fs::path&ref){
+ std::error_code ec;if(ref.empty()||fs::exists(ref,ec))return ref;
+ std::string s=ref.string();std::vector<fs::path>cands;
+ auto suffix=[&](const char*marker)->std::string{auto i=s.find(marker);return i==std::string::npos?"":s.substr(i+1);};
+ if(auto suf=suffix("/runtime/reims-ctl/vms/");!suf.empty()){
+   cands.push_back(root/suf);
+   cands.push_back(dir.parent_path().parent_path().parent_path()/suf);
+ }
+ if(auto suf=suffix("/reims-ctl/vms/");!suf.empty())cands.push_back(root/suf);
+ if(auto suf=suffix("/vms/");!suf.empty()){
+   cands.push_back(root/"runtime"/"reims-ctl"/"vms"/suf.substr(4));
+   cands.push_back(dir.parent_path()/suf.substr(4));
+ }
+ cands.push_back(dir/ref.filename());
+ for(auto&c:cands){auto cc=canon(c);if(fs::exists(cc,ec))return cc;}
+ return ref;
+}
+fs::path resolve_ref(const fs::path&dir,const fs::path&root,const std::string&v){
+ return rebase_missing(dir,root,resolve_ref(dir,v));
+}
 bool valid_name(const std::string&s){if(s.empty()||s.size()>63||s[0]=='-'||s[0]=='.'||s.find("..")!=std::string::npos)return false;for(unsigned char c:s)if(!(isalnum(c)||c=='-'||c=='_'||c=='.'))return false;return true;}
 bool running_source(const fs::path&dir,const fs::path&disk){
  std::error_code ec;
@@ -35,15 +59,15 @@ bool skip_file(const fs::path&rel){
  auto ends=[&](const char*s){return n.size()>=strlen(s)&&n.substr(n.size()-strlen(s))==s;};
  return ends(".sock")||ends(".pid")||ends(".log")||n.rfind(".lsm-import-",0)==0;
 }
-VmImportCandidate inspect_one(const fs::path&dir){
+VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
  VmImportCandidate c;c.path=canon(dir).string();auto t=toml(dir/"vm.toml");
  c.name=get(t,"name",dir.filename().string());c.profile=get(t,"profile");c.cpus=toint(t,"cpus");c.memory_mib=toint(t,"memory_mib");c.ssh_port=toint(t,"ssh_port");
  std::istringstream ss(read_file(dir/"lsm-settings.conf"));std::string l;while(std::getline(ss,l))if(l.rfind("display_mode=",0)==0)c.display_mode=trim(l.substr(13));
- auto disk=resolve_ref(dir,get(t,"disk","disk.qcow2"));c.disk_path=disk.string();
- auto oc=resolve_ref(dir,get(t,"opencore","opencore.qcow2"));
- auto code=resolve_ref(dir,get(t,"firmware_code","OVMF_CODE.fd"));
- auto vars=resolve_ref(dir,get(t,"firmware_vars","OVMF_VARS.fd"));
- auto installer=resolve_ref(dir,get(t,"installer"));
+ auto disk=resolve_ref(dir,root,get(t,"disk","disk.qcow2"));c.disk_path=disk.string();
+ auto oc=resolve_ref(dir,root,get(t,"opencore","opencore.qcow2"));
+ auto code=resolve_ref(dir,root,get(t,"firmware_code","OVMF_CODE.fd"));
+ auto vars=resolve_ref(dir,root,get(t,"firmware_vars","OVMF_VARS.fd"));
+ auto installer=resolve_ref(dir,root,get(t,"installer"));
  c.agent_iso_mounted=!installer.empty()&&installer.filename()=="lsm-guest-agent.iso";
  std::set<std::string> counted;auto add=[&](const fs::path&p,const char*what,bool required){
    std::error_code ec;if(p.empty()||!fs::is_regular_file(p,ec)){if(required&&c.error.empty())c.error=std::string("missing ")+what+": "+p.string();return false;}
@@ -103,7 +127,7 @@ bool vm_import_inspect(const std::string&path,std::vector<VmImportCandidate>&out
  }
  if(dirs.empty()){error="No LSM/reims-ctl VM found there (expected a VM folder with vm.toml, or an LSM root containing runtime/reims-ctl/vms).";return false;}
  std::sort(dirs.begin(),dirs.end());dirs.erase(std::unique(dirs.begin(),dirs.end()),dirs.end());
- for(auto&d:dirs)out.push_back(inspect_one(d));
+ for(auto&d:dirs)out.push_back(inspect_one(d,p));
  return true;
 }
 std::string vm_import_candidates_json(const std::vector<VmImportCandidate>&cs){
@@ -148,11 +172,14 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  fs::remove_all(tmp,ec);fs::create_directories(tmp,ec);
  auto fail=[&](const std::string&e){error=e;std::error_code x;fs::remove_all(tmp,x);return false;};
  auto t=toml(src/"vm.toml");
- auto disk=resolve_ref(src,get(t,"disk","disk.qcow2"));
- auto oc=resolve_ref(src,get(t,"opencore","opencore.qcow2"));
- auto code=resolve_ref(src,get(t,"firmware_code","OVMF_CODE.fd"));
- auto vars=resolve_ref(src,get(t,"firmware_vars","OVMF_VARS.fd"));
- auto installer=resolve_ref(src,get(t,"installer"));
+ // candidate.disk_path is already rebased for a moved/renamed root.
+ auto disk=candidate.disk_path.empty()
+   ? resolve_ref(src,src,get(t,"disk","disk.qcow2"))
+   : canon(fs::path(candidate.disk_path));
+ auto oc=resolve_ref(src,src,get(t,"opencore","opencore.qcow2"));
+ auto code=resolve_ref(src,src,get(t,"firmware_code","OVMF_CODE.fd"));
+ auto vars=resolve_ref(src,src,get(t,"firmware_vars","OVMF_VARS.fd"));
+ auto installer=resolve_ref(src,src,get(t,"installer"));
  // Copy VM-folder files (configs, licenses, metadata, small extras).
  for(auto&rel:candidate.files){
    fs::path from=src/rel;

@@ -491,6 +491,24 @@ int main(){
    VmImportResult bres;
    CHECK(!vm_import_copy(bc[0],dest_root.string(),bopt,bres,e));
    CHECK(!fs::exists(dest_root/"runtime"/"reims-ctl"/"vms"/"broken-copy"));
+   // Moved/renamed LSM root: vm.toml still records the system disk under
+   // the old absolute root; inspect must rebase it onto the new root.
+   {
+     fs::path old_root=root/"moved-old";
+     fs::path vm=old_root/"runtime"/"reims-ctl"/"vms"/"gamma";
+     fs::path sibling=old_root/"runtime"/"reims-ctl"/"vms"/"gamma-disk";
+     fs::create_directories(sibling);
+     fs::path disk=sibling/"imported.qcow2";write_qcow2(disk);
+     make_vm(vm,"gamma",false);
+     {std::ofstream(vm/"vm.toml",std::ios::app)
+       <<"disk = \""<<disk.string()<<"\"\n";}
+     fs::path new_root=root/"moved-new";
+     fs::rename(old_root,new_root);
+     std::vector<VmImportCandidate> moved;
+     CHECK(vm_import_inspect(new_root.string(),moved,e));
+     CHECK(moved.size()==1);CHECK(moved[0].error.empty());
+     CHECK(moved[0].disk_path==(new_root/"runtime"/"reims-ctl"/"vms"/"gamma-disk"/"imported.qcow2").string());
+   }
    // Not a VM at all.
    std::vector<VmImportCandidate> none;
    fs::create_directories(root/"empty-dir");
