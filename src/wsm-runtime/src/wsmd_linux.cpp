@@ -383,6 +383,7 @@ struct Daemon{
      if(method=="POST"){
        std::istringstream in(body);uint32_t cpus=0,ram=0;if(!(in>>cpus>>ram)||cpus<1||ram<1024){code=400;return err_json("expected '<cpus> <memory_mib>'");}
        settings.cpus=cpus;settings.ram_mb=ram;save_settings();build_cfg();
+       {std::string o;provisioner.reims("set wsm-default --cpus "+std::to_string(cpus)+" --memory "+std::to_string(ram/1024)+"G",&o);}
        return ok_json(true,std::string(",\"restart_needed\":")+(vm.status().pid?"true":"false"));
      }
      std::ostringstream o;o<<"{\"cpus\":"<<settings.cpus<<",\"memory_mib\":"<<settings.ram_mb
@@ -544,6 +545,14 @@ struct Daemon{
      wsm::runtime::DiskImportResult res;std::string err;
      if(!wsm::runtime::disk_import(kv["path"],dest,name,mode,res,err)){code=409;return err_json(err);}
      return "{\"ok\":true,\"mode\":\""+res.mode_used+"\",\"output\":\""+esc(res.output_path)+"\",\"note\":\""+esc(res.note)+"\",\"info\":"+wsm::runtime::disk_info_json(res.info)+"}";
+   }
+   if(method=="POST"&&path=="/api/disk/resize"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     uint64_t gib=std::strtoull(kv["size_gib"].c_str(),nullptr,10);
+     std::string note,err;
+     if(!wsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
+     return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
    }
    if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
    code=404;return err_json("unknown route: "+method+" "+path);

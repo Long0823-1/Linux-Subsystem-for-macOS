@@ -479,4 +479,27 @@ bool disk_import(const std::string& path, const std::string& dest_dir,
   return true;
 }
 
+bool disk_resize(const std::string& path, uint64_t new_bytes,
+                 bool allow_shrink, std::string& note, std::string& error) {
+  DiskImageInfo info;
+  if (!disk_inspect(path, info, error)) return false;
+  if (new_bytes == 0) { error = "new size must be > 0"; return false; }
+  if (info.virtual_bytes && new_bytes < info.virtual_bytes && !allow_shrink) {
+    error = "refusing to shrink " + std::to_string(info.virtual_bytes) +
+            " -> " + std::to_string(new_bytes) +
+            " bytes without explicit confirmation (data-loss risk)";
+    return false;
+  }
+  std::string qout;
+  int rc = run_capture({"qemu-img", "resize", path, std::to_string(new_bytes)}, qout);
+  if (rc != 0) {
+    error = "qemu-img resize failed (rc=" + std::to_string(rc) + "): " + qout;
+    return false;
+  }
+  note = "image resized; inside macOS expand the APFS container "
+         "(Disk Utility, or: diskutil apfs resizeContainer disk0s2 0) "
+         "to use the new space";
+  return true;
+}
+
 }  // namespace wsm::runtime

@@ -174,3 +174,23 @@ The mode is saved in `runtime/config/linux-settings.txt`
 (`display_mode=`) and exposed at `GET/POST /api/settings/display-mode`.
 Switching while the VM runs applies at the next VM start (reported as
 `"applies":"next-start"`); otherwise it applies immediately.
+
+## Variable disk size and memory
+- Memory/CPUs: Manager settings or `POST /api/settings/resources`
+  (`"<cpus> <memory_mib>"`); saved in settings and applied to the
+  reims-ctl VM with `reims-ctl set` — effective at next start.
+- Disk: qcow2 is variable-size. Grow with
+  `wsm disk resize <image> <size-gib>` (or `POST /api/disk/resize`
+  with `path=`, `size_gib=`). Shrinking is refused unless
+  `--allow-shrink` / `allow_shrink=1` is given explicitly.
+  After growing, expand the APFS container inside macOS
+  (Disk Utility, or `diskutil apfs resizeContainer disk0s2 0`).
+
+## Unattended first install
+New installs are driven unattended as far as possible: language
+(Japanese), Disk Utility erase of the new VM disk, installer,
+and post-reboot Setup Assistant (existing `setup_assistant`
+screen recognition; unknown screens are never auto-clicked).
+The first screen the user is meant to see is the macOS
+"ようこそ" (Welcome) screen. Account name/password are
+pre-configuration and are never recorded in plain text.

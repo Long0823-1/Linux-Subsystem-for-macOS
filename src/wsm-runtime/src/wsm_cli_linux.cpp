@@ -84,6 +84,7 @@ void usage(){
   <<"  wsm smbios apply <config.plist> --model iMac20,1 [--seed N]  Generate + apply (backup kept)\n"
   <<"  wsm disk inspect <image>  Detect format/partition table/filesystem\n"
   <<"  wsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR]\n"
+  <<"  wsm disk resize <image> <size-gib> [--allow-shrink]\n"
   <<"  wsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n";
 }
 int manager(bool setup){
@@ -287,7 +288,14 @@ int main(int argc,char** argv){
               <<res.note<<"\nSource image unchanged.\n";
      return 0;
    }
-   std::cerr<<"usage: wsm disk inspect|import <image> ...\n";return 2;
+   if(sub=="resize"&&argc>=5){
+     bool allow=false;for(int i=5;i<argc;++i)if(std::string(argv[i])=="--allow-shrink")allow=true;
+     uint64_t gib=std::strtoull(argv[4],nullptr,10);
+     std::string note,err;
+     if(!disk_resize(argv[3],gib*(1ull<<30),allow,note,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<"Resized to "<<gib<<" GiB. "<<note<<"\n";return 0;
+   }
+   std::cerr<<"usage: wsm disk inspect|import|resize <image> ...\n";return 2;
  }
 
  if(cmd=="display-mode"){

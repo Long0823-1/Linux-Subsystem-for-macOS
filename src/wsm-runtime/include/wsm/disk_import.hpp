@@ -52,4 +52,11 @@ bool disk_import(const std::string& path, const std::string& dest_dir,
                  const std::string& name, DiskImportMode mode,
                  DiskImportResult& out, std::string& error);
 
+// Resize a variable-size image (qcow2 etc.) with qemu-img. Growing is
+// safe; shrinking is refused unless allow_shrink is explicitly set
+// (data-loss risk). After growing, the guest partition/APFS container
+// still has to be expanded inside macOS; the note says how.
+bool disk_resize(const std::string& path, uint64_t new_bytes,
+                 bool allow_shrink, std::string& note, std::string& error);
+
 }  // namespace wsm::runtime
