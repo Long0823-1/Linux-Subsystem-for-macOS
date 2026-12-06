@@ -1,4 +1,4 @@
-name: WSM CI
+name: LSM CI
 
 on:
   push:
@@ -11,12 +11,52 @@ permissions:
   contents: read
 
 concurrency:
-  group: wsm-ci-${{ github.workflow }}-${{ github.ref }}
+  group: lsm-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  linux:
+    name: Linux build and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Qt6 is required for the LsmManager desktop app (Widgets +
+      # WebEngineWidgets + Network); without it CMake silently skips the
+      # app, so install it explicitly and assert the binary below.
+      - name: Install build dependencies (including Qt6)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            qt6-base-dev qt6-webengine-dev
+      - name: Configure
+        run: cmake -S . -B build/ci-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build native targets
+        run: cmake --build build/ci-linux --parallel
+      - name: Verify Qt6 Manager app was built
+        run: test -x build/ci-linux/bin/LsmManager
+      - name: Run tests
+        run: ctest --test-dir build/ci-linux --output-on-failure
+      - name: Check required project notices
+        run: |
+          for file in LICENSE NOTICE SECURITY.md CONTRIBUTING.md SUPPORT.md \
+              THIRD_PARTY_NOTICES.md LICENSES/third-party/QEMU-COPYING.txt \
+              LICENSES/third-party/GPL-2.0.txt LICENSES/third-party/GPL-3.0.txt \
+              LICENSES/third-party/LGPL-3.0.txt; do
+            test -f "$file" || { echo "Missing project notice: $file"; exit 1; }
+          done
+      # These checks do not boot macOS, emulate hardware or validate real
+      # app/device behavior. Relevant changes still require manual LSM
+      # testing on Arch Linux before maintainer approval.
+  # Legacy guard only: LSM is Linux-only and ships no Windows build,
+  # installer or winget package (see README). This job merely keeps the
+  # shared upstream WIN32 code compiling; it is not a supported target.
   windows:
-    name: Windows build and headless tests
+    name: Windows compatibility build (unsupported)
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
@@ -37,7 +77,7 @@ jobs:
       - name: Build native targets
         run: cmake --build build/ci --config Release --parallel
       - name: Run headless tests
-        run: ctest --test-dir build/ci -C Release --output-on-failure -R "^(wsm_app_sync_tests|wsm_child_process_tests|wsm_qmp_input_tests|wsm_qmp_inheritance_tests|wsm_runtime_storage_tests)$"
+        run: ctest --test-dir build/ci -C Release --output-on-failure -R "^(lsm_app_sync_tests|lsm_child_process_tests|lsm_qmp_input_tests|lsm_qmp_inheritance_tests|lsm_runtime_storage_tests)$"
       - name: Check required project notices
         shell: pwsh
         run: |
@@ -45,4 +85,4 @@ jobs:
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing project notice: $file" }
           }
       # These checks do not boot macOS, emulate hardware or validate real app/device behavior.
-      # Relevant changes still require manual WSM testing before maintainer approval.
+      # Relevant changes still require manual LSM testing before maintainer approval.

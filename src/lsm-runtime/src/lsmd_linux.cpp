@@ -1,0 +1,1140 @@
+// LSM Linux daemon: Manager HTTP API + VM/QMP/guest-bridge/WebDAV ownership.
+#include "lsm/app_registry.hpp"
+#include "lsm/compositor.hpp"
+#include "lsm/guest_bridge.hpp"
+#include "lsm/host_probe.hpp"
+#include "lsm/paths.hpp"
+#include "lsm/provisioner.hpp"
+#include "lsm/fresh_install.hpp"
+#include "lsm/qmp_unix.hpp"
+#include "lsm/services.hpp"
+#include "lsm/shell_integration.hpp"
+#include "lsm/disk_import.hpp"
+#include "lsm/guest_session_policy.hpp"
+#include "lsm/guest_app_sync.hpp"
+#include "lsm/smbios.hpp"
+#include "lsm/updater.hpp"
+#include "lsm/version.hpp"
+#include "lsm/vm_manager.hpp"
+#include "lsm/webdav_server.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <netinet/in.h>
+#include <random>
+#include <set>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+namespace fs=std::filesystem;
+namespace {
+std::atomic<bool> g_stop{false};
+void on_signal(int){g_stop=true;}
+std::string esc(const std::string& s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else o+=c;}return o;}
+std::string ok_json(bool ok,const std::string& extra=""){return std::string("{\"ok\":")+(ok?"true":"false")+extra+"}";}
+std::string err_json(const std::string& e){return "{\"ok\":false,\"error\":\""+esc(e)+"\"}";}
+std::string read_file(const fs::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());}
+std::string url_decode(const std::string& s){std::string o;for(size_t i=0;i<s.size();++i){if(s[i]=='%'&&i+2<s.size()&&std::isxdigit((unsigned char)s[i+1])&&std::isxdigit((unsigned char)s[i+2])){o+=static_cast<char>(std::stoi(s.substr(i+1,2),nullptr,16));i+=2;}else if(s[i]=='+')o+=' ';else o+=s[i];}return o;}
+std::string query_get(const std::string& q,const std::string& key){
+ for(size_t s=0;s<=q.size();){auto e=q.find('&',s);std::string part=q.substr(s,e==std::string::npos?std::string::npos:e-s);auto eq=part.find('=');
+  if(eq!=std::string::npos&&part.substr(0,eq)==key)return url_decode(part.substr(eq+1));if(e==std::string::npos)break;s=e+1;}return {};
+}
+bool send_all(int s,const std::string& d){size_t o=0;while(o<d.size()){ssize_t n=::send(s,d.data()+o,d.size()-o,MSG_NOSIGNAL);if(n<=0)return false;o+=static_cast<size_t>(n);}return true;}
+std::string http_resp(int code,const std::string& body,const std::string& type="application/json; charset=utf-8"){
+ std::ostringstream o;o<<"HTTP/1.1 "<<code<<" X\r\nContent-Length: "<<body.size()<<"\r\nContent-Type: "<<type
+  <<"\r\nAccess-Control-Allow-Origin: http://127.0.0.1:"<<lsm::core::resolve_manager_port()<<"\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"<<body;return o.str();
+}
+bool has_cmd(const char* n){const char*p=std::getenv("PATH");if(!p)return false;std::string s=p;size_t b=0;while(b<=s.size()){auto e=s.find(':',b);std::string d=s.substr(b,e==std::string::npos?std::string::npos:e-b);if(d.empty())d=".";if(::access((d+"/"+n).c_str(),X_OK)==0)return true;if(e==std::string::npos)break;b=e+1;}return false;}
+int run_argv(const std::vector<std::string>& argv,std::string* out=nullptr){
+ int pipefd[2]={-1,-1};if(out&&::pipe(pipefd)!=0)return 127;
+ pid_t pid=::fork();if(pid<0)return 127;
+ if(pid==0){if(out){::dup2(pipefd[1],STDOUT_FILENO);::dup2(pipefd[1],STDERR_FILENO);::close(pipefd[0]);::close(pipefd[1]);}
+  std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);}
+ if(out){::close(pipefd[1]);char buf[4096];ssize_t n;out->clear();while((n=::read(pipefd[0],buf,sizeof(buf)))>0)out->append(buf,static_cast<size_t>(n));::close(pipefd[0]);}
+ int st=0;::waitpid(pid,&st,0);return WIFEXITED(st)?WEXITSTATUS(st):1;
+}
+void spawn_detached(const std::vector<std::string>& argv){
+ pid_t pid=::fork();if(pid!=0)return;::setsid();pid_t p2=::fork();if(p2!=0)_exit(0);
+ std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);
+}
+fs::path exe_dir(){char buf[4096]{};ssize_t n=::readlink("/proc/self/exe",buf,sizeof(buf)-1);if(n<=0)return fs::current_path();return fs::path(std::string(buf,static_cast<size_t>(n))).parent_path();}
+std::string find_ui_dir(const std::string& root){
+ std::vector<fs::path> c;
+ if(const char*e=(std::getenv("LSM_MANAGER_DIR")?std::getenv("LSM_MANAGER_DIR"):std::getenv("WSM_MANAGER_DIR"));e&&*e)c.emplace_back(e);
+ c.push_back(fs::path(root)/"ui");c.push_back(fs::path(root)/"share"/"lsm"/"manager");
+ c.push_back(exe_dir()/".."/"share"/"lsm"/"manager");c.push_back(exe_dir()/".."/".."/"src"/"lsm-manager");
+ c.push_back(fs::current_path()/"src"/"lsm-manager");c.push_back(fs::path(root)/"src"/"lsm-manager");
+ for(auto&p:c){std::error_code ec;auto n=fs::weakly_canonical(p,ec);if(fs::exists(n/"index.html"))return n.string();}
+ return (fs::path(root)/"ui").string();
+}
+std::string vm_state_name(lsm::core::VmState s){
+ using namespace lsm::core;switch(s){case VmState::NotInstalled:return "not_installed";case VmState::Stopped:return "stopped";
+ case VmState::Starting:return "starting";case VmState::Booting:return "booting";case VmState::WaitingForGuest:return "waiting_for_guest";
+ case VmState::Ready:return "ready";case VmState::Paused:return "paused";case VmState::Stopping:return "stopping";case VmState::Crashed:return "crashed";}return "stopped";
+}
+struct Settings{
+ uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
+ std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
+};
+struct InstallJob{
+ std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
+ std::vector<lsm::runtime::AppBundleInfo> apps;
+};
+struct Daemon{
+ std::string root,ui_dir;
+ lsm::core::VmManager vm;lsm::core::VmConfig cfg;
+ lsm::runtime::Provisioner provisioner;lsm::runtime::Updater updater;lsm::runtime::AppRegistry apps;
+ lsm::compositor::RootlessCompositor compositor;lsm::services::ClipboardBridge clipboard;lsm::services::WasapiAudioBridge audio;
+ lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
+ Settings settings;InstallJob install;std::atomic<int> next_job{1};
+ std::set<std::string> attached_usb;std::mutex mu;
+ std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
+ explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
+   load_settings();build_cfg();
+ }
+ fs::path config_dir()const{return fs::path(root)/"runtime"/"config";}
+ void load_settings(){
+   std::ifstream f(config_dir()/"linux-settings.txt");std::string line;
+   while(std::getline(f,line)){auto eq=line.find('=');if(eq==std::string::npos)continue;std::string k=line.substr(0,eq),v=line.substr(eq+1);
+     try{if(k=="cpus")settings.cpus=std::stoul(v);else if(k=="ram_mb")settings.ram_mb=std::stoul(v);
+     else if(k=="ui_scale")settings.ui_scale=v;else if(k=="idle_shutdown")settings.idle_shutdown=(v=="on");
+     else if(k=="auto_start")settings.auto_start=(v=="on");
+     else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;}catch(...){}}
+ }
+ void save_settings(){
+   std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(config_dir()/"linux-settings.txt",std::ios::trunc);
+   f<<"cpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
+    <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
+    <<"\ndisplay_mode="<<settings.display_mode<<"\n";
+ }
+ void build_cfg(){
+   cfg=lsm::core::VmConfig{};cfg.vcpus=settings.cpus;cfg.ram_mb=settings.ram_mb;
+   cfg.name=lsm::core::resolve_vm_name();cfg.ssh_forward_port=lsm::core::resolve_ssh_port();cfg.agent_port=lsm::core::resolve_agent_port();
+   {std::string vd=lsm::core::resolve_vm_dir(root);cfg.ovmf_code_path=vd+"/OVMF_CODE.fd";cfg.ovmf_vars_path=vd+"/OVMF_VARS.fd";
+    cfg.opencore_disk=vd+"/opencore.qcow2";cfg.system_disk=vd+"/disk.qcow2";cfg.qmp_socket=vd+"/qmp.sock";
+    cfg.qemu_binary=root+"/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
+    cfg.reims_rom_path=root+"/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
+    cfg.shared_dir=root+"/fs";cfg.log_dir=root+"/logs";}
+   auto env=[&](const char* k,std::string& dst){const char*v=std::getenv(k);if(v&&*v)dst=v;};
+   env("LSM_QEMU_BINARY",cfg.qemu_binary);env("LSM_SYSTEM_DISK",cfg.system_disk);env("LSM_OPENCORE_DISK",cfg.opencore_disk);
+   env("LSM_OVMF_CODE",cfg.ovmf_code_path);env("LSM_OVMF_VARS",cfg.ovmf_vars_path);env("LSM_QMP_SOCKET",cfg.qmp_socket);
+   env("LSM_DISPLAY",cfg.display_backend);env("LSM_AUDIO",cfg.audio_backend);
+   if(const char*v=(std::getenv("LSM_REIMS_VGPU")?std::getenv("LSM_REIMS_VGPU"):std::getenv("WSM_REIMS_VGPU")))cfg.enable_reims_vgpu=std::string(v)!="0";
+   if(const char*v=(std::getenv("LSM_HEADLESS")?std::getenv("LSM_HEADLESS"):std::getenv("WSM_HEADLESS")))cfg.headless=std::string(v)!="0";
+   // Standard QEMU from PATH when the bundled custom QEMU is absent.
+   if(!fs::exists(cfg.qemu_binary)&&has_cmd("qemu-system-x86_64"))cfg.qemu_binary="qemu-system-x86_64";
+ }
+ bool vm_exists()const{return fs::exists(cfg.system_disk);}
+ std::string webdav_token(){
+   fs::path p=config_dir()/"webdav-token.txt";std::string t=read_file(p);
+   while(!t.empty()&&(t.back()=='\n'||t.back()=='\r'||t.back()==' '))t.pop_back();
+   if(t.size()>=16)return t;
+   std::random_device rd;std::ostringstream o;for(int i=0;i<4;++i)o<<std::hex<<rd();t=o.str();
+   std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(p,std::ios::trunc);f<<t<<"\n";::chmod(p.c_str(),0600);return t;
+ }
+ void start_services(){
+   std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
+   apps.load();
+   std::string err;
+   if(std::getenv("DISPLAY")){
+     lsm::compositor::InputCallbacks cb;
+     cb.on_key=[this](const lsm::proto::InputKeyEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputKey,&e,sizeof(e));};
+     cb.on_mouse_move=[this](const lsm::proto::InputMouseMoveEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseMove,&e,sizeof(e));};
+     cb.on_mouse_button=[this](const lsm::proto::InputMouseButtonEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseButton,&e,sizeof(e));};
+     cb.on_scroll=[this](const lsm::proto::InputScrollEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputScroll,&e,sizeof(e));};
+     cb.on_window_action=[this](const lsm::proto::WindowActionEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::WindowAction,&e,sizeof(e));};
+     if(!compositor.start(cb,err))std::cerr<<"[lsmd] compositor: "<<err<<"\n";
+   }
+   clipboard.start([this](const std::string& text){bridge.send_frame(lsm::proto::Channel::Clipboard,lsm::proto::MsgType::ClipboardData,text.data(),static_cast<uint32_t>(text.size()));});
+   audio.initialize(48000,2);
+   bridge.start("127.0.0.1",cfg.agent_port);
+   webdav=std::make_unique<lsm::runtime::WebDavServer>(lsm::core::resolve_webdav_port(),webdav_token());
+   if(fs::exists(config_dir()/"share-off"))webdav->set_enabled(false);
+   if(!webdav->start(err))std::cerr<<"[lsmd] webdav: "<<err<<"\n";
+ }
+ std::string apps_json(){
+   std::lock_guard<std::mutex> lk(mu);apps.load();return apps.to_json();
+ }
+ std::string icon_png(const std::string& id){
+   lsm::runtime::AppBundleInfo info;{std::lock_guard<std::mutex> lk(mu);apps.load();if(!apps.find(id,info))return {};}
+   fs::path out=fs::path(root)/"runtime"/"apps"/"icons"/(id+".png");
+   if(!fs::exists(out)&&!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,out.string());
+   return read_file(out);
+ }
+ bool add_hostfwds(){
+   build_cfg();
+   lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
+   if(!qmp.execute("{\"execute\":\"query-status\"}",resp,1500))return false;
+   // reims-ctl only forwards SSH when configured at create/set time and has
+   // no guest-agent forward option. Add both loopback forwards to the
+   // running user-netdev through QMP; duplicates are harmless errors.
+   // Measured 2026-12-06: vm/start without this left the agent unreachable
+   // (only SSH forwarded) until a manual hostfwd_add.
+   auto hostfwd=[&](int host_port,int guest_port){
+     std::string cmd="{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+       +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}";
+     qmp.execute(cmd,resp,1500);
+   };
+   hostfwd(cfg.ssh_forward_port,22);
+   hostfwd(cfg.agent_port,4445);
+   return true;
+ }
+ bool ensure_hostfwds(int seconds=20){
+   for(int i=0;i<seconds;++i){
+     if(add_hostfwds())return true;
+     std::this_thread::sleep_for(std::chrono::seconds(1));
+   }
+   return add_hostfwds();
+ }
+ void wake_vm_best_effort(){
+   build_cfg();
+   lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
+   qmp.execute("{\"execute\":\"cont\"}",resp,1500);
+   qmp.execute("{\"execute\":\"system_wakeup\"}",resp,1500);
+   add_hostfwds();
+ }
+ bool stop_current_vm(int timeout_s=100){
+   build_cfg();
+   compositor.clear_windows();
+   bool reims_running=show_running(vm_show(cfg.name));
+   if(reims_running){
+     std::string out;
+     provisioner.reims("stop "+cfg.name,&out);
+     if(!wait_vm_stopped(cfg.name,timeout_s)){
+       provisioner.reims("stop "+cfg.name+" --force",&out);
+       if(!wait_vm_stopped(cfg.name,30))return false;
+     }
+   }
+   // QEMU started directly by this daemon (fallback path) is not known
+   // to reims-ctl; stop it through VmManager as well.
+   if(vm.status().pid!=0&&!vm.stop_graceful(15000))return false;
+   compositor.clear_windows();
+   return true;
+ }
+ bool verify_guest_session(std::string& err){
+   // A connected guest agent runs inside the logged-in Aqua session.
+   if(bridge.is_connected())return true;
+   auto hs=lsm::runtime::guest_session_host_status(root,cfg.ssh_forward_port);
+   if(!hs.ssh_target_configured){
+     err="macOS guest agent is not connected and LSM_GUEST_SSH_TARGET is not set; cannot verify a logged-in session before launch.";
+     return false;
+   }
+   std::string user;
+   if(const char*u=(std::getenv("LSM_GUEST_USER")?std::getenv("LSM_GUEST_USER"):std::getenv("WSM_GUEST_USER"));u&&*u)user=u;
+   if(!user.empty()&&!lsm::runtime::valid_guest_session_user(user)){
+     err="LSM_GUEST_USER is not a valid macOS user name.";return false;
+   }
+   std::string out;
+   int rc=run_argv(lsm::runtime::guest_session_ssh_argv(hs,"verify-session",user,false,false),&out);
+   if(rc==0)return true;
+   err="macOS is not in a logged-in Finder session, so the app was not launched. "
+       "Fresh installs configure this automatically; for an imported disk, finish login and run 'lsm guest-session enable' once. Guest check: "+out;
+   return false;
+ }
+ bool launch_app(const std::string& id,std::string& err,std::string& hint){
+   lsm::runtime::AppBundleInfo info;bool found=false;
+   {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
+   if(!found){err="App is not registered: "+id;return false;}
+   wake_vm_best_effort();
+   auto st=vm.status(bridge.is_connected());
+   if(st.pid==0&&!bridge.is_connected()&&!(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"))){
+     build_cfg();std::string start_err;
+     if(!vm.start(cfg,start_err)){err=start_err;return false;}
+     hint="macOS is starting; open the app again when it is ready.";
+     return true;
+   }
+   if(bridge.is_connected()){
+     std::string payload=info.id+"\n"+info.bundle_path;
+     if(bridge.send_frame(lsm::proto::Channel::Control,lsm::proto::MsgType::LaunchApp,payload.data(),static_cast<uint32_t>(payload.size())))return true;
+   }
+   const char* target=(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
+   if(target&&*target){
+     if(!verify_guest_session(err))return false;
+     std::vector<std::string> argv={"ssh","-o","BatchMode=yes","-o","ConnectTimeout=5","-p",std::to_string(cfg.ssh_forward_port)};
+     if(const char*key=(std::getenv("LSM_GUEST_SSH_KEY")?std::getenv("LSM_GUEST_SSH_KEY"):std::getenv("WSM_GUEST_SSH_KEY"));key&&*key){argv.push_back("-i");argv.push_back(key);}
+     argv.push_back(target);
+     std::string remote=info.bundle_path.rfind("/",0)==0?("open '"+info.bundle_path+"'"):("open -b '"+info.id+"'");
+     argv.push_back(remote);std::string out;int rc=run_argv(argv,&out);
+     if(rc==0)return true;err="Guest SSH launch failed: "+out;return false;
+   }
+   err="macOS is running but the LSM guest agent is not connected and LSM_GUEST_SSH_TARGET is not set.";
+   return false;
+ }
+ void install_async(const std::string& path,bool builtin){
+   int job=next_job++;
+   {std::lock_guard<std::mutex> lk(install.mu);install.job=job;install.running=true;install.done=false;install.ok=false;install.percent=5;
+    install.stage="Getting ready";install.file=fs::path(path).filename().string();install.error.clear();install.apps.clear();install.opens=!builtin;}
+   std::thread([this,path,builtin,job]{
+     lsm::runtime::AppBundleInfo info;std::string err;bool ok=false;
+     if(builtin){
+       info.bundle_path=path;info.name=fs::path(path).stem().string();info.id=builtin_id_for_path(path);
+       if(info.id.empty())info.id="local.builtin."+info.name;
+       {std::lock_guard<std::mutex> lk(mu);apps.load();apps.upsert(info);ok=apps.save();}
+       if(!ok)err="could not save app registry";
+     }else{
+       {std::lock_guard<std::mutex> lk(install.mu);install.percent=35;install.stage="Installing";}
+       {std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.register_app(path,info,err);}
+     }
+     if(ok){
+       std::string icon=(fs::path(root)/"runtime"/"apps"/"icons"/(info.id+".png")).string();
+       if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
+       std::string out;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,icon,out);
+     }
+     std::lock_guard<std::mutex> lk(install.mu);
+     if(install.job==job){install.running=false;install.done=true;install.ok=ok;install.percent=100;install.stage=ok?"Done":"Failed";install.error=err;if(ok)install.apps={info};}
+   }).detach();
+ }
+ std::string builtin_id_for_path(const std::string& path){
+   std::string js=read_file(fs::path(ui_dir)/"app.js");
+   auto p=js.find("path: \""+path+"\"");if(p==std::string::npos)return {};
+   auto begin=js.rfind("{ id: \"",p);if(begin==std::string::npos)return {};
+   begin+=7;auto end=js.find('"',begin);return end==std::string::npos?"":js.substr(begin,end-begin);
+ }
+ std::string install_status_json(){
+   std::lock_guard<std::mutex> lk(install.mu);std::ostringstream o;
+   o<<"{\"job\":"<<install.job<<",\"running\":"<<(install.running?"true":"false")<<",\"done\":"<<(install.done?"true":"false")
+    <<",\"ok\":"<<(install.ok?"true":"false")<<",\"opens\":"<<(install.opens?"true":"false")<<",\"percent\":"<<install.percent
+    <<",\"stage\":\""<<esc(install.stage)<<"\",\"file\":\""<<esc(install.file)<<"\",\"error\":\""<<esc(install.error)<<"\",\"apps\":[";
+   for(size_t i=0;i<install.apps.size();++i){if(i)o<<',';o<<"{\"id\":\""<<esc(install.apps[i].id)<<"\",\"name\":\""<<esc(install.apps[i].name)<<"\"}";}
+   o<<"]}";return o.str();
+ }
+ std::string pick_path(bool directory){
+   std::string out;
+   if(has_cmd("zenity")){
+     std::vector<std::string> a={"zenity","--file-selection",directory?"--directory":"--title=Choose a Mac app"};
+     if(run_argv(a,&out)==0){while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'))out.pop_back();return out;}
+   }
+   if(has_cmd("kdialog")){
+     std::vector<std::string> a={"kdialog",directory?"--getexistingdirectory":"--getopenfilename",core_home()};
+     if(run_argv(a,&out)==0){while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'))out.pop_back();return out;}
+   }
+   return {};
+ }
+ static std::string core_home(){return lsm::core::linux_home_dir();}
+ std::string diagnostics(){
+   std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);
+   auto now=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+   fs::path out=fs::path(root)/"logs"/("diagnostics-"+std::to_string(now)+".txt");
+   std::ofstream f(out);auto host=lsm::core::probe_host_system(root);auto st=vm.status(bridge.is_connected());
+   f<<"LSM Linux diagnostics\nversion="<<lsm::kLsmVersion<<"\nroot="<<root<<"\nui_dir="<<ui_dir<<"\n"
+    <<lsm::core::host_report_to_json(host)<<"\nvm_state="<<vm_state_name(st.state)<<"\nvm_pid="<<st.pid
+    <<"\nqmp_reachable="<<st.qmp_reachable<<"\nguest_connected="<<bridge.is_connected()
+    <<"\nprovision="<<provisioner.to_json()<<"\nqemu_cmdline="<<vm.build_qemu_command(cfg)
+    <<"\nqemu_log_tail:\n"<<vm.read_qemu_log_tail(50)<<"\n";
+   return out.string();
+ }
+ static bool valid_vm_name(const std::string& s){
+   if(s.empty()||s.size()>63||s.front()=='-'||s.front()=='.'||s.find("..")!=std::string::npos)return false;
+   for(unsigned char c:s)if(!(std::isalnum(c)||c=='-'||c=='_'||c=='.'))return false;
+   return true;
+ }
+ fs::path vm_dir_for(const std::string& name)const{
+   return fs::path(root)/"runtime"/"reims-ctl"/"vms"/name;
+ }
+ std::map<std::string,std::string> parse_kv(const std::string& body)const{
+   std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+   while(std::getline(is,line)){
+     if(!line.empty()&&line.back()=='\r')line.pop_back();
+     auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);
+   }
+   return kv;
+ }
+ static bool parse_ll(const std::string& s,long long& out){
+   try{size_t used=0;out=std::stoll(s,&used);return used==s.size();}catch(...){return false;}
+ }
+ std::string vm_display_mode(const std::string& name,bool current,bool headless)const{
+   if(current)return settings.display_mode;
+   std::string saved=read_file(vm_dir_for(name)/"lsm-settings.conf");
+   std::istringstream is(saved);std::string line;
+   while(std::getline(is,line)){
+     if(line.rfind("display_mode=",0)==0){
+       std::string mode=line.substr(13);
+       if(mode=="window"||mode=="desktop")return mode;
+     }
+   }
+   return headless?"window":"desktop";
+ }
+ bool save_vm_display_mode(const std::string& name,const std::string& mode){
+   std::error_code ec;fs::create_directories(vm_dir_for(name),ec);
+   std::ofstream f(vm_dir_for(name)/"lsm-settings.conf",std::ios::trunc);
+   if(!f)return false;
+   f<<"display_mode="<<mode<<"\n";
+   return static_cast<bool>(f);
+ }
+ bool wait_vm_stopped(const std::string& name,int seconds=100){
+   for(int i=0;i<seconds;++i){
+     if(!show_running(vm_show(name)))return true;
+     std::this_thread::sleep_for(std::chrono::seconds(1));
+   }
+   return !show_running(vm_show(name));
+ }
+ std::string vm_show(const std::string& name,int* rc_out=nullptr){
+   std::string out;int rc=provisioner.reims("show "+name,&out);if(rc_out)*rc_out=rc;return out;
+ }
+ static bool show_running(const std::string& show){
+   return show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
+ }
+ static std::string toml_value(const std::string& text,const std::string& key){
+   std::istringstream is(text);std::string line;
+   while(std::getline(is,line)){
+     auto eq=line.find('=');if(eq==std::string::npos)continue;
+     std::string k=line.substr(0,eq);
+     while(!k.empty()&&(k.back()==' '||k.back()=='\t'))k.pop_back();
+     if(k!=key)continue;
+     std::string v=line.substr(eq+1);
+     size_t b=v.find_first_not_of(" \t\"");size_t e=v.find_last_not_of(" \t\"\r");
+     return b==std::string::npos?"":v.substr(b,e-b+1);
+   }
+   return {};
+ }
+ std::string vm_settings_json(const std::string& name,int& code){
+   if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+   fs::path dir=vm_dir_for(name);
+   if(!fs::is_directory(dir)){code=404;return err_json("VM not found: "+name);}
+   build_cfg();
+   bool current=name==cfg.name;
+   std::string show=vm_show(name);
+   bool running=show_running(show);
+   bool headless=running&&show.find("running headless")!=std::string::npos;
+   std::string toml=read_file(dir/"vm.toml");
+   auto toml_int=[&](const std::string& k,long long fallback){
+     try{std::string v=toml_value(toml,k);return v.empty()?fallback:std::stoll(v);}catch(...){return fallback;}
+   };
+   long long cpus=toml_int("cpus",settings.cpus);
+   long long memory=toml_int("memory_mib",settings.ram_mb);
+   std::string display=vm_display_mode(name,current,headless);
+   lsm::runtime::DiskImageInfo disk;std::string disk_err;
+   bool disk_ok=lsm::runtime::disk_inspect((dir/"disk.qcow2").string(),disk,disk_err);
+   std::string smbios="null";lsm::runtime::SmbiosIdentity id;std::string smbios_err;
+   if(lsm::runtime::smbios_read_opencore_qcow2((dir/"opencore.qcow2").string(),id,smbios_err))
+     smbios=lsm::runtime::smbios_redacted_json(id);
+   fs::path iso=fs::path(root)/"agent"/"lsm-guest-agent.iso";
+   std::string installer=toml_value(toml,"installer");
+   bool iso_mounted=!installer.empty()&&fs::path(installer).filename()=="lsm-guest-agent.iso";
+   std::string origin="unknown",phase="";
+   if(current){
+     lsm::runtime::FreshInstallState st;
+     if(lsm::runtime::load_fresh_install_state(root,st)){origin=st.origin;phase=st.phase;}
+   }
+   std::string imported="[";
+   bool first=true;std::error_code ec;
+   for(auto& e:fs::directory_iterator(dir/"imported",ec)){
+     if(!first)imported+=",";first=false;
+     imported+="\""+esc(e.path().filename().string())+"\"";
+   }
+   imported+="]";
+   int perm=current?bridge.screen_recording():-1;
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"name\":\""<<esc(name)<<"\",\"current\":"<<(current?"true":"false")
+    <<",\"state\":\""<<(running?(headless?"running_headless":"running"):"stopped")<<"\""
+    <<",\"running\":"<<(running?"true":"false")<<",\"headless\":"<<(headless?"true":"false")
+    <<",\"display_mode\":\""<<display<<"\",\"cpus\":"<<cpus<<",\"memory_mib\":"<<memory
+    <<",\"disk_path\":\""<<esc((dir/"disk.qcow2").string())<<"\""
+    <<",\"disk_virtual_bytes\":"<<(disk_ok?disk.virtual_bytes:0)
+    <<",\"disk_file_bytes\":"<<(disk_ok?disk.file_bytes:0)
+    <<",\"disk_format\":\""<<esc(disk_ok?disk.format:"")<<"\""
+    <<",\"smbios\":"<<smbios
+    <<",\"agent_iso\":{\"path\":\""<<esc(iso.string())<<"\",\"built\":"<<(fs::exists(iso)?"true":"false")
+    <<",\"mounted\":"<<(iso_mounted?"true":"false")<<",\"applies\":\"next-start\""
+    <<",\"auto_run_in_macos\":false"
+    <<",\"install_routes\":[\"ssh: lsm guest-agent install (Remote Login + LSM_GUEST_SSH_TARGET)\",\"iso: double-click install.command on the LSM_AGENT volume\"]}"
+    <<",\"guest\":{\"agent_connected\":"<<(current&&bridge.is_connected()?"true":"false")
+    <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
+    <<",\"session_status\":\""<<(current&&bridge.is_connected()?"logged-in session connected":"unknown")<<"\"}"
+    <<",\"import\":{\"origin\":\""<<esc(origin)<<"\",\"phase\":\""<<esc(phase)<<"\",\"files\":"<<imported<<"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"agent_iso\":\"next-start\"}"
+    <<"}";
+   return o.str();
+ }
+ std::string handle(const std::string& method,const std::string& path,const std::string& query,std::string body,int& code,std::string& type){
+   code=200;type="application/json; charset=utf-8";
+   auto file_resp=[&](const std::string& name,const std::string& ct){
+     std::string data=read_file(fs::path(ui_dir)/name);type=ct;
+     if(data.empty()){code=404;type="text/plain";return std::string("UI file not found: ")+name;}return data;
+   };
+   if(method=="OPTIONS"){code=204;return {};}
+   if(method=="GET"&&(path=="/"||path=="/index.html"))return file_resp("index.html","text/html; charset=utf-8");
+   if(method=="GET"&&(path=="/setup"||path=="/setup.html"))return file_resp("setup.html","text/html; charset=utf-8");
+   if(method=="GET"&&path.rfind("/ui/",0)==0){
+     std::string name=path.substr(4);
+     if(name.find("..")!=std::string::npos||name.find('/')!=std::string::npos){code=400;return err_json("bad ui path");}
+     std::string ext=fs::path(name).extension().string();
+     std::string ct=ext==".css"?"text/css; charset=utf-8":ext==".js"?"application/javascript; charset=utf-8":ext==".png"?"image/png":"application/octet-stream";
+     return file_resp(name,ct);
+   }
+   if(path=="/api/health")return "{\"status\":\"ok\",\"version\":\""+std::string(lsm::kLsmVersion)+"\",\"service\":\"lsmd\",\"platform\":\"linux\"}";
+   if(path=="/api/system")return lsm::core::host_report_to_json(lsm::core::probe_host_system(root));
+   if(path=="/api/system/storage"){
+     std::ostringstream o;o<<"{\"drive\":\""<<esc(root)<<"\",\"bus\":\"unknown\",\"spinning\":false,\"slow\":false}";return o.str();
+   }
+   if(path=="/api/setup/plan"){
+     auto p=provisioner.plan();std::ostringstream o;
+     o<<"{\"reuse_installer\":"<<(p.reuse_installer?"true":"false")<<",\"whpx_ready\":"<<(p.whpx_ready?"true":"false")
+      <<",\"kvm_ready\":"<<(p.whpx_ready?"true":"false")<<",\"macos_name\":\""<<esc(p.macos_name)<<"\",\"download_bytes\":"<<p.download_bytes
+      <<",\"disk_needed_bytes\":"<<p.disk_needed_bytes<<",\"free_bytes\":"<<p.free_bytes<<",\"drive\":\""<<esc(p.drive)
+      <<"\",\"drive_kind\":\"\",\"fast_drive\":\"\",\"fast_drive_kind\":\"\",\"fast_drive_free\":0,\"storage_path\":\""<<esc(root)
+      <<"\",\"minutes\":"<<p.minutes<<"}";return o.str();
+   }
+   if(method=="POST"&&path=="/api/setup/storage"){
+     if(provisioner.busy()||vm.status().pid){code=409;return err_json("Stop setup before changing its storage location.");}
+     std::string selected=pick_path(true);
+     if(selected.empty())return "{\"ok\":false,\"cancelled\":true,\"error\":\"No folder picker (zenity/kdialog) available or selection cancelled.\"}";
+     std::string new_root=(fs::path(selected)/"LSM-Runtime").string();
+     if(!lsm::core::save_lsm_root(new_root)){code=500;return err_json("could not save storage location");}
+     return ok_json(true,",\"storage_path\":\""+esc(new_root)+"\",\"restart_required\":true");
+   }
+   if(path=="/api/setup/progress"||path=="/api/provision/status"){
+     return provisioner.to_json();
+   }
+   if(method=="POST"&&(path=="/api/setup/begin"||path=="/api/provision/start")){
+     bool accepted=body.find("\"license_accepted\":true")!=std::string::npos||body.find("license_accepted=true")!=std::string::npos;
+     lsm::runtime::FreshInstallSettings settings;std::string err;
+     if(!lsm::runtime::parse_fresh_install_settings_json(body,settings,err)){code=400;return err_json(err);}
+     bool ok=provisioner.begin(accepted,std::move(settings),err);
+     // body holds the transient password; do not retain/log it.
+     std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
+     if(ok)return ok_json(true);code=400;return err_json(err);
+   }
+   if(method=="POST"&&path=="/api/setup/repair"){
+     std::istringstream in(body);std::string vm_name=lsm::core::resolve_vm_name();int port=lsm::core::resolve_ssh_port();std::string v;int p=0;if(in>>v)vm_name=v;if(in>>p&&p>0&&p<65536)port=p;
+     std::string err;if(provisioner.repair_first_boot(vm_name,port,err))return ok_json(true);code=400;return err_json(err);
+   }
+   if(path=="/api/guest/permissions"){
+     int perm=bridge.screen_recording();
+     std::string provisioning;
+     {lsm::runtime::FreshInstallState st;
+      if(lsm::runtime::load_fresh_install_state(root,st))provisioning=st.screen_recording;}
+     std::string guidance=perm==1
+       ? "Screen Recording is granted; rootless windows show live pixels."
+       : provisioning=="needs_user"
+         ? "Automatic grant did not complete. In macOS Settings > Privacy & Security > Screen & System Audio Recording, enable lsm-guest-agent. LSM detects the grant automatically."
+         : "LSM grants Screen Recording automatically during setup / guest-agent install. If rootless windows stay black, enable lsm-guest-agent in macOS Settings > Privacy & Security > Screen & System Audio Recording.";
+     std::ostringstream o;o<<"{\"agent_connected\":"<<(bridge.is_connected()?"true":"false")
+       <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
+       <<",\"provisioning\":\""<<esc(provisioning)<<"\""
+       <<",\"agent_name\":\"lsm-guest-agent\""
+       <<",\"guidance\":\""<<esc(guidance)<<"\"}";
+     return o.str();
+   }
+   if(path=="/api/vms"){
+     build_cfg();std::ostringstream o;o<<"{\"ok\":true,\"current\":\""<<esc(cfg.name)<<"\",\"vms\":[";
+     bool first=true;std::error_code ec;
+     fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
+     for(auto& e:fs::directory_iterator(vms,ec)){
+       if(!e.is_directory(ec))continue;
+       std::string name=e.path().filename().string();if(!valid_vm_name(name))continue;
+       std::string show=vm_show(name);bool running=show_running(show);
+       bool headless=running&&show.find("running headless")!=std::string::npos;
+       if(!first)o<<",";first=false;
+       o<<"{\"name\":\""<<esc(name)<<"\",\"current\":"<<(name==cfg.name?"true":"false")
+        <<",\"state\":\""<<(running?(headless?"running_headless":"running"):"stopped")<<"\"}";
+     }
+     o<<"]}";return o.str();
+   }
+   if(path=="/api/vm/settings"&&method=="GET"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     return vm_settings_json(name,code);
+   }
+   if(path=="/api/vm/settings"&&method=="POST"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     fs::path dir=vm_dir_for(name);if(!fs::is_directory(dir)){code=404;return err_json("VM not found: "+name);}
+     auto kv=parse_kv(body);
+     std::string show=vm_show(name);bool running=show_running(show);
+     if(kv.count("display_mode")){
+       if(kv["display_mode"]!="window"&&kv["display_mode"]!="desktop"){code=400;return err_json("display mode must be window or desktop");}
+       if(name==cfg.name){settings.display_mode=kv["display_mode"];save_settings();}
+       if(!save_vm_display_mode(name,kv["display_mode"])){code=500;return err_json("could not save VM display mode");}
+     }
+     if(kv.count("cpus")||kv.count("memory_mib")){
+       std::string toml=read_file(dir/"vm.toml");
+       auto toml_ll=[&](const std::string& k,long long fallback){
+         long long v=fallback;return parse_ll(toml_value(toml,k),v)?v:fallback;
+       };
+       long long cpus=name==cfg.name?settings.cpus:toml_ll("cpus",settings.cpus);
+       long long memory=name==cfg.name?settings.ram_mb:toml_ll("memory_mib",settings.ram_mb);
+       if((kv.count("cpus")&&!parse_ll(kv["cpus"],cpus))||
+          (kv.count("memory_mib")&&!parse_ll(kv["memory_mib"],memory))){
+         code=400;return err_json("CPU and memory values must be integers");
+       }
+       if(cpus<1||cpus>64||memory<1024||memory>262144){code=400;return err_json("CPU or memory value is out of range");}
+       std::string out;int rc=provisioner.reims("set "+name+" --cpus "+std::to_string(cpus)+" --memory "+std::to_string(memory)+"M",&out);
+       if(rc!=0){code=409;return err_json("reims-ctl set failed: "+out);}
+       if(name==cfg.name){settings.cpus=static_cast<uint32_t>(cpus);settings.ram_mb=static_cast<uint32_t>(memory);save_settings();build_cfg();}
+     }
+     if(kv.count("hdd_gib")){
+       if(running){code=409;return err_json("Stop the VM before changing virtual HDD capacity.");}
+       long long gib_ll=0;
+       if(!parse_ll(kv["hdd_gib"],gib_ll)||gib_ll<8||gib_ll>16384){code=400;return err_json("virtual HDD capacity must be between 8 and 16384 GiB");}
+       uint64_t gib=static_cast<uint64_t>(gib_ll);
+       lsm::runtime::DiskImageInfo disk;std::string err;
+       if(!lsm::runtime::disk_inspect((dir/"disk.qcow2").string(),disk,err)){code=409;return err_json(err);}
+       bool shrink=gib*(1ull<<30)<disk.virtual_bytes;
+       if(shrink&&kv["confirm_shrink"]!="shrink"){code=409;return err_json("HDD shrink requires confirm_shrink=shrink");}
+       std::string note;
+       if(!lsm::runtime::disk_resize((dir/"disk.qcow2").string(),gib*(1ull<<30),shrink,note,err)){code=409;return err_json(err);}
+       return ok_json(true,",\"note\":\""+esc(note)+"\",\"applies\":\"stopped-only\"");
+     }
+     return vm_settings_json(name,code);
+   }
+   if(method=="POST"&&path=="/api/vm/action"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     auto kv=parse_kv(body);std::string action=kv["action"];
+     std::string show=vm_show(name);bool running=show_running(show);
+     bool headless=running&&show.find("running headless")!=std::string::npos;
+     std::string out;int rc=0;
+     if(action=="start"){
+       if(running)return ok_json(true,",\"action\":\"already_running\"");
+       rc=provisioner.reims("start --headless "+name,&out);
+     }else if(action=="desktop"){
+       if(name==cfg.name){
+         // Reuse the Mac Apps desktop-open semantics for the current VM.
+         body=kv["restart_if_headless"]=="true"?"{\"restart_if_headless\":true}":"{}";
+         return handle("POST","/api/desktop/open","",body,code,type);
+       }
+       if(running&&!headless)return ok_json(true,",\"action\":\"already_open\"");
+       if(running&&headless){
+         if(kv["restart_if_headless"]!="true"){code=409;return "{\"ok\":false,\"needs_restart\":true,\"error\":\"VM is running headless; restart it to open the desktop.\"}";}
+         rc=provisioner.reims("stop "+name,&out);
+         if(rc==0&&!wait_vm_stopped(name)){code=409;return err_json("VM did not stop in time; desktop was not opened.");}
+         if(rc==0)rc=provisioner.reims("start "+name,&out);
+       }else rc=provisioner.reims("start "+name,&out);
+     }else if(action=="stop"){
+       if(!running)return ok_json(true,",\"action\":\"already_stopped\"");
+       if(name==cfg.name){
+         if(!stop_current_vm(100)){code=409;return err_json("could not stop macOS");}
+         return ok_json(true,",\"action\":\"stop\"");
+       }
+       rc=provisioner.reims("stop "+name,&out);
+     }else if(action=="restart"){
+       if(running){rc=provisioner.reims("stop "+name,&out);}
+       if(rc==0&&running&&!wait_vm_stopped(name)){code=409;return err_json("VM did not stop in time; restart was not completed.");}
+       if(rc==0)rc=provisioner.reims(std::string("start ")+(headless?"--headless ":"")+name,&out);
+     }else{code=400;return err_json("action must be start, stop, restart, or desktop");}
+     if(rc!=0){code=409;return err_json("VM action failed: "+out);}
+     if(name==cfg.name){
+       if(action=="stop")compositor.clear_windows();
+       else {compositor.clear_windows();ensure_hostfwds(20);}
+     }
+     return ok_json(true,",\"action\":\""+esc(action)+"\"");
+   }
+   if(method=="POST"&&path=="/api/vm/agent-iso"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     auto kv=parse_kv(body);std::string action=kv["action"];
+     if(action!="build"&&action!="mount"&&action!="unmount"&&action!="status"){code=400;return err_json("action must be build, mount, unmount, or status");}
+     fs::path script=exe_dir()/".."/"share"/"lsm"/"agent-iso.sh";
+     if(!fs::exists(script))script=fs::path(root)/"share"/"lsm"/"agent-iso.sh";
+     if(!fs::exists(script))script=fs::path(lsm::core::linux_home_dir())/".local/share/lsm/agent-iso.sh";
+     if(!fs::exists(script)){code=409;return err_json("agent-iso.sh is not installed");}
+     std::string out;
+     int rc=run_argv({"/bin/sh","-c","LSM_ROOT=\"$1\" LSM_VM_NAME=\"$2\" sh \"$3\" \"$4\"","lsm-agent-iso",root,name,script.string(),action},&out);
+     if(rc!=0){code=409;return err_json("agent ISO action failed: "+out);}
+     return ok_json(true,",\"action\":\""+esc(action)+"\",\"output\":\""+esc(out)+"\",\"applies\":\"next-start\""
+       ",\"auto_run_in_macos\":false"
+       ",\"install_routes\":[\"ssh: lsm guest-agent install (Remote Login + LSM_GUEST_SSH_TARGET)\",\"iso: double-click install.command on the LSM_AGENT volume\"]");
+   }
+   if(path=="/api/vm/status"){
+     build_cfg();
+     auto st=vm.status(bridge.is_connected());
+     std::string state=vm_state_name(st.state);
+     long long pid=st.pid;
+     bool qmp=st.qmp_reachable;
+     long long cpus=settings.cpus,memory=settings.ram_mb;
+     fs::path dir=vm_dir_for(cfg.name);
+     std::string toml=read_file(dir/"vm.toml");
+     long long parsed=0;
+     if(parse_ll(toml_value(toml,"cpus"),parsed))cpus=parsed;
+     if(parse_ll(toml_value(toml,"memory_mib"),parsed))memory=parsed;
+     if(pid==0&&fs::is_directory(dir)){
+       std::string show=vm_show(cfg.name);
+       if(show_running(show)){
+         state=bridge.is_connected()?"ready":"booting";
+         std::string pid_text=read_file(dir/"qemu.pid");
+         long long external_pid=0;
+         if(parse_ll(pid_text.substr(0,pid_text.find_first_of("\r\n")),external_pid)&&external_pid>0&&::kill(static_cast<pid_t>(external_pid),0)==0)
+           pid=external_pid;
+         std::string resp;
+         qmp=vm.send_qmp_command("{\"execute\":\"query-status\"}",resp);
+       }else if(!fs::exists(cfg.system_disk)){
+         state="not_installed";
+       }
+     }
+     std::ostringstream o;
+     o<<"{\"state\":\""<<state<<"\",\"pid\":"<<pid<<",\"exit_code\":"<<st.last_exit_code
+      <<",\"uptime_ms\":"<<st.uptime_ms<<",\"qmp_reachable\":"<<(qmp?"true":"false")
+      <<",\"guest_connected\":"<<(bridge.is_connected()?"true":"false")<<",\"open_windows\":"<<compositor.list_windows().size()
+      <<",\"last_error\":\""<<esc(st.last_error)<<"\",\"qemu_log_tail\":\""<<esc(vm.read_qemu_log_tail(25))
+      <<"\",\"vcpus\":"<<cpus<<",\"ram_mb\":"<<memory<<",\"working_set_mb\":0,\"platform\":\"linux\"}";return o.str();
+   }
+   if(path=="/api/vm/log"){type="text/plain; charset=utf-8";return vm.read_qemu_log_tail(200);}
+   if(path=="/api/vm/cmdline"){type="text/plain; charset=utf-8";build_cfg();return vm.build_qemu_command(cfg);}
+   if(method=="POST"&&path=="/api/desktop/open"){
+     build_cfg();
+     if(!fs::exists(cfg.system_disk)||!fs::exists(cfg.opencore_disk)){
+       code=409;return err_json("macOS is not installed yet. Finish setup before opening the desktop.");
+     }
+     settings.display_mode="desktop";save_settings();
+     std::string show;int show_rc=provisioner.reims("show "+cfg.name,&show);
+     if(show_rc==127){code=409;return err_json("reims-ctl is not installed; run packaging/linux/install-reims.sh");}
+     bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
+     bool headless=running&&show.find("running headless")!=std::string::npos;
+     auto start_desktop=[&](const std::string& action)->std::string{
+       std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
+       std::string out;int rc=provisioner.reims("start "+cfg.name,&out);
+       if(rc!=0){code=409;return err_json("reims-ctl start failed: "+out);}
+       compositor.clear_windows();
+       ensure_hostfwds(20);
+       return ok_json(true,",\"display_mode\":\"desktop\",\"action\":\""+action+"\"");
+     };
+     if(!running)return start_desktop("started");
+     wake_vm_best_effort();
+     if(!headless){
+       bool raised=false;
+       for(const char* tool:{"kdotool","wmctrl","xdotool"}){
+         if(!has_cmd(tool))continue;
+         std::vector<std::string> argv;
+         if(std::string(tool)=="kdotool")argv={tool,"search","--name",cfg.name,"windowactivate"};
+         else if(std::string(tool)=="wmctrl")argv={tool,"-a",cfg.name};
+         else argv={tool,"search","--name",cfg.name,"windowactivate"};
+         if(run_argv(argv)==0){raised=true;break;}
+       }
+       return ok_json(true,std::string(",\"display_mode\":\"desktop\",\"action\":\"already_open\",\"raised\":")+(raised?"true":"false"));
+     }
+     bool restart=body.find("\"restart_if_headless\":true")!=std::string::npos||body.find("restart_if_headless=true")!=std::string::npos;
+     if(!restart){
+       code=409;
+       return "{\"ok\":false,\"needs_restart\":true,\"display_mode\":\"desktop\",\"error\":\"macOS is running headless; restart it to open the full desktop window.\"}";
+     }
+     std::string out;int rc=provisioner.reims("stop "+cfg.name,&out);
+     if(rc!=0){code=409;return err_json("reims-ctl stop failed: "+out);}
+     for(int i=0;i<100;++i){
+       std::string s;provisioner.reims("show "+cfg.name,&s);
+       if(s.find("state         running")==std::string::npos&&s.find("state running")==std::string::npos)break;
+       std::this_thread::sleep_for(std::chrono::seconds(1));
+       if(i==99){code=409;return err_json("macOS did not stop in time; the desktop was not opened.");}
+     }
+     return start_desktop("restarted");
+   }
+   if(method=="POST"&&path=="/api/vm/start"){
+     build_cfg();
+     {lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
+      if(qmp.execute("{\"execute\":\"cont\"}",resp,1500)){
+        add_hostfwds();
+        return ok_json(true,",\"action\":\"already_running\"");
+      }}
+     // reims-ctl VM present: desktop mode opens the full macOS desktop
+     // window; window mode starts headless and apps appear rootless via
+     // the guest bridge/compositor.
+     if(fs::exists(cfg.system_disk)&&fs::exists(cfg.opencore_disk)){
+       std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
+       std::string out;std::string args="start "+cfg.name;
+       if(settings.display_mode=="window")args+=" --headless";
+       int rc=provisioner.reims(args,&out);
+       if(rc==0){
+         compositor.clear_windows();
+         bool fwd=ensure_hostfwds(20);
+         return ok_json(true,",\"display_mode\":\""+settings.display_mode
+           +"\",\"agent_forward\":"+(fwd?"true":"false"));
+       }
+       if(rc!=127){code=409;return err_json("reims-ctl start failed: "+out);}
+     }
+     std::string err;
+     if(vm.start(cfg,err)){compositor.clear_windows();ensure_hostfwds(20);return ok_json(true);}
+     code=409;return err_json(err);
+   }
+   if(method=="POST"&&path=="/api/vm/sleep"){
+     std::string resp;bool ok=vm.send_qmp_command("{\"execute\":\"stop\"}",resp);
+     if(!ok){code=409;return err_json("QMP stop failed; macOS is not running through LSM.");}return ok_json(true);
+   }
+   if(method=="POST"&&path=="/api/vm/stop"){
+     // The reims VM's QEMU is not a child of lsmd, so VmManager alone
+     // cannot stop it (measured: ok=true while the VM ran on >90s).
+     if(!stop_current_vm(100)){code=409;return err_json("could not stop macOS");}return ok_json(true);
+   }
+   if(method=="POST"&&path=="/api/vm/compact"){
+     if(vm.status().pid){code=409;return err_json("Stop macOS before compacting its disk.");}
+     if(!has_cmd("qemu-img")||!fs::exists(cfg.system_disk)){code=409;return err_json("qemu-img or macOS disk is missing.");}
+     fs::path disk=cfg.system_disk;fs::path tmp=disk.string()+".compact.tmp";fs::path backup=disk.string()+".pre-compact";
+     std::string out;int rc=run_argv({"qemu-img","convert","-O","qcow2",disk.string(),tmp.string()},&out);
+     if(rc!=0){std::error_code ec;fs::remove(tmp,ec);code=500;return err_json("qemu-img convert failed: "+out);}
+     rc=run_argv({"qemu-img","check",tmp.string()},&out);
+     if(rc!=0){std::error_code ec;fs::remove(tmp,ec);code=500;return err_json("compacted disk check failed: "+out);}
+     std::error_code ec;fs::rename(disk,backup,ec);if(ec){code=500;return err_json("could not back up original disk");}
+     fs::rename(tmp,disk,ec);if(ec){fs::rename(backup,disk,ec);code=500;return err_json("could not install compacted disk; original restored");}
+     return ok_json(true,",\"backup\":\""+esc(backup.string())+"\"");
+   }
+
+   if(method=="GET"&&path=="/api/guest-session/status"){
+     auto st=vm.status(bridge.is_connected());
+     auto hs=lsm::runtime::guest_session_host_status(root,cfg.ssh_forward_port);
+     return lsm::runtime::guest_session_status_json(hs,bridge.is_connected(),st.pid,vm_state_name(st.state));
+   }
+   if(method=="POST"&&(path=="/api/guest-session/enable"||path=="/api/guest-session/disable")){
+     // Deliberately no password/body handling here: enable/disable must run
+     // interactively so sudo/account prompts stay inside macOS.
+     code=409;
+     return err_json(path.find("enable")!=std::string::npos
+       ? "Fresh installs configure auto-login automatically. For an imported disk, run 'lsm guest-session enable' in a Linux terminal; it prompts inside macOS and passwords are not accepted by this API."
+       : "Run 'lsm guest-session disable' in a Linux terminal. It restores the settings captured before enable; passwords are not accepted by this API.");
+   }
+   if(method=="POST"&&path=="/api/guest-session/verify"){
+     std::string err;
+     if(verify_guest_session(err))return ok_json(true,",\"session_ready\":true");
+     code=409;return err_json(err);
+   }
+   if(path=="/api/windows"||path=="/api/stream/windows"){
+     if(!bridge.is_connected()){compositor.clear_windows();return "[]";}
+     std::ostringstream o;o<<"[";bool first=true;
+     for(auto&w:compositor.list_windows()){if(!first)o<<',';first=false;
+       o<<"{\"window_id\":"<<w.window_id<<",\"pid\":"<<w.pid<<",\"title\":\""<<esc(w.title)<<"\",\"x\":"<<w.x<<",\"y\":"<<w.y
+        <<",\"width\":"<<w.width<<",\"height\":"<<w.height<<",\"visible\":"<<(w.visible?"true":"false")
+        <<",\"focused\":"<<(w.focused?"true":"false")<<",\"frames_presented\":"<<w.frames_presented<<"}";}
+     o<<"]";return o.str();
+   }
+   if(method=="GET"&&path=="/api/apps")return apps_json();
+   if(method=="GET"&&path=="/api/apps/icon"){
+     std::string png=icon_png(query_get(query,"id"));type="image/png";
+     if(png.empty()){code=404;type="text/plain";return {};}return png;
+   }
+   if(method=="POST"&&(path=="/api/apps/install"||path=="/api/apps/import")){
+     if(body.empty()){code=400;return err_json("path is required");}
+     install_async(body,false);std::lock_guard<std::mutex> lk(install.mu);return ok_json(true,",\"job\":"+std::to_string(install.job));
+   }
+   if(method=="POST"&&path=="/api/apps/add-builtin"){
+     if(body.empty()){code=400;return err_json("path is required");}
+     install_async(body,true);std::lock_guard<std::mutex> lk(install.mu);return ok_json(true,",\"job\":"+std::to_string(install.job));
+   }
+   if(path=="/api/apps/install/status")return install_status_json();
+   if(method=="POST"&&path=="/api/apps/launch"){
+     std::string err,hint;if(launch_app(body,err,hint))return ok_json(true,hint.empty()?"":",\"hint\":\""+esc(hint)+"\"");
+     code=409;return err_json(err);
+   }
+
+   if(method=="POST"&&path=="/api/apps/sync-guest"){
+     int synced=0;std::string err;bool ok=false;
+     {std::lock_guard<std::mutex> lk(mu);ok=lsm::runtime::sync_guest_apps(apps,cfg.ssh_forward_port,synced,err);}
+     if(!ok){code=409;return err_json(err);}
+     return ok_json(true,",\"synced\":"+std::to_string(synced));
+   }
+   if(method=="POST"&&path=="/api/apps/remove"){
+     bool ok=false;{std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.remove_app(body);}
+     if(ok)lsm::runtime::remove_app_shortcuts("",body);
+     return ok_json(ok);
+   }
+   if(method=="POST"&&path=="/api/dialog/pick-app"){
+     std::string p=pick_path(false);
+     if(p.empty())return "{\"ok\":false,\"cancelled\":true,\"error\":\"No file picker (zenity/kdialog) available or selection cancelled.\"}";
+     return ok_json(true,",\"path\":\""+esc(p)+"\"");
+   }
+   if(path=="/api/settings/resources"){
+     auto host=lsm::core::probe_host_system(root);
+     if(method=="POST"){
+       std::istringstream in(body);uint32_t cpus=0,ram=0;if(!(in>>cpus>>ram)||cpus<1||ram<1024){code=400;return err_json("expected '<cpus> <memory_mib>'");}
+       settings.cpus=cpus;settings.ram_mb=ram;save_settings();build_cfg();
+       {std::string o;provisioner.reims("set "+cfg.name+" --cpus "+std::to_string(cpus)+" --memory "+std::to_string(ram)+"M",&o);}
+       return ok_json(true,std::string(",\"restart_needed\":")+(vm.status().pid?"true":"false"));
+     }
+     std::ostringstream o;o<<"{\"cpus\":"<<settings.cpus<<",\"memory_mib\":"<<settings.ram_mb
+       <<",\"host_cpus\":"<<host.logical_cpus<<",\"host_mib\":"<<host.total_ram_bytes/1048576
+       <<",\"max_cpus\":"<<host.logical_cpus<<",\"max_mib\":"<<host.total_ram_bytes/1048576<<"}";return o.str();
+   }
+   if(path=="/api/settings/display-mode"){
+     if(method=="POST"){
+       std::string mode=body;
+       while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
+       if(mode!="window"&&mode!="desktop"){code=400;return err_json("display mode must be window or desktop");}
+       settings.display_mode=mode;save_settings();
+       bool running=vm.status().pid!=0;
+       return ok_json(true,",\"display_mode\":\""+mode+"\",\"applies\":\""+(running?"next-start":"immediately")+"\"");
+     }
+     return "{\"display_mode\":\""+settings.display_mode+"\",\"modes\":[\"window\",\"desktop\"]}";
+   }
+   if(path=="/api/settings/ui-scale"){
+     if(method=="POST"){settings.ui_scale=body.empty()?"auto":body;save_settings();
+       float scale=1.0f;try{if(settings.ui_scale!="auto")scale=std::stof(settings.ui_scale)/100.0f;}catch(...){}
+       compositor.set_ui_scale(scale);return ok_json(true);}
+     return "{\"setting\":\""+esc(settings.ui_scale)+"\",\"scale\":100}";
+   }
+   if(path=="/api/settings/idle-shutdown"){
+     if(method=="POST"){settings.idle_shutdown=(body.find("on")!=std::string::npos);save_settings();return ok_json(true);}
+     auto host=lsm::core::probe_host_system(root);
+     return std::string("{\"enabled\":")+(settings.idle_shutdown?"true":"false")+",\"host_mib\":"+std::to_string(host.total_ram_bytes/1048576)+"}";
+   }
+   if(path=="/api/settings/auto-start"){
+     if(method=="POST"){
+       bool on=body.find("on")!=std::string::npos;settings.auto_start=on;save_settings();
+       fs::path unit=fs::path(lsm::core::linux_xdg_dir("XDG_CONFIG_HOME",".config"))/"systemd"/"user"/"lsmd.service";
+       std::error_code ec;fs::create_directories(unit.parent_path(),ec);
+       std::ofstream f(unit,std::ios::trunc);
+       f<<"[Unit]\nDescription=LSM Linux daemon\nAfter=graphical-session.target\n\n[Service]\nExecStart="<<(exe_dir()/(fs::exists(exe_dir()/"lsmd")?"lsmd":"lsmd")).string()
+        <<"\nRestart=on-failure\nEnvironment=LSM_ROOT="<<root<<"\n\n[Install]\nWantedBy=default.target\n";f.close();
+       if(has_cmd("systemctl"))run_argv({"systemctl","--user",on?"enable":"disable","lsmd.service"});
+       return ok_json(true);
+     }
+     return std::string("{\"enabled\":")+(settings.auto_start?"true":"false")+"}";
+   }
+   if(path=="/api/update/status")return updater.state_json();
+   if(method=="POST"&&path=="/api/update/check"){updater.check_async();return ok_json(true);}
+   if(method=="POST"&&path=="/api/update/auto"){updater.set_automatic(body.find("on")!=std::string::npos);return ok_json(true);}
+   if(method=="POST"&&path=="/api/update/install"){std::string err;updater.install(err);code=409;return err_json(err);}
+   if(path=="/api/share"){
+     if(method=="POST"){bool on=body.find("on")!=std::string::npos;std::error_code ec;
+       if(on)fs::remove(config_dir()/"share-off",ec);else{fs::create_directories(config_dir(),ec);std::ofstream(config_dir()/"share-off")<<"off\n";}
+       if(webdav)webdav->set_enabled(on);return ok_json(true,std::string(",\"enabled\":")+(on?"true":"false"));}
+     return std::string("{\"enabled\":")+(webdav&&webdav->enabled()?"true":"false")+",\"mac_path\":\"~/Linux\",\"guest_url\":\""+(webdav?esc(webdav->guest_url()):"")+"\"}";
+   }
+   if(method=="POST"&&path=="/api/fs/open"){
+     fs::path shared=fs::path(root)/"fs";std::error_code ec;fs::create_directories(shared,ec);
+     if(has_cmd("xdg-open")){spawn_detached({"xdg-open",shared.string()});return ok_json(true);}
+     code=409;return err_json("xdg-open is not available");
+   }
+   if(method=="POST"&&path=="/api/diagnostics/export"){
+     std::string out=diagnostics();return ok_json(true,",\"path\":\""+esc(out)+"\"");
+   }
+   if(path=="/api/usb/devices"){
+     std::ostringstream o;o<<"{\"ok\":true,\"devices\":[";bool first=true;std::error_code ec;
+     for(auto&e:fs::directory_iterator("/sys/bus/usb/devices",ec)){
+       std::string vendor=read_file(e.path()/"idVendor"),product=read_file(e.path()/"idProduct");
+       std::string bus=read_file(e.path()/"busnum"),addr=read_file(e.path()/"devnum");
+       if(vendor.empty()||product.empty()||bus.empty()||addr.empty())continue;
+       try{
+         unsigned v=std::stoul(vendor,nullptr,16),p=std::stoul(product,nullptr,16),b=std::stoul(bus),a=std::stoul(addr);
+         if(v!=0x05ac)continue;
+         std::string id=std::to_string(b)+"-"+std::to_string(a)+"-"+std::to_string(p);
+         if(!first)o<<',';first=false;
+         o<<"{\"bus\":"<<b<<",\"address\":"<<a<<",\"product\":"<<p<<",\"vendor\":"<<v
+          <<",\"kind\":\"apple\",\"attached\":"<<(attached_usb.count(id)?"true":"false")<<"}";
+       }catch(...){}
+     }
+     o<<"]}";return o.str();
+   }
+   if(method=="POST"&&(path=="/api/usb/attach"||path=="/api/usb/detach")){
+     unsigned bus=0,addr=0,product=0,vendor=0x05ac;std::istringstream in(body);
+     if(!(in>>bus>>addr>>product)){code=400;return err_json("expected '<bus> <address> <product> [vendor]'");}
+     in>>vendor;bool attach=path=="/api/usb/attach";
+     std::string qid="lsmusb_"+std::to_string(bus)+"_"+std::to_string(addr)+"_"+std::to_string(product);
+     std::string id=std::to_string(bus)+"-"+std::to_string(addr)+"-"+std::to_string(product);
+     std::string cmd=attach?
+       "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\""+qid+"\",\"hostbus\":"+std::to_string(bus)+",\"hostaddr\":"+std::to_string(addr)+",\"vendorid\":"+std::to_string(vendor)+",\"productid\":"+std::to_string(product)+"}}":
+       "{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+qid+"\"}}";
+     std::string resp;bool ok=vm.send_qmp_command(cmd,resp);
+     if(ok){if(attach)attached_usb.insert(id);else attached_usb.erase(id);return ok_json(true);}
+     code=409;return err_json("USB QMP operation failed (macOS/QEMU not running, or device permission denied): "+resp);
+   }
+   if(method=="POST"&&path=="/api/compositor/test-window"){
+     std::string err;if(!compositor.is_running()&&!compositor.start({},err)){code=409;return err_json(err);}
+     lsm::proto::WindowDescriptor d{};d.window_id=0x57534d;d.bounds={100,100,640,400};d.visible=1;
+     if(!compositor.create_or_update_window(d,"LSM Linux test window")){code=409;return err_json("could not create X11 window");}
+     std::vector<uint8_t> px(640*400*4);for(size_t i=0;i<px.size();i+=4){px[i]=0x40;px[i+1]=0x80;px[i+2]=0xff;px[i+3]=0xff;}
+     compositor.present_bgra_frame(d.window_id,640,400,640*4,px.data());return ok_json(true);
+   }
+   if(method=="POST"&&path=="/api/compositor/close-test"){compositor.destroy_window(0x57534d);return ok_json(true);}
+
+   if(path=="/api/smbios/models")return lsm::runtime::smbios_models_json();
+   if(path=="/api/smbios/generate"){
+     std::string model=query_get(query,"model");if(model.empty())model="iMac20,1";
+     std::string seed_s=query_get(query,"seed");
+     lsm::runtime::SmbiosIdentity id;std::string err;
+     uint64_t seed=0;try{seed=seed_s.empty()?0:std::stoull(seed_s);}catch(...){}
+     if(!lsm::runtime::smbios_generate(model,seed,id,err)){code=400;return err_json(err);}
+     return lsm::runtime::smbios_to_json(id);
+   }
+   if(path=="/api/smbios/show"){
+     std::string cfg=query_get(query,"path");
+     if(cfg.empty())cfg=lsm::core::resolve_vm_dir(root)+"/EFI/OC/config.plist";
+     lsm::runtime::SmbiosIdentity id;std::string err;
+     if(!lsm::runtime::smbios_read_config(cfg,id,err)){code=404;return err_json(err);}
+     return lsm::runtime::smbios_to_json(id);
+   }
+   if(method=="POST"&&path=="/api/smbios/apply"){
+     // Body: key=value lines: path, model, seed, product, serial, mlb, uuid, rom, board_product.
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     std::string cfg=kv.count("path")?kv["path"]:lsm::core::resolve_vm_dir(root)+"/EFI/OC/config.plist";
+     lsm::runtime::SmbiosIdentity id;std::string err;
+     if(kv.count("model")){
+       uint64_t seed=0;try{seed=kv.count("seed")?std::stoull(kv["seed"]):0;}catch(...){}
+       if(!lsm::runtime::smbios_generate(kv["model"],seed,id,err)){code=400;return err_json(err);}
+     }
+     if(kv.count("product"))id.system_product_name=kv["product"];
+     if(kv.count("serial"))id.system_serial_number=kv["serial"];
+     if(kv.count("mlb"))id.mlb=kv["mlb"];
+     if(kv.count("uuid"))id.system_uuid=kv["uuid"];
+     if(kv.count("rom"))id.rom=kv["rom"];
+     if(kv.count("board_product"))id.board_product=kv["board_product"];
+     std::string backup;
+     if(!lsm::runtime::smbios_apply_config(cfg,id,backup,err)){code=409;return err_json(err);}
+     lsm::runtime::SmbiosIdentity back;lsm::runtime::smbios_read_config(cfg,back,err);
+     return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+lsm::runtime::smbios_to_json(back)+"}";
+   }
+
+   if(path=="/api/smbios/esp-show"){
+     std::string img=query_get(query,"path");
+     std::string vm_name=query_get(query,"vm");
+     if(!vm_name.empty()){
+       if(!valid_vm_name(vm_name)){code=400;return err_json("invalid VM name");}
+       img=(vm_dir_for(vm_name)/"opencore.qcow2").string();
+     }
+     if(img.empty())img=lsm::core::resolve_vm_dir(root)+"/opencore.qcow2";
+     lsm::runtime::SmbiosIdentity id;std::string err;
+     if(!lsm::runtime::smbios_read_opencore_qcow2(img,id,err)){code=409;return err_json(err);}
+     return lsm::runtime::smbios_redacted_json(id);
+   }
+   if(method=="POST"&&path=="/api/smbios/esp-apply"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     if(kv["confirm"]!="apply"){code=400;return err_json("confirm=apply is required; this changes the SMBIOS identity at next boot");}
+     std::string img=kv.count("path")?kv["path"]:lsm::core::resolve_vm_dir(root)+"/opencore.qcow2";
+     if(kv.count("vm")){
+       if(!valid_vm_name(kv["vm"])){code=400;return err_json("invalid VM name");}
+       img=(vm_dir_for(kv["vm"])/"opencore.qcow2").string();
+     }
+     lsm::runtime::SmbiosIdentity id;std::string err;
+     if(kv.count("model")){
+       uint64_t seed=0;try{seed=kv.count("seed")?std::stoull(kv["seed"]):0;}catch(...){}
+       if(!lsm::runtime::smbios_generate(kv["model"],seed,id,err)){code=400;return err_json(err);}
+     }
+     if(kv.count("product"))id.system_product_name=kv["product"];
+     if(kv.count("serial"))id.system_serial_number=kv["serial"];
+     if(kv.count("mlb"))id.mlb=kv["mlb"];
+     if(kv.count("uuid"))id.system_uuid=kv["uuid"];
+     if(kv.count("rom"))id.rom=kv["rom"];
+     if(kv.count("board_product"))id.board_product=kv["board_product"];
+     std::string backup;
+     bool allow=kv["allow_running_replace"]=="true";
+     if(!lsm::runtime::smbios_apply_opencore_qcow2(img,id,backup,err,allow)){code=409;return err_json(err);}
+     lsm::runtime::SmbiosIdentity back;
+     if(!lsm::runtime::smbios_read_opencore_qcow2(img,back,err)){code=500;return err_json(err);}
+     return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+lsm::runtime::smbios_redacted_json(back)+"}";
+   }
+   if(path=="/api/reims/doctor"||path=="/api/reims/show"||path=="/api/reims/command"||path=="/api/reims/list"){
+     std::string sub=path.substr(std::string("/api/reims/").size());
+     std::string vm=query_get(query,"vm");if(vm.empty())vm=lsm::core::resolve_vm_name();
+     std::string args=sub=="doctor"||sub=="list"?sub:sub+" "+vm;
+     std::string out;int rc=provisioner.reims(args,&out);
+     if(rc==127){code=409;return err_json("reims-ctl is not installed; run packaging/linux/install-reims.sh");}
+     return std::string("{\"ok\":")+(rc==0?"true":"false")+",\"exit_code\":"+std::to_string(rc)+",\"output\":\""+esc(out)+"\"}";
+   }
+
+   if(path=="/api/disk/inspect"){
+     lsm::runtime::DiskImageInfo info;std::string err;
+     if(!lsm::runtime::disk_inspect(query_get(query,"path"),info,err)){code=404;return err_json(err);}
+     return lsm::runtime::disk_info_json(info);
+   }
+   if(method=="POST"&&path=="/api/disk/import"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     std::string dest=kv.count("dest")?kv["dest"]:lsm::core::resolve_vm_dir(root)+"/imported";
+     std::string name=kv.count("name")?kv["name"]:"imported";
+     auto mode=lsm::runtime::DiskImportMode::Auto;
+     if(kv["mode"]=="system")mode=lsm::runtime::DiskImportMode::System;
+     else if(kv["mode"]=="data")mode=lsm::runtime::DiskImportMode::Data;
+     else if(kv["mode"]=="wrap-gpt")mode=lsm::runtime::DiskImportMode::WrapGpt;
+     lsm::runtime::DiskImportResult res;std::string err;
+     if(!lsm::runtime::disk_import(kv["path"],dest,name,mode,res,err)){code=409;return err_json(err);}
+     std::string mark_err;bool marked=lsm::runtime::mark_imported_install(root,mark_err);
+     // Automatic part: build (if stale) + mount the guest-agent ISO for the
+     // next VM start. Installing inside macOS is NOT automatic: macOS never
+     // auto-runs ISO content and the guest is not booted on this disk yet,
+     // so the response names the two explicit routes instead of claiming
+     // the agent was installed. An ISO failure does not undo the import.
+     bool iso_attempted=false,iso_ok=false;std::string iso_out;
+     if(res.mode_used!="data"&&kv["no_agent_iso"]!="1"){
+       iso_attempted=true;
+       build_cfg();
+       fs::path script=exe_dir()/".."/"share"/"lsm"/"agent-iso.sh";
+       if(!fs::exists(script))script=fs::path(root)/"share"/"lsm"/"agent-iso.sh";
+       if(!fs::exists(script))script=fs::path(lsm::core::linux_home_dir())/".local/share/lsm/agent-iso.sh";
+       if(!fs::exists(script))iso_out="agent-iso.sh is not installed";
+       else{
+         int rc=run_argv({"/bin/sh","-c","LSM_ROOT=\"$1\" LSM_VM_NAME=\"$2\" sh \"$3\" mount","lsm-agent-iso",root,cfg.name,script.string()},&iso_out);
+         iso_ok=rc==0;
+       }
+     }
+     return "{\"ok\":true,\"mode\":\""+res.mode_used+"\",\"output\":\""+esc(res.output_path)
+       +"\",\"wrapped\":\""+esc(res.wrapped_path)+"\",\"note\":\""+esc(res.note)
+       +"\",\"imported_state_recorded\":"+(marked?"true":"false")
+       +",\"agent_iso\":{\"attempted\":"+(iso_attempted?"true":"false")
+       +",\"ok\":"+(iso_ok?"true":"false")+",\"output\":\""+esc(iso_out)
+       +"\",\"applies\":\"next-start\",\"auto_run_in_macos\":false}"
+       +",\"next_step\":\"After booting the imported macOS: run 'lsm guest-agent install' over SSH (Remote Login + LSM_GUEST_SSH_TARGET), or double-click install.command on the LSM_AGENT volume. macOS does not auto-run the ISO.\""
+       +",\"info\":"+lsm::runtime::disk_info_json(res.info)+"}";
+   }
+   if(method=="POST"&&path=="/api/disk/resize"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     uint64_t gib=std::strtoull(kv["size_gib"].c_str(),nullptr,10);
+     std::string note,err;
+     if(!lsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
+     return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
+   }
+   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
+   code=404;return err_json("unknown route: "+method+" "+path);
+ }
+ void idle_loop(){
+   while(!g_stop){
+     std::this_thread::sleep_for(std::chrono::seconds(10));
+     if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
+     if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&
+        std::chrono::steady_clock::now()-last_window_seen>std::chrono::minutes(10)){
+       vm.stop_graceful(15000);last_window_seen=std::chrono::steady_clock::now();
+     }
+   }
+ }
+};
+void serve_client(Daemon& d,int s){
+ timeval tv{15,0};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+ std::string req;char buf[8192];size_t header_end=std::string::npos;
+ while(req.size()<131072&&(header_end=req.find("\r\n\r\n"))==std::string::npos){
+   ssize_t n=::recv(s,buf,sizeof(buf),0);if(n<=0){::close(s);return;}req.append(buf,static_cast<size_t>(n));
+ }
+ if(header_end==std::string::npos){send_all(s,http_resp(431,err_json("headers too large")));::close(s);return;}
+ std::istringstream hs(req.substr(0,header_end));std::string method,raw,version;hs>>method>>raw>>version;
+ size_t content_length=0;std::string line;
+ while(std::getline(hs,line)){auto p=line.find(':');if(p==std::string::npos)continue;std::string k=line.substr(0,p);
+   std::transform(k.begin(),k.end(),k.begin(),[](unsigned char c){return std::tolower(c);});
+   if(k=="content-length"){try{content_length=std::stoull(line.substr(p+1));}catch(...){}}}
+ std::string body=req.substr(header_end+4);
+ while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
+ std::string path=raw,query;auto q=raw.find('?');if(q!=std::string::npos){path=raw.substr(0,q);query=raw.substr(q+1);}
+ int code=200;std::string type;std::string resp=d.handle(method,path,query,body,code,type);
+ send_all(s,http_resp(code,resp,type));::close(s);
+}
+} // namespace
+int main(int argc,char** argv){
+ std::signal(SIGINT,on_signal);std::signal(SIGTERM,on_signal);std::signal(SIGPIPE,SIG_IGN);
+ std::string root=lsm::core::resolve_lsm_root();
+ uint16_t port=lsm::core::resolve_manager_port();
+ for(int i=1;i<argc;++i){std::string a=argv[i];if(a=="--root"&&i+1<argc)root=argv[++i];else if(a=="--port"&&i+1<argc)port=static_cast<uint16_t>(std::stoi(argv[++i]));}
+ std::error_code ec;fs::create_directories(root,ec);
+ Daemon daemon(root);daemon.start_services();
+ int fd=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(fd<0){std::perror("socket");return 1;}
+ int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+ sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ if(::bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0||::listen(fd,64)!=0){std::perror("bind/listen manager port");return 1;}
+ std::cout<<"[lsmd] Linux Subsystem for macOS daemon listening on http://127.0.0.1:"<<port<<" root="<<root<<" ui="<<daemon.ui_dir<<"\n"<<std::flush;
+ std::thread idle([&]{daemon.idle_loop();});
+ while(!g_stop){
+   fd_set rf;FD_ZERO(&rf);FD_SET(fd,&rf);timeval tv{1,0};
+   int r=::select(fd+1,&rf,nullptr,nullptr,&tv);if(r<=0)continue;
+   int c=::accept(fd,nullptr,nullptr);if(c<0)continue;
+   std::thread([&daemon,c]{serve_client(daemon,c);}).detach();
+ }
+ ::close(fd);if(idle.joinable())idle.join();
+ return 0;
+}

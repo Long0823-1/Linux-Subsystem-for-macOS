@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Linux Subsystem for macOS
+Comment=Like WSL — but for macOS apps
+Exec=LsmManager
+Icon=lsm
+Terminal=false
+Categories=Utility;
+StartupWMClass=LsmManager

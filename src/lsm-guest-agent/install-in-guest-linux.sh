@@ -1,0 +1,226 @@
+#!/bin/sh
+# Install the LSM guest agent inside macOS for the Linux host.
+# Run after Setup Assistant, as the account that will use macOS apps.
+# sudo prompts in this terminal; no password is stored by LSM.
+#
+# One identity everywhere: fresh install, agent ISO and SSH install all end
+# with the same .app bundle (/usr/local/lib/lsm/lsm-guest-agent.app),
+# CFBundleIdentifier com.lsm.guestagent and the same signing policy, so the
+# Screen Recording TCC row keyed on that identity stays valid. The bare
+# /usr/local/bin/lsm-guest-agent binary an older offline setup installed is
+# replaced by a symlink into the bundle.
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUNDLE=${LSM_AGENT_BUNDLE:-/usr/local/lib/lsm/lsm-guest-agent.app}
+BIN_LINK=${LSM_AGENT_BIN_LINK:-/usr/local/bin/lsm-guest-agent}
+IDENTIFIER=com.lsm.guestagent
+SUDO=${LSM_AGENT_SUDO-sudo}
+CODESIGN=${LSM_AGENT_CODESIGN:-codesign}
+PMSET=${LSM_AGENT_PMSET:-pmset}
+LAUNCHCTL=${LSM_AGENT_LAUNCHCTL:-launchctl}
+POWER_DAEMON=${LSM_AGENT_POWER_DAEMON:-/Library/LaunchDaemons/com.lsm.powerpolicy.plist}
+STATE_DIR="$HOME/.local/share/lsm/guest-agent"
+run_root() { if [ -n "$SUDO" ]; then "$SUDO" "$@"; else "$@"; fi; }
+STAGE=$(mktemp -d /tmp/lsm-guest-agent.XXXXXX)
+trap 'rm -rf "$STAGE"' EXIT
+
+mkdir -p "$STAGE/lsm-guest-agent.app/Contents/MacOS" \
+         "$STAGE/lsm-guest-agent.app/Contents/Resources"
+if [ -f "$SCRIPT_DIR/lsm-guest-agent" ]; then
+  echo "==> Using prebuilt lsm-guest-agent (Command Line Tools not required)..."
+  cp "$SCRIPT_DIR/lsm-guest-agent" \
+    "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+else
+  echo "==> Building lsm-guest-agent..."
+  clang -O2 -Wall -fobjc-arc "$SCRIPT_DIR/lsm_guest_agent.m" \
+    -o "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent" \
+    -framework Foundation -framework AppKit -framework CoreGraphics
+fi
+chmod +x "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+
+if [ -f "$SCRIPT_DIR/Info.plist" ]; then
+  cp "$SCRIPT_DIR/Info.plist" "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
+else
+  cat > "$STAGE/lsm-guest-agent.app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>lsm-guest-agent</string>
+<key>CFBundleIdentifier</key><string>com.lsm.guestagent</string>
+<key>CFBundleName</key><string>lsm-guest-agent</string>
+<key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.2.5</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>
+</dict></plist>
+EOF
+fi
+if [ -f "$SCRIPT_DIR/lsm.png" ]; then
+  cp "$SCRIPT_DIR/lsm.png" \
+    "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"
+fi
+
+# Signing policy: ad-hoc, but with an identifier-only designated
+# requirement when codesign accepts it. The default ad-hoc requirement is
+# "identifier ... and cdhash ...", so every agent rebuild changed the
+# identity TCC had granted and rootless windows went black again. An
+# identifier-only requirement keeps the grant across updates. If codesign
+# refuses it, fall back to the default requirement; the host then re-grants
+# automatically after an update (temporary csr-active-config=0x02 boot).
+SIGNING=adhoc-cdhash
+if "$CODESIGN" --force --deep --sign - --identifier "$IDENTIFIER" \
+     -r "designated => identifier \"$IDENTIFIER\"" \
+     "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1; then
+  REQ=$("$CODESIGN" -d -r- "$STAGE/lsm-guest-agent.app" 2>/dev/null \
+        | sed -n 's/^designated => //p' | head -1)
+  case "$REQ" in
+    *"identifier \"$IDENTIFIER\""*)
+      case "$REQ" in *cdhash*) ;; *) SIGNING=stable-identifier ;; esac ;;
+  esac
+fi
+if [ "$SIGNING" != stable-identifier ]; then
+  "$CODESIGN" --force --deep --sign - --identifier "$IDENTIFIER" \
+    "$STAGE/lsm-guest-agent.app"
+  REQ=$("$CODESIGN" -d -r- "$STAGE/lsm-guest-agent.app" 2>/dev/null \
+        | sed -n 's/^designated => //p' | head -1)
+fi
+"$CODESIGN" --verify --deep --strict "$STAGE/lsm-guest-agent.app"
+echo "==> Agent identity: $IDENTIFIER signing=$SIGNING requirement=$REQ"
+
+echo "==> Installing $BUNDLE (sudo prompt follows)..."
+run_root mkdir -p "$(dirname "$BUNDLE")" "$(dirname "$BIN_LINK")"
+run_root rm -rf "$BUNDLE"
+run_root cp -R "$STAGE/lsm-guest-agent.app" "$BUNDLE"
+run_root chmod 755 "$BUNDLE/Contents/MacOS/lsm-guest-agent"
+# Replace any bare binary from an older install with a symlink into the
+# bundle, so every launch path resolves to the same TCC identity.
+run_root ln -sfn "$BUNDLE/Contents/MacOS/lsm-guest-agent" "$BIN_LINK"
+
+echo "==> Registering LaunchAgent com.lsm.guestagent..."
+mkdir -p "$HOME/Library/LaunchAgents"
+cat > "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lsm.guestagent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$BUNDLE/Contents/MacOS/lsm-guest-agent</string>
+        <string>4445</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/lsm-guest-agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/lsm-guest-agent.err</string>
+</dict>
+</plist>
+EOF
+"$LAUNCHCTL" bootout "gui/$(id -u)/com.lsm.guestagent" >/dev/null 2>&1 || true
+"$LAUNCHCTL" bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist" 2>/dev/null || \
+  "$LAUNCHCTL" load -w "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist"
+
+mkdir -p "$HOME/.local/share/lsm" "$STATE_DIR"
+for f in lsm-session-policy.sh lsm-tcc-grant.sh; do
+  if [ -f "$SCRIPT_DIR/$f" ]; then
+    cp "$SCRIPT_DIR/$f" "$HOME/.local/share/lsm/$f"
+    chmod +x "$HOME/.local/share/lsm/$f"
+  fi
+done
+
+# Power policy: PowerManagement defaults alone left powernap=1 on the
+# measured guest; only `pmset -a powernap 0` persisted. Apply it now,
+# verify it stuck, and install a LaunchDaemon so every boot re-applies it
+# (fresh installs get the same daemon from the offline setup).
+echo "==> Applying power policy (sleep/display/disk/powernap off)..."
+cat > "$STAGE/com.lsm.powerpolicy.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.powerpolicy</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/pmset</string><string>-a</string>
+    <string>sleep</string><string>0</string>
+    <string>displaysleep</string><string>0</string>
+    <string>disksleep</string><string>0</string>
+    <string>powernap</string><string>0</string>
+    <string>standby</string><string>0</string>
+    <string>autopoweroff</string><string>0</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+run_root mkdir -p "$(dirname "$POWER_DAEMON")"
+run_root cp "$STAGE/com.lsm.powerpolicy.plist" "$POWER_DAEMON"
+run_root chown root:wheel "$POWER_DAEMON" 2>/dev/null || true
+run_root chmod 644 "$POWER_DAEMON"
+run_root "$LAUNCHCTL" bootstrap system "$POWER_DAEMON" >/dev/null 2>&1 || \
+  run_root "$LAUNCHCTL" kickstart -k system/com.lsm.powerpolicy >/dev/null 2>&1 || true
+POWERNAP=failed
+attempt=0
+while [ $attempt -lt 3 ]; do
+  run_root "$PMSET" -a sleep 0 displaysleep 0 disksleep 0 powernap 0 \
+    standby 0 autopoweroff 0 >/dev/null 2>&1 || true
+  value=$("$PMSET" -g 2>/dev/null | awk '$1=="powernap" {print $2; exit}')
+  if [ "$value" = 0 ]; then POWERNAP=0; break; fi
+  attempt=$((attempt + 1)); sleep 1
+done
+echo "powernap=$POWERNAP"
+[ "$POWERNAP" = 0 ] || \
+  echo "WARNING: powernap did not turn off; run: sudo pmset -a powernap 0" >&2
+
+# Record the identity this install finalized. A changed requirement means
+# any previous TCC grant no longer matches, so a re-grant is required.
+PREV_REQ=
+[ -f "$STATE_DIR/identity.txt" ] && \
+  PREV_REQ=$(sed -n 's/^requirement=//p' "$STATE_DIR/identity.txt" | head -1)
+{
+  printf 'identifier=%s\n' "$IDENTIFIER"
+  printf 'bundle=%s\n' "$BUNDLE"
+  printf 'signing=%s\n' "$SIGNING"
+  printf 'requirement=%s\n' "$REQ"
+} > "$STATE_DIR/identity.txt"
+if [ -n "$PREV_REQ" ] && [ "$PREV_REQ" != "$REQ" ]; then
+  echo "agent_identity_changed=true (Screen Recording will be re-granted)"
+else
+  echo "agent_identity_changed=false"
+fi
+
+# Screen Recording: try the automatic grant now. It succeeds when this
+# boot has filesystem protections relaxed (host csr cycle) or the row is
+# already writable; under full SIP it reports needs_user and the host
+# either runs the csr cycle or the Manager shows the manual toggle.
+GRANT=unknown
+if [ -f "$HOME/.local/share/lsm/lsm-tcc-grant.sh" ]; then
+  set +e
+  grant_out=$(LSM_TCC_BUNDLE="$BUNDLE" LSM_TCC_IDENTIFIER="$IDENTIFIER" \
+    sh "$HOME/.local/share/lsm/lsm-tcc-grant.sh" 2>&1)
+  grant_rc=$?
+  set -e
+  printf '%s\n' "$grant_out"
+  case "$grant_out" in
+    *screen_recording_grant=granted*) GRANT=granted ;;
+    *screen_recording_grant=needs_user*) GRANT=needs_user ;;
+    *) GRANT=failed ;;
+  esac
+  [ $grant_rc -eq 0 ] || true
+fi
+echo "screen_recording_grant=$GRANT"
+
+echo "==> Guest agent installed. It listens on TCP 4445 for the Linux host."
+if [ "$GRANT" != granted ]; then
+  echo "    Screen Recording is not granted yet. LSM grants it automatically"
+  echo "    during fresh install / 'lsm guest-agent install' (one temporary"
+  echo "    csr-active-config=0x02 boot, restored afterwards). Otherwise allow"
+  echo "    lsm-guest-agent in System Settings > Privacy & Security >"
+  echo "    Screen & System Audio Recording if rootless windows stay black."
+fi
+echo "    Auto-login/keep-awake: sh ~/.local/share/lsm/lsm-session-policy.sh enable"

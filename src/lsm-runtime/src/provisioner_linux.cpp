@@ -1,0 +1,706 @@
+#include "lsm/provisioner.hpp"
+#include "lsm/app_registry.hpp"
+#include "lsm/guest_app_sync.hpp"
+#include "lsm/host_probe.hpp"
+#include "lsm/qemu_extra_args.hpp"
+#include "lsm/qmp_unix.hpp"
+#include "lsm/recovery_script.hpp"
+#include "lsm/setup_assistant.hpp"
+#include "lsm/tcc_grant.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <netinet/in.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+namespace lsm::runtime {
+namespace fs=std::filesystem;
+namespace {
+std::string esc(const std::string& s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if(c=='\n')o+="\\n";else o+=c;}return o;}
+bool executable(const fs::path& p){return ::access(p.c_str(),X_OK)==0;}
+std::string find_in_path(const char* name){
+ const char* path=std::getenv("PATH");if(!path)return {};std::string p=path;size_t s=0;
+ while(s<=p.size()){auto e=p.find(':',s);std::string d=p.substr(s,e==std::string::npos?std::string::npos:e-s);if(d.empty())d=".";fs::path c=fs::path(d)/name;if(executable(c))return c.string();if(e==std::string::npos)break;s=e+1;}
+ return {};
+}
+int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
+ int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
+ if(pid==0){if(!root.empty()){::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
+   std::string cfg=root+"/xdg-config";if(::access(cfg.c_str(),F_OK)==0)::setenv("XDG_CONFIG_HOME",cfg.c_str(),1);}
+   // lsmd is often started outside the graphical session. reims-ctl needs
+   // the session bus/display to open the full-desktop window, so recover
+   // the standard per-user runtime locations when they are absent.
+   std::string runtime="/run/user/"+std::to_string(::getuid());
+   if(::access(runtime.c_str(),F_OK)==0){
+     if(!std::getenv("XDG_RUNTIME_DIR"))::setenv("XDG_RUNTIME_DIR",runtime.c_str(),1);
+     if(!std::getenv("DBUS_SESSION_BUS_ADDRESS"))::setenv("DBUS_SESSION_BUS_ADDRESS",("unix:path="+runtime+"/bus").c_str(),1);
+     if(!std::getenv("DISPLAY"))::setenv("DISPLAY",":0",1);
+     if(!std::getenv("WAYLAND_DISPLAY")){
+       std::error_code ec;
+       for(auto& e:fs::directory_iterator(runtime,ec)){
+         std::string n=e.path().filename().string();
+         if(n.rfind("wayland-",0)==0&&n.find(".lock")==std::string::npos){::setenv("WAYLAND_DISPLAY",n.c_str(),1);break;}
+       }
+     }
+     if(!std::getenv("XAUTHORITY")){
+       std::error_code ec;
+       for(auto& e:fs::directory_iterator(runtime,ec)){
+         std::string n=e.path().filename().string();
+         if(n.rfind("xauth_",0)==0){::setenv("XAUTHORITY",e.path().string().c_str(),1);break;}
+       }
+     }
+   }
+   if(const char* home=std::getenv("HOME");home&&*home){
+     std::string deps=std::string(home)+"/.local/opt/reims-deps/usr/lib";
+     if(::access(deps.c_str(),F_OK)==0){
+       const char* old=std::getenv("LD_LIBRARY_PATH");
+       ::setenv("LD_LIBRARY_PATH",(deps+(old&&*old?":"+std::string(old):"")).c_str(),1);}}
+   ::dup2(pipefd[1],STDOUT_FILENO);::dup2(pipefd[1],STDERR_FILENO);int dn=::open("/dev/null",O_RDONLY);if(dn>=0)::dup2(dn,STDIN_FILENO);::close(pipefd[0]);::close(pipefd[1]);
+   std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);}
+ ::close(pipefd[1]);char buf[4096];ssize_t n;out.clear();while((n=::read(pipefd[0],buf,sizeof(buf)))>0){out.append(buf,static_cast<size_t>(n));if(out.size()>262144)out.erase(0,out.size()-262144);}
+ ::close(pipefd[0]);int st=0;::waitpid(pid,&st,0);return WIFEXITED(st)?WEXITSTATUS(st):1;
+}
+bool tcp_open(uint16_t port){
+ int s=::socket(AF_INET,SOCK_STREAM,0);if(s<0)return false;timeval tv{2,0};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+ sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ bool ok=::connect(s,reinterpret_cast<sockaddr*>(&a),sizeof(a))==0;::close(s);return ok;
+}
+void sleep_s(int s){std::this_thread::sleep_for(std::chrono::seconds(s));}
+std::string read_all(const fs::path& p){std::ifstream f(p,std::ios::binary);return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());}
+fs::path exe_dir(){char buf[4096]{};ssize_t n=::readlink("/proc/self/exe",buf,sizeof(buf)-1);if(n<=0)return fs::current_path();return fs::path(std::string(buf,static_cast<size_t>(n))).parent_path();}
+std::string find_stage_script(const std::string& root){
+ std::vector<fs::path> cand;
+ if(const char* e=(std::getenv("LSM_FRESH_INSTALL_ASSET_DIR")?std::getenv("LSM_FRESH_INSTALL_ASSET_DIR"):std::getenv("WSM_FRESH_INSTALL_ASSET_DIR"));e&&*e)cand.push_back(fs::path(e)/"guest/lsm-stage-installer.sh");
+ cand.push_back(exe_dir()/".."/"share"/"lsm"/"guest"/"lsm-stage-installer.sh");
+ cand.push_back(fs::path(root)/"share"/"lsm"/"guest"/"lsm-stage-installer.sh");
+ if(const char* h=std::getenv("HOME");h&&*h)cand.push_back(fs::path(h)/".local"/"share"/"lsm"/"guest"/"lsm-stage-installer.sh");
+ cand.push_back(fs::path(root)/"src"/"lsm-guest"/"provision"/"lsm-stage-installer.sh");
+ cand.push_back(exe_dir()/".."/".."/"src"/"lsm-guest"/"provision"/"lsm-stage-installer.sh");
+ cand.push_back(fs::current_path()/"src"/"lsm-guest"/"provision"/"lsm-stage-installer.sh");
+ for(auto&c:cand){std::error_code ec;auto n=fs::weakly_canonical(c,ec);if(fs::is_regular_file(n,ec))return n.string();}
+ return {};
+}
+enum class Verdict{None,Green,Red};
+Verdict read_verdict(const std::vector<uint8_t>& px){
+ size_t green=0,red=0,total=px.size()/3;if(!total)return Verdict::None;
+ for(size_t i=0;i+2<px.size();i+=9){int r=px[i],g=px[i+1],b=px[i+2];
+  if(g>120&&g>r+40&&g>b+40)++green;else if(r>140&&r>g+50&&r>b+50)++red;}
+ double gf=static_cast<double>(green)/(total/3.0),rf=static_cast<double>(red)/(total/3.0);
+ if(gf>0.04&&gf>rf)return Verdict::Green;
+ if(rf>0.04)return Verdict::Red;
+ return Verdict::None;
+}
+const char* kColourFns="G(){ printf '\\033[48;2;0;200;0m'; printf '\\033[2J\\033[3J\\033[H'; }; R(){ printf '\\033[48;2;220;0;0m'; printf '\\033[2J\\033[3J\\033[H'; };";
+}
+const char* prov_state_name(ProvState s){
+ switch(s){case ProvState::Idle:return "idle";case ProvState::Preparing:return "preparing";case ProvState::Downloading:return "downloading";
+ case ProvState::CreatingRuntime:return "creating";case ProvState::BootingRecovery:return "booting";case ProvState::PreparingDisk:return "preparing-disk";
+ case ProvState::CopyingInstaller:return "copying";case ProvState::Installing:return "installing";case ProvState::FirstBoot:return "first-boot";
+ case ProvState::Finishing:return "finishing";case ProvState::Ready:return "ready";case ProvState::Failed:return "failed";}return "idle";
+}
+Provisioner::Provisioner(std::string root):root_(std::move(root)){
+ vm_dir_=core::resolve_vm_dir(root_);
+ std::vector<fs::path> candidates={fs::path(root_)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root_)/"runtime"/"reims-ctl"/"bin"/"reims-ctl",fs::path(root_)/"bin"/"reims-ctl"};
+ if(const char* home=std::getenv("HOME");home&&*home){candidates.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");candidates.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
+ for(auto&c:candidates)if(executable(c)){reims_ctl_=c.string();break;}
+ if(reims_ctl_.empty())reims_ctl_=find_in_path("reims-ctl");
+ qemu_img_=find_in_path("qemu-img");
+ share_dir_=root_+"/fs";
+ bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
+ FreshInstallState st;
+ if(disk&&load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
+   snap_.state=ProvState::Failed;snap_.percent=90;snap_.title="macOS setup needs your settings again";
+   snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
+   snap_.error=snap_.detail;
+ }else if(disk){
+   snap_.state=ProvState::Ready;snap_.percent=100;snap_.title="macOS is ready";
+ }else{
+   snap_.state=ProvState::Idle;snap_.title="macOS setup required";
+   snap_.detail=reims_ctl_.empty()?"Linux reims-ctl runtime component is missing":"Enter your macOS account and locale settings to install";
+ }
+}
+Provisioner::~Provisioner(){if(worker_.joinable())worker_.join();}
+void Provisioner::log(const std::string& line) const {
+ std::error_code ec;fs::create_directories(fs::path(root_)/"logs",ec);
+ std::ofstream f(fs::path(root_)/"logs"/"provisioner.log",std::ios::app);f<<line<<"\n";
+}
+namespace {
+void stage_for(ProvState s,const std::string& title,std::string& stage,int& index){
+ switch(s){
+  case ProvState::Idle: case ProvState::Preparing: stage="preflight";index=1;break;
+  case ProvState::Downloading: stage="download";index=2;break;
+  case ProvState::CreatingRuntime: stage="vm-create";index=3;break;
+  case ProvState::BootingRecovery: case ProvState::PreparingDisk:
+  case ProvState::CopyingInstaller: stage="installer-prep";index=4;break;
+  case ProvState::Installing: stage="macos-install";index=5;break;
+  case ProvState::FirstBoot:
+   if(title.find("account")!=std::string::npos){stage="offline-provisioning";index=6;}
+   else if(title.find("Checking")!=std::string::npos){stage="desktop-check";index=8;}
+   else {stage="first-boot";index=7;}
+   break;
+  case ProvState::Finishing: stage="guest-sync";index=9;break;
+  case ProvState::Ready: stage="done";index=10;break;
+  case ProvState::Failed: break;  // keep the stage that failed
+ }
+}
+uint64_t allocated_bytes(const fs::path& p){
+ struct stat st{};if(::stat(p.c_str(),&st)!=0)return 0;
+ return static_cast<uint64_t>(st.st_blocks)*512;
+}
+}  // namespace
+void Provisioner::set(ProvState s,double pct,const std::string& title,const std::string& detail){
+ std::lock_guard<std::mutex> lk(mu_);
+ std::string stage=snap_.stage;int index=snap_.stage_index;
+ stage_for(s,title,stage,index);
+ if(stage!=snap_.stage){snap_.stage=stage;snap_.stage_index=index;
+   snap_.stage_started_epoch=static_cast<int64_t>(std::time(nullptr));}
+ snap_.state=s;snap_.title=title;snap_.detail=detail;
+ // No fabricated percentages: only Ready is a measured 100%.
+ snap_.percent=(s==ProvState::Ready)?100:-1;
+ snap_.stage_percent=(s==ProvState::Ready)?100:-1;
+ (void)pct;
+ if(s!=ProvState::Failed){snap_.error.clear();snap_.resumable=false;}
+}
+void Provisioner::fail(const std::string& why){
+ {std::lock_guard<std::mutex> lk(mu_);snap_.state=ProvState::Failed;snap_.error=why;snap_.title="macOS setup failed";snap_.detail=why;
+  snap_.percent=-1;snap_.stage_percent=-1;snap_.resumable=true;}
+ log("FAIL: "+why);
+}
+ProvSnapshot Provisioner::snapshot() const {std::lock_guard<std::mutex> lk(mu_);return snap_;}
+std::string Provisioner::to_json() const {
+ auto s=snapshot();FreshInstallState st;bool have=load_fresh_install_state(root_,st);
+ // Measured download bytes: allocated size of the in-progress installer.
+ uint64_t bytes=0;
+ {
+   std::error_code ec;fs::path dir=fs::path(root_)/"runtime"/"reims-ctl"/"installers";
+   for(auto& e:fs::directory_iterator(dir,ec)){
+     std::string name=e.path().filename().string();
+     if(name.size()>5&&name.compare(name.size()-5,5,".part")==0)
+       bytes=std::max(bytes,allocated_bytes(e.path()));
+   }
+   if(bytes==0&&s.stage_index>=4)bytes=allocated_bytes(fs::path(vm_dir_)/"disk.qcow2");
+ }
+ if(s.state==ProvState::Ready){s.stage="done";s.stage_index=10;s.stage_percent=100;s.percent=100;}
+ int64_t now=static_cast<int64_t>(std::time(nullptr));
+ int64_t elapsed=s.started_epoch?std::max<int64_t>(0,now-s.started_epoch):0;
+ int64_t stage_elapsed=s.stage_started_epoch?std::max<int64_t>(0,now-s.stage_started_epoch):0;
+ bool vm_exists=fs::exists(fs::path(vm_dir_)/"disk.qcow2");
+ std::ostringstream o;
+ o<<"{\"state\":\""<<prov_state_name(s.state)<<"\",\"percent\":"<<s.percent
+  <<",\"stage\":\""<<s.stage<<"\",\"stage_index\":"<<s.stage_index
+  <<",\"stage_count\":"<<s.stage_count<<",\"stage_percent\":"<<s.stage_percent
+  <<",\"indeterminate\":"<<(s.stage_percent<0?"true":"false")
+  <<",\"bytes_done\":"<<bytes
+  <<",\"elapsed_sec\":"<<elapsed<<",\"stage_elapsed_sec\":"<<stage_elapsed
+  <<",\"started_epoch\":"<<s.started_epoch
+  <<",\"resumable\":"<<(s.resumable?"true":"false")
+  <<",\"title\":\""<<esc(s.title)
+  <<"\",\"detail\":\""<<esc(s.detail)<<"\",\"error\":\""<<esc(s.error)
+  <<"\",\"busy\":"<<(busy()?"true":"false")<<",\"running\":"<<(busy()?"true":"false")
+  <<",\"vm_exists\":"<<(vm_exists?"true":"false")
+  <<",\"platform\":\"linux\",\"reims_ctl\":\""<<esc(reims_ctl_)<<"\",\"vm_dir\":\""<<esc(vm_dir_)
+  <<"\",\"origin\":\""<<(have?esc(st.origin):"")<<"\",\"phase\":\""<<(have?esc(st.phase):"")<<"\"}";
+ return o.str();
+}
+uint64_t Provisioner::runtime_free_bytes() const {
+ std::error_code ec;fs::create_directories(root_,ec);struct statvfs sv{};if(::statvfs(root_.c_str(),&sv)!=0)return 0;
+ return static_cast<uint64_t>(sv.f_bavail)*sv.f_frsize;
+}
+uint64_t Provisioner::disk_bytes() const {std::error_code ec;auto s=fs::file_size(fs::path(vm_dir_)/"disk.qcow2",ec);return ec?0:s;}
+ProvPlan Provisioner::plan() const {
+ ProvPlan p;p.whpx_ready=core::probe_kvm().accessible;p.free_bytes=runtime_free_bytes();p.drive=root_;p.drive_kind="unknown";p.minutes=60;
+ fs::path inst=fs::path(root_)/"runtime"/"reims-ctl"/"installers";std::error_code ec;
+ if(fs::is_directory(inst,ec))for(auto&e:fs::directory_iterator(inst,ec)){
+   std::string n=e.path().filename().string();
+   if(n.find("-offline-installer.img")!=std::string::npos&&n.find(".part")==std::string::npos&&e.is_regular_file(ec)&&e.file_size(ec)>1000000000){
+     p.reuse_installer=true;p.installer_path=e.path().string();break;
+   }
+ }
+ p.download_bytes=p.reuse_installer?0:19700000000ull;
+ p.disk_needed_bytes=140ull*1024*1024*1024;
+ return p;
+}
+int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* out) const {
+ if(reims_ctl_.empty())return 127;
+ std::vector<std::string> argv={reims_ctl_};argv.insert(argv.end(),args.begin(),args.end());
+ std::string captured;int rc=run_capture(argv,captured,root_);if(out)*out=captured;
+ std::string joined;for(auto&a:args)joined+=a+" ";
+ log("reims-ctl "+joined+"-> "+std::to_string(rc)+"\n"+captured);return rc;
+}
+int Provisioner::reims(const std::string& args,std::string* out) const {
+ std::vector<std::string> argv;std::istringstream is(args);std::string tok;while(is>>tok)argv.push_back(tok);
+ return reims_argv(argv,out);
+}
+bool Provisioner::vm_running() const {
+ std::string resp;return core::QmpUnixClient(vm_dir_+"/qmp.sock").execute("{\"execute\":\"query-status\"}",resp,1500);
+}
+bool Provisioner::screen_dump(std::vector<uint8_t>& rgb,int& w,int& h) const {
+ std::string ppm=root_+"/cache/tmp/prov_screen.ppm",err;
+ std::error_code ec;fs::create_directories(fs::path(ppm).parent_path(),ec);
+ if(!core::QmpUnixClient(vm_dir_+"/qmp.sock").capture_screendump_ppm(ppm,err))return false;
+ std::ifstream f(ppm,std::ios::binary);std::string magic;int maxv=0;
+ f>>magic>>w>>h>>maxv;f.get();
+ if(magic!="P6"||w<=0||h<=0||maxv!=255)return false;
+ rgb.resize(static_cast<size_t>(w)*h*3);
+ f.read(reinterpret_cast<char*>(rgb.data()),static_cast<std::streamsize>(rgb.size()));
+ return static_cast<size_t>(f.gcount())==rgb.size();
+}
+bool Provisioner::terminal_visible() const {
+ std::vector<uint8_t> px;int w=0,h=0;if(!screen_dump(px,w,h))return false;
+ size_t hit=0,n=0;
+ for(int y=0;y<h;y+=6)for(int x=0;x<w;x+=6,++n){
+   const uint8_t* p=&px[(static_cast<size_t>(y)*w+x)*3];
+   if(std::abs(p[0]-38)<=9&&std::abs(p[1]-44)<=9&&std::abs(p[2]-56)<=9&&p[2]>=p[0]+10)++hit;
+ }
+ return n&&hit*20>n;
+}
+bool Provisioner::guest_shell(const std::string& cmd,const std::string& failure_log){
+ core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ std::string failure=failure_log.empty()?"R":"{ R; printf '\\033[H'; tail -n 20 '"+failure_log+"'; }";
+ std::string line=std::string(kColourFns)+" printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H';\n( "+cmd+"\n) && G || "+failure;
+ log("guest$ "+cmd);
+ if(!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n"))return false;
+ for(int i=0;i<60;++i){std::vector<uint8_t> px;int w=0,h=0;
+   if(screen_dump(px,w,h)&&read_verdict(px)==Verdict::None)break;sleep_s(1);}
+ return q.type_ascii_text(line+"\n");
+}
+namespace {
+Verdict wait_verdict(const std::function<bool(std::vector<uint8_t>&,int&,int&)>& dump,int timeout_s){
+ for(int t=0;t<timeout_s;t+=3){
+   std::vector<uint8_t> px;int w=0,h=0;
+   if(dump(px,w,h)){auto v=read_verdict(px);if(v!=Verdict::None)return v;}
+   sleep_s(3);
+ }
+ return Verdict::None;
+}
+}
+bool Provisioner::open_recovery_terminal(){
+ core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ for(int attempt=0;attempt<4;++attempt){
+   q.send_key_qcode("esc");std::this_thread::sleep_for(std::chrono::milliseconds(800));
+   q.send_key_combo({"shift","meta_l","t"},100);sleep_s(6);
+   if(!terminal_visible()){
+     q.send_mouse_click(static_cast<int>(122.0/872*32767),static_cast<int>(7.0/492*32767));
+     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+     q.send_mouse_click(static_cast<int>(125.0/872*32767),static_cast<int>(48.0/492*32767));
+     sleep_s(5);
+   }
+   if(terminal_visible()){
+     q.send_key_combo({"ctrl","c"},100);sleep_s(3);
+     if(guest_shell("true")&&wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},30)==Verdict::Green)return true;
+   }
+   log("Recovery Terminal not confirmed, retrying");
+   q.send_key_qcode("esc");sleep_s(5);
+ }
+ return false;
+}
+bool Provisioner::boot_into_recovery(){
+ core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ for(int attempt=0;attempt<4;++attempt){
+   reims("stop "+vm_+" --force");
+   for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+   sleep_s(3);
+   if(reims("start --headless "+vm_)!=0)continue;
+   for(int i=0;i<50;++i){std::string r;if(q.execute("{\"execute\":\"query-status\"}",r,500))break;
+     std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+   auto t0=std::chrono::steady_clock::now();
+   while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(25)){
+     std::string r;
+     q.execute(core::build_input_key_event_cmd({{"meta_l",true},{"r",true}}),r,1000);
+     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+     q.execute(core::build_input_key_event_cmd({{"r",false}}),r,1000);
+     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+   }
+   {std::string r;q.execute(core::build_input_key_event_cmd({{"meta_l",false}}),r,1000);}
+   // Wait for a settled, lit UI before typing anything.
+   uint64_t prev=0;int settled=0;
+   for(int t=0;t<300;t+=5){
+     sleep_s(5);
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(!screen_dump(px,w,h)){settled=0;prev=0;continue;}
+     uint64_t sig=1469598103934665603ull;size_t lit=0,n=0;
+     for(int y=0;y<h;y+=8)for(int x=0;x<w;x+=8,++n){
+       const uint8_t* p=&px[(static_cast<size_t>(y)*w+x)*3];
+       sig=(sig^(p[0]>>3)^((p[1]>>3)<<5)^((p[2]>>3)<<10))*1099511628211ull;
+       if(p[0]+p[1]+p[2]>60)++lit;
+     }
+     if(!n||lit*20<=n){settled=0;prev=0;continue;}
+     settled=(sig==prev)?settled+1:0;prev=sig;
+     if(settled>=3)break;
+     if(t>=295)sig=0;
+   }
+   if(open_recovery_terminal())return true;
+   log("Recovery boot attempt failed");
+ }
+ return false;
+}
+bool Provisioner::begin(bool license_accepted,std::string& err){
+ if(!license_accepted){err="Apple's license must be accepted before macOS can be installed.";return false;}
+ FreshInstallState st;
+ if(load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
+   err="Re-enter your macOS account and locale settings to resume setup; the password is not stored.";
+   return false;
+ }
+ if(fs::exists(fs::path(vm_dir_)/"disk.qcow2")){
+   err="A macOS disk already exists. Fresh-install settings apply only to a new install; imported disks use the manual guest-session steps.";
+   return false;
+ }
+ err="Enter your macOS account name, display name, password, language, region, keyboard and time zone before installing.";
+ return false;
+}
+bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,std::string& err){
+ if(!license_accepted){settings.wipe_password();err="Apple's license must be accepted before macOS can be installed.";return false;}
+ if(!validate_fresh_install_settings(settings,err)){settings.wipe_password();return false;}
+ FreshInstallState st;bool have=load_fresh_install_state(root_,st);
+ bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
+ if(disk&&(!have||st.origin!="fresh")){
+   settings.wipe_password();
+   err="A macOS disk already exists and is not a LSM fresh install. It was not modified; imported disks use the manual guest-session steps.";
+   return false;
+ }
+ if(disk&&have&&st.phase=="ready"){
+   settings.wipe_password();set(ProvState::Ready,100,"macOS is ready");return true;
+ }
+ if(running_.exchange(true)){settings.wipe_password();err="macOS setup is already running";return false;}
+ if(worker_.joinable())worker_.join();
+ fresh_settings_=std::move(settings);has_fresh_settings_=true;
+ {std::lock_guard<std::mutex> lk(mu_);
+  snap_.started_epoch=static_cast<int64_t>(std::time(nullptr));
+  snap_.stage_started_epoch=snap_.started_epoch;snap_.resumable=false;}
+ set(ProvState::Preparing,-1,"Checking this PC","KVM, storage and runtime components");
+ worker_=std::thread([this]{run();running_=false;});
+ return true;
+}
+namespace {
+int ssh_run(const std::string& root,const std::string& user,int port,
+            const std::string& remote,std::string& out){
+ return run_capture({"ssh","-i",fresh_install_ssh_key_path(root),"-o","IdentitiesOnly=yes",
+   "-o","BatchMode=yes","-o","StrictHostKeyChecking=no","-o","UserKnownHostsFile=/dev/null",
+   "-o","LogLevel=ERROR","-o","ConnectTimeout=8","-p",std::to_string(port),
+   user+"@127.0.0.1",remote},out);
+}
+void hostfwd_add(const std::string& vm_dir,int ssh_port){
+ // reims-ctl forwards SSH when configured; the guest-agent forward has no
+ // reims option, so add both loopback forwards through QMP (duplicates
+ // are harmless errors). Without this the agent never connects after a
+ // plain vm/start.
+ core::QmpUnixClient q(vm_dir+"/qmp.sock");std::string resp;
+ auto add=[&](int host_port,int guest_port){
+   q.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+     +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}",resp,1500);
+ };
+ add(ssh_port,22);add(core::resolve_agent_port(),4445);
+}
+bool ssh_desktop_ready(const std::string& root,const std::string& user,int port){
+ std::string out;
+ std::string remote="sudo -n true && [ \"$(stat -f %Su /dev/console)\" = "+user+
+   " ] && pgrep -x Finder >/dev/null && ! pgrep -x 'Setup Assistant' >/dev/null";
+ int rc=run_capture({"ssh","-i",fresh_install_ssh_key_path(root),"-o","IdentitiesOnly=yes",
+   "-o","BatchMode=yes","-o","StrictHostKeyChecking=no","-o","UserKnownHostsFile=/dev/null",
+   "-o","LogLevel=ERROR","-o","ConnectTimeout=8","-p",std::to_string(port),
+   user+"@127.0.0.1",remote},out);
+ return rc==0;
+}
+}
+void Provisioner::run(){
+ std::string grant_status;
+ auto finish_fail=[&](const std::string& why,const std::string& phase){
+   erase_fresh_install_payload(root_);
+   if(has_fresh_settings_)fresh_settings_.wipe_password();
+   FreshInstallState st;st.origin="fresh";st.phase=phase;
+   if(has_fresh_settings_)st.settings=fresh_settings_;
+   st.settings.password.clear();st.last_error=why;st.screen_recording=grant_status;
+   std::string e;save_fresh_install_state(root_,st,e);
+   fail(why);
+ };
+ if(!has_fresh_settings_){fail("Fresh-install settings are missing.");return;}
+ FreshInstallState prior;bool have_prior=load_fresh_install_state(root_,prior);
+ std::string resume_phase=have_prior?prior.phase:"";
+ {
+   FreshInstallState st;st.origin="fresh";
+   st.phase=resume_phase.empty()?"prepared":resume_phase;
+   st.settings=fresh_settings_;st.settings.password.clear();
+   std::string e;if(!save_fresh_install_state(root_,st,e)){finish_fail(e,"failed");return;}
+ }
+ if(reims_ctl_.empty()){
+   finish_fail("Linux runtime components are missing: reims-ctl is not installed. Run packaging/linux/install-reims.sh, then retry.","needs-password");
+   return;
+ }
+ auto host=core::probe_host_system(root_);
+ if(!host.kvm.accessible){finish_fail("KVM is not accessible (/dev/kvm): "+host.kvm.error_detail,"needs-password");return;}
+ bool disk_exists=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
+ std::string out;
+ if(!disk_exists){
+   set(ProvState::Downloading,5,"Downloading macOS from Apple","Offline installer; your account and locale settings are already saved");
+   uint32_t cpus=6,ram=8192;core::compute_recommended_guest_resources(cpus,ram);
+   std::string prev_lang=fresh_settings_.language+":0";
+   int rc=reims_argv({"create",vm_,"--macos","tahoe","--offline",
+     "--prev-lang",prev_lang,"--memory",std::to_string(ram/1024)+"G",
+     "--cpus",std::to_string(cpus),"--ssh-port",std::to_string(ssh_port_),
+     "--network","false","--audio","false"},&out);
+   if(rc!=0){finish_fail("reims-ctl create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.","needs-password");return;}
+ }
+ bool need_install=resume_phase.empty()||resume_phase=="prepared"||resume_phase=="installing"||resume_phase=="failed"||resume_phase=="needs-password";
+ if(need_install){
+   // If a previous run already reached Setup Assistant, skip reinstalling.
+   bool setup_screen=false;
+   if(disk_exists&&vm_running()){
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(screen_dump(px,w,h)&&recognize_setup_assistant(px.data(),w,h).step!=SetupAssistantStep::Unknown)
+       setup_screen=true;
+   }
+   if(!setup_screen){
+     set(ProvState::BootingRecovery,42,"Starting the macOS installer");
+     if(!vm_running()&&reims("start --headless "+vm_)!=0){finish_fail("The macOS installer didn't start.","needs-password");return;}
+     // Wait for Recovery UI, then Terminal.
+     bool terminal=false;
+     for(int t=0;t<600&&!terminal;t+=5){
+       std::vector<uint8_t> px;int w=0,h=0;
+       if(screen_dump(px,w,h)){
+         if(recognize_setup_assistant(px.data(),w,h).step!=SetupAssistantStep::Unknown){setup_screen=true;break;}
+         size_t lit=0,n=0;
+         for(size_t i=0;i+2<px.size();i+=3*97){++n;if(px[i]+px[i+1]+px[i+2]>60)++lit;}
+         if(n&&lit*20>n){sleep_s(15);terminal=open_recovery_terminal();break;}
+       }
+       sleep_s(5);
+     }
+     if(!setup_screen&&!terminal){finish_fail("LSM couldn't take control of the macOS installer.","needs-password");return;}
+     if(terminal){
+       const std::string pick_target=
+         "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
+         "I=$(diskutil info -plist \"$c\" 2>/dev/null) || continue; "
+         "M=$(printf '%s' \"$I\" | plutil -extract MountPoint raw -o - - 2>/dev/null); "
+         "W=$(printf '%s' \"$I\" | plutil -extract WritableVolume raw -o - - 2>/dev/null); "
+         "[ \"$M\" = \"$c\" ] && [ \"$W\" = true ] && V=$c; done; [ -n \"$V\" ]";
+       set(ProvState::PreparingDisk,46,"Preparing the disk");
+       if(!guest_shell("if ( "+pick_target+" ); then true; "
+           "elif [ -e '/Volumes/Macintosh HD' ] || [ -e /Volumes/MacintoshHD ]; then false; else "
+           "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
+           "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
+           "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi")||
+          wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},180)!=Verdict::Green){
+         finish_fail("The disk for macOS couldn't be prepared.","needs-password");return;
+       }
+       std::string stage_path=find_stage_script(root_);
+       std::string stage=read_all(stage_path);
+       stage.erase(std::remove(stage.begin(),stage.end(),'\r'),stage.end());
+       if(stage.empty()){finish_fail("The installer preparation script is missing. Reinstall LSM.","needs-password");return;}
+       set(ProvState::CopyingInstaller,50,"Copying the installer","This takes a few minutes");
+       if(!guest_shell("(\n"+pick_target+" &&\n"+recovery_script_transfer(stage,"/tmp/lsm-stage-installer.sh")+
+             " &&\nsh /tmp/lsm-stage-installer.sh \"$V\"\n) > /tmp/lsm-copy.log 2>&1","/tmp/lsm-copy.log")||
+          wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},7200)!=Verdict::Green){
+         finish_fail("The macOS installer couldn't be copied to the disk.","needs-password");return;
+       }
+       {
+         FreshInstallState st;st.origin="fresh";st.phase="installing";
+         st.settings=fresh_settings_;st.settings.password.clear();
+         std::string e;save_fresh_install_state(root_,st,e);
+       }
+       set(ProvState::Installing,58,"Installing macOS","Account, locale, auto-login and guest integration follow automatically");
+       if(!guest_shell(pick_target+" && A=$(cat /tmp/lsm-installer-app 2>/dev/null); "
+             "[ -x \"$A/Contents/Resources/startosinstall\" ] || A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1); "
+             "[ -n \"$A\" ] && { \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\" || "
+             "{ case \"$A\" in \"$V\"/*) false;; esac && LSM_STAGE_COPY=1 sh /tmp/lsm-stage-installer.sh \"$V\" && "
+             "A=$(cat /tmp/lsm-installer-app) && \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"; }; } > /tmp/lsm-install.log 2>&1",
+             "/tmp/lsm-install.log")){
+         finish_fail("LSM couldn't start the macOS installation command.","needs-password");return;
+       }
+     }
+   }
+   // Wait for first-boot Setup Assistant (any recognised screen/card).
+   set(ProvState::Installing,70,"Installing macOS","Waiting for first start");
+   bool reached=false;
+   for(int t=0;t<4*3600;t+=10){
+     if(!vm_running()){reims("start --headless "+vm_);sleep_s(5);continue;}
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(screen_dump(px,w,h)){
+       auto step=recognize_setup_assistant(px.data(),w,h).step;
+       if(step!=SetupAssistantStep::Unknown||setup_assistant_card_visible(px.data(),w,h)){
+         sleep_s(2);
+         std::vector<uint8_t> px2;int w2=0,h2=0;
+         if(screen_dump(px2,w2,h2)&&(recognize_setup_assistant(px2.data(),w2,h2).step!=SetupAssistantStep::Unknown||
+             setup_assistant_card_visible(px2.data(),w2,h2))){reached=true;break;}
+       }
+       if(read_verdict(px)==Verdict::Red){
+         finish_fail("The macOS installer reported an error before first boot.","needs-password");return;
+       }
+     }
+     {
+       std::lock_guard<std::mutex> lk(mu_);
+       snap_.percent=std::min(92.0,70.0+t/240.0);
+       snap_.detail="macOS is installing and may restart several times; "+std::to_string(t/60)+" min elapsed.";
+     }
+     sleep_s(10);
+   }
+   if(!reached){finish_fail("Installing macOS took longer than 4 hours and was stopped.","needs-password");return;}
+ }
+ // Offline provisioning with the pre-entered settings.
+ set(ProvState::FirstBoot,93,"Setting up your macOS account",
+     "Account, language, region, keyboard, time zone, auto-login and guest integration");
+ std::string payload,err;
+ if(!prepare_fresh_install_payload(root_,fresh_settings_,payload,err)){
+   finish_fail(err,"needs-password");return;
+ }
+ {
+   FreshInstallState st;st.origin="fresh";st.phase="offline";
+   st.settings=fresh_settings_;st.settings.password.clear();
+   std::string e;save_fresh_install_state(root_,st,e);
+ }
+ reims("stop "+vm_+" --force");
+ for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+ if(reims_argv({"set",vm_,"--extra-args",payload_extra_args(payload)},&out)!=0){
+   finish_fail("LSM couldn't attach its setup files to Recovery.","needs-password");return;
+ }
+ bool offline_ok=false;
+ if(boot_into_recovery()){
+   offline_ok=guest_shell("P=$(dirname \"$(ls /Volumes/*/lsm-offline-setup.sh | head -1)\") && "
+       "{ sh \"$P/lsm-offline-setup.sh\" \"$P\" > /tmp/lsm-offline.log 2>&1 || "
+       "{ tail -n 16 /tmp/lsm-offline.log; sleep 15; false; }; }")&&
+     wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},300)==Verdict::Green;
+ }
+ if(offline_ok){
+   guest_shell("sync; sync");sleep_s(10);
+   core::QmpUnixClient q(vm_dir_+"/qmp.sock");std::string r;
+   q.execute("{\"execute\":\"stop\"}",r,30000);
+   q.execute("{\"execute\":\"quit\"}",r,30000);
+   for(int i=0;i<60&&vm_running();++i)sleep_s(1);
+ }
+ reims("stop "+vm_+" --force");
+ reims_argv({"set",vm_,"--extra-args",""},&out);
+ erase_fresh_install_payload(root_);
+ fresh_settings_.wipe_password();
+ if(!offline_ok){
+   finish_fail("macOS couldn't be set up with your pre-entered settings. Re-enter them to retry; the disk was preserved.","needs-password");
+   return;
+ }
+ reims_argv({"set",vm_,"--network","true","--audio","true","--ssh-port",std::to_string(ssh_port_)},&out);
+ {
+   FreshInstallState st;st.origin="fresh";st.phase="first-boot";
+   st.settings=fresh_settings_;st.settings.password.clear();
+   std::string e;save_fresh_install_state(root_,st,e);
+ }
+ set(ProvState::FirstBoot,96,"Starting macOS","Auto-login to your desktop");
+ if(reims("start --headless "+vm_)!=0){finish_fail("macOS didn't start after setup.","failed");return;}
+ set(ProvState::FirstBoot,97,"Checking your desktop","Waiting for auto-login to the Finder desktop");
+ bool desktop=false;
+ for(int t=0;t<1800;t+=10){
+   hostfwd_add(vm_dir_,ssh_port_);
+   if(ssh_desktop_ready(root_,fresh_settings_.username,ssh_port_)){desktop=true;break;}
+   if(!vm_running())reims("start --headless "+vm_);
+   sleep_s(10);
+ }
+ if(!desktop){
+   finish_fail("macOS did not reach your auto-logged-in desktop within 30 minutes.","failed");
+   return;
+ }
+ // Screen Recording auto-grant. Order matters (measured 2026-12-06):
+ // finalize the agent bundle identity first, then one temporary
+ // csr-active-config=0x02 boot writes the TCC row with the correct csreq,
+ // then csr is restored and the grant persists under SIP. Failure leaves
+ // a needs_user state the Manager surfaces as the manual toggle.
+ set(ProvState::Finishing,98,"Granting Screen Recording",
+     "Finalizing the guest agent, then granting window capture automatically");
+ {
+   hostfwd_add(vm_dir_,ssh_port_);
+   std::string user=fresh_settings_.username,out;
+   int rc=ssh_run(root_,user,ssh_port_,
+     "sh ~/.local/share/lsm/guest-agent/install-in-guest-linux.sh",out);
+   log("guest-agent install rc="+std::to_string(rc)+"\n"+out);
+   if(rc!=0||out.find("screen_recording_grant=granted")==std::string::npos){
+     TccGrantHooks hooks;
+     hooks.ssh=[&](const std::string& cmd,std::string& o){
+       return ssh_run(root_,user,ssh_port_,cmd,o);};
+     hooks.wait_guest_ready=[&](int timeout_s){
+       for(int t=0;t<timeout_s;t+=5){
+         hostfwd_add(vm_dir_,ssh_port_);
+         if(ssh_desktop_ready(root_,user,ssh_port_))return true;
+         if(!vm_running())reims("start --headless "+vm_);
+         sleep_s(5);
+       }
+       return ssh_desktop_ready(root_,user,ssh_port_);
+     };
+     hooks.stop_vm=[&](int timeout_s){
+       std::string o;ssh_run(root_,user,ssh_port_,"sudo -n shutdown -h now",o);
+       for(int t=0;t<timeout_s&&vm_running();++t)sleep_s(1);
+       if(vm_running())reims("stop "+vm_+" --force");
+       for(int t=0;t<30&&vm_running();++t)sleep_s(1);
+       return !vm_running();
+     };
+     hooks.start_vm=[&]{
+       std::string o;
+       reims_argv({"set",vm_,"--ssh-port",std::to_string(ssh_port_)},&o);
+       if(reims("start --headless "+vm_)!=0)return false;
+       for(int i=0;i<10;++i){hostfwd_add(vm_dir_,ssh_port_);sleep_s(1);}
+       return true;
+     };
+     hooks.log=[this](const std::string& line){log(line);};
+     auto grant=tcc_auto_grant(vm_dir_+"/opencore.qcow2",hooks);
+     grant_status=tcc_grant_status_name(grant.status);
+     log("tcc auto-grant: "+grant_status+" "+grant.detail);
+     if(!grant.csr_restored){
+       finish_fail("Screen Recording grant left csr-active-config unrestored. "+grant.detail,"failed");
+       return;
+     }
+   }else{
+     grant_status="granted";
+   }
+ }
+ set(ProvState::Finishing,98,"Finishing touches","Creating Linux shortcuts for macOS apps");
+ {
+   AppRegistry registry;int synced=0;std::string sync_err;
+   if(sync_guest_apps(registry,ssh_port_,fresh_settings_.username+"@127.0.0.1",
+                      fresh_install_ssh_key_path(root_),synced,sync_err))
+     log("apps-sync: "+std::to_string(synced)+" apps");
+   else
+     log("apps-sync deferred: "+sync_err);
+ }
+ {
+   FreshInstallState st;st.origin="fresh";st.phase="ready";
+   st.settings=fresh_settings_;st.settings.password.clear();
+   st.screen_recording=grant_status;
+   std::string e;save_fresh_install_state(root_,st,e);
+ }
+ has_fresh_settings_=false;
+ set(ProvState::Ready,100,"macOS desktop is ready");
+}
+bool Provisioner::repair_first_boot(const std::string& vm,int ssh_port,std::string& err){
+ FreshInstallState st;
+ if(load_fresh_install_state(root_,st)&&st.origin=="fresh"){
+   if(st.phase=="ready"){
+     if(running_.exchange(true)){err="setup already running";return false;}
+     if(worker_.joinable())worker_.join();
+     worker_=std::thread([this,vm,ssh_port]{
+       set(ProvState::FirstBoot,90,"Checking macOS sign-in");
+       std::string out;reims("start --headless "+vm,&out);
+       FreshInstallState s;load_fresh_install_state(root_,s);
+       for(int i=0;i<60;++i){
+         if(ssh_desktop_ready(root_,s.settings.username,ssh_port)){
+           set(ProvState::Ready,100,"macOS desktop is ready");running_=false;return;
+         }
+         sleep_s(5);
+       }
+       fail("macOS desktop did not become reachable over SSH.");
+       running_=false;
+     });
+     return true;
+   }
+   err="Re-enter your macOS account and locale settings in LSM Manager to resume fresh-install setup; the password is not stored.";
+   return false;
+ }
+ err="Imported/existing disks use the manual guest-session steps; see docs/LINUX.md.";
+ return false;
+}
+} // namespace lsm::runtime

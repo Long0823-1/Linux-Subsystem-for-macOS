@@ -1,9 +1,12 @@
 # Third-party notices
 
 The Apache-2.0 license at the repository root covers original WSM code and
-documentation, not third-party works. Keep upstream notices and license terms
-with copies or modifications of those works. Do not remove an upstream notice
-or replace it with WSM's copyright. Community media and third-party artwork
+documentation and LSM's own additions, not third-party works. LSM is a
+Linux-only fork of WSM (Windows Subsystem for macOS) by mxhm11cr and
+contributors; that attribution is preserved in `NOTICE`. Keep upstream
+notices and license terms with copies or modifications of those works.
+Do not remove an upstream notice or replace it with LSM's or WSM's
+copyright. Community media and third-party artwork
 are excluded from the default source-code license unless separately stated.
 
 ## Main components
@@ -15,19 +18,19 @@ are excluded from the default source-code license unless separately stated.
 | QEMU / QEMU integration | [steelbrain/qemu-reims-vgpu](https://github.com/steelbrain/qemu-reims-vgpu); baseline and compatibility patch references in [QEMU-SOURCES.txt](packaging/patches/QEMU-SOURCES.txt) | [QEMU LICENSE](LICENSES/third-party/QEMU-LICENSE.txt) and [COPYING](LICENSES/third-party/QEMU-COPYING.txt). Individual files, firmware and libraries may have additional terms. |
 | maclator | [linuxkid473/maclator](https://github.com/linuxkid473/maclator), local reference `2d2f5b3ea1a327b9c90872ddac7be7c6011e1ee8` | MIT; copyright Vihaan Nathan. [License](LICENSES/third-party/maclator-LICENSE.txt). |
 | rebar | [OverlordDev/rebar](https://github.com/OverlordDev/rebar), local reference `4b233da0410c73cf2eb7539df545a3d5b33a74c7` | MIT; copyright OverlordDev. [License](LICENSES/third-party/rebar-LICENSE.txt). |
-| Microsoft WebView2 SDK / static loader | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2), build dependency `1.0.4370.26` | [Microsoft license](LICENSES/third-party/WebView2-LICENSE.txt) and [notice](LICENSES/third-party/WebView2-NOTICE.txt). |
+| Microsoft WebView2 SDK / static loader (legacy upstream Windows code only; not part of the Linux build or any LSM distribution — license retained while that code remains in the tree) | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2), build dependency `1.0.4370.26` | [Microsoft license](LICENSES/third-party/WebView2-LICENSE.txt) and [notice](LICENSES/third-party/WebView2-NOTICE.txt). |
 | EDK2 firmware | [tianocore/edk2](https://github.com/tianocore/edk2) | Multiple upstream notices; packaged firmware notices are supplied as `licenses/edk2-licenses.txt`. |
-| OpenCore | [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg), acquired by runtime setup | Retains its upstream license and notices. It is not relicensed as WSM code. |
+| OpenCore | [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg), acquired by runtime setup | Retains its upstream license and notices. It is not relicensed as LSM or WSM code. |
 
 The reference revisions identify the inspected local upstream checkouts, not
-a claim that every earlier or later WSM installer contains exactly those builds.
+a claim that every earlier or later LSM build (or upstream WSM installer) contains exactly those builds. The QEMU/WHPX compatibility patches under `packaging/patches/` are upstream Windows provenance records, retained for license/source completeness; the Linux runtime does not use WHPX.
 Release maintainers must record the actual upstream revisions and patches used.
 Transitive Rust crates, QEMU DLLs and firmware retain their individual licenses;
 this table is not an exhaustive software bill of materials.
 
 ## Redistributing a build
 
-- Include WSM's `LICENSE`, `NOTICE`, this document and the applicable upstream
+- Include LSM's `LICENSE`, `NOTICE` (with the WSM fork attribution), this document and the applicable upstream
   notices and complete license texts. The packager must fail if its required
   notice bundle is missing, instead of silently omitting it.
 - For GPL/LGPL components, satisfy their applicable corresponding-source and
@@ -39,5 +42,5 @@ this table is not an exhaustive software bill of materials.
   version/commit, license, copyright holder and modifications in the PR.
 
 Full GPL-2.0, GPL-3.0 and LGPL-3.0 texts are in `LICENSES/third-party/`.
-macOS itself is downloaded separately by setup; WSM's code license grants no
+macOS itself is downloaded separately by setup; LSM's/WSM's code license grants no
 rights to Apple's operating system or other proprietary applications.

@@ -7,26 +7,26 @@
 #
 # The runtime is kept under its own root so the daemon, CLI and
 # provisioner agree on paths:
-#   $WSM_ROOT/runtime/reims-ctl/{qemu/current,vms,installers}
-#   $WSM_ROOT/cache/cargo/bin/reims-ctl
-# Override with WSM_ROOT, WSM_REIMS_SRC (checkout), WSM_REIMS_REPO.
+#   $LSM_ROOT/runtime/reims-ctl/{qemu/current,vms,installers}
+#   $LSM_ROOT/cache/cargo/bin/reims-ctl
+# Override with LSM_ROOT, LSM_REIMS_SRC (checkout), LSM_REIMS_REPO.
 set -eu
 
-WSM_ROOT=${WSM_ROOT:-"${XDG_DATA_HOME:-$HOME/.local/share}/wsm"}
-SRC=${WSM_REIMS_SRC:-"$HOME/reims-vgpu"}
-REPO=${WSM_REIMS_REPO:-"https://github.com/steelbrain/reims-vgpu"}
+LSM_ROOT=${LSM_ROOT:-"${XDG_DATA_HOME:-$HOME/.local/share}/lsm"}
+SRC=${LSM_REIMS_SRC:-"$HOME/reims-vgpu"}
+REPO=${LSM_REIMS_REPO:-"https://github.com/steelbrain/reims-vgpu"}
 
 if [ ! -d "$SRC/.git" ]; then
   git clone "$REPO" "$SRC"
 fi
 
-mkdir -p "$WSM_ROOT/runtime" "$WSM_ROOT/cache/cargo"
+mkdir -p "$LSM_ROOT/runtime" "$LSM_ROOT/cache/cargo"
 cd "$SRC"
-export XDG_DATA_HOME="$WSM_ROOT/runtime"
-export XDG_CACHE_HOME="$WSM_ROOT/cache"
-export CARGO_INSTALL_ROOT="$WSM_ROOT/cache/cargo"
+export XDG_DATA_HOME="$LSM_ROOT/runtime"
+export XDG_CACHE_HOME="$LSM_ROOT/cache"
+export CARGO_INSTALL_ROOT="$LSM_ROOT/cache/cargo"
 scripts/install-ctl.sh --yes "$@"
 
-echo "reims-ctl: $WSM_ROOT/cache/cargo/bin/reims-ctl"
-echo "QEMU:      $WSM_ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
-"$WSM_ROOT/cache/cargo/bin/reims-ctl" doctor || true
+echo "reims-ctl: $LSM_ROOT/cache/cargo/bin/reims-ctl"
+echo "QEMU:      $LSM_ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
+"$LSM_ROOT/cache/cargo/bin/reims-ctl" doctor || true

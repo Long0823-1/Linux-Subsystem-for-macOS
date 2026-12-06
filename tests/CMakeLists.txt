@@ -1,61 +1,70 @@
 if(NOT WIN32)
-    add_executable(wsm_linux_tests wsm_linux_tests.cpp)
-    target_link_libraries(wsm_linux_tests PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
-    add_test(NAME wsm_linux_tests COMMAND wsm_linux_tests)
-    find_program(WSM_TEST_BASH NAMES bash)
-    if(WSM_TEST_BASH)
-        add_test(NAME wsm_stage_installer_tests COMMAND "${WSM_TEST_BASH}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
-            "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
-        add_test(NAME wsm_offline_setup_tests COMMAND "${WSM_TEST_BASH}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/wsm-offline-setup-tests.sh"
-            "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-offline-setup.sh")
-        add_test(NAME wsm_session_policy_tests COMMAND "${WSM_TEST_BASH}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/wsm-session-policy-tests.sh"
-            "${PROJECT_SOURCE_DIR}/src/wsm-guest/agent/wsm-session-policy.sh")
+    add_executable(lsm_linux_tests lsm_linux_tests.cpp)
+    target_link_libraries(lsm_linux_tests PRIVATE lsm-core lsm-compositor lsm-services lsm-appman)
+    add_test(NAME lsm_linux_tests COMMAND lsm_linux_tests)
+    find_program(LSM_TEST_BASH NAMES bash)
+    if(LSM_TEST_BASH)
+        add_test(NAME lsm_stage_installer_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-stage-installer-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest/provision/lsm-stage-installer.sh")
+        add_test(NAME lsm_offline_setup_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-offline-setup-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest/provision/lsm-offline-setup.sh")
+        add_test(NAME lsm_session_policy_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-session-policy-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest/agent/lsm-session-policy.sh")
+        add_test(NAME lsm_tcc_grant_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-tcc-grant-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest/agent/lsm-tcc-grant.sh")
+        add_test(NAME lsm_agent_install_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-agent-install-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest-agent/install-in-guest-linux.sh")
+        add_test(NAME lsm_agent_iso_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-agent-iso-tests.sh"
+            "${PROJECT_SOURCE_DIR}/packaging/linux/agent-iso.sh")
     endif()
     return()
 endif()
 
-add_executable(wsm_core_tests wsm_core_tests.cpp)
-target_link_libraries(wsm_core_tests PRIVATE
-    wsm-core
-    wsm-compositor
-    wsm-services
-    wsm-appman
+add_executable(lsm_core_tests lsm_core_tests.cpp)
+target_link_libraries(lsm_core_tests PRIVATE
+    lsm-core
+    lsm-compositor
+    lsm-services
+    lsm-appman
 )
-add_test(NAME wsm_core_tests COMMAND wsm_core_tests)
+add_test(NAME lsm_core_tests COMMAND lsm_core_tests)
 
-add_executable(wsm_app_sync_tests wsm_app_sync_tests.cpp ../src/wsm-runtime/src/runtime_password.cpp)
-target_link_libraries(wsm_app_sync_tests PRIVATE wsm-appman)
-target_compile_definitions(wsm_app_sync_tests PRIVATE WSM_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/setup_assistant")
-add_test(NAME wsm_app_sync_tests COMMAND wsm_app_sync_tests)
+add_executable(lsm_app_sync_tests lsm_app_sync_tests.cpp ../src/lsm-runtime/src/runtime_password.cpp)
+target_link_libraries(lsm_app_sync_tests PRIVATE lsm-appman)
+target_compile_definitions(lsm_app_sync_tests PRIVATE LSM_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/setup_assistant")
+add_test(NAME lsm_app_sync_tests COMMAND lsm_app_sync_tests)
 
-add_executable(wsm_qmp_input_tests wsm_qmp_input_tests.cpp)
-add_executable(wsm_child_process_tests wsm_child_process_tests.cpp)
-target_link_libraries(wsm_child_process_tests PRIVATE wsm-appman)
-add_test(NAME wsm_child_process_tests COMMAND wsm_child_process_tests)
-target_link_libraries(wsm_qmp_input_tests PRIVATE wsm-core)
-add_test(NAME wsm_qmp_input_tests COMMAND wsm_qmp_input_tests)
+add_executable(lsm_qmp_input_tests lsm_qmp_input_tests.cpp)
+add_executable(lsm_child_process_tests lsm_child_process_tests.cpp)
+target_link_libraries(lsm_child_process_tests PRIVATE lsm-appman)
+add_test(NAME lsm_child_process_tests COMMAND lsm_child_process_tests)
+target_link_libraries(lsm_qmp_input_tests PRIVATE lsm-core)
+add_test(NAME lsm_qmp_input_tests COMMAND lsm_qmp_input_tests)
 
-add_executable(wsm_fullscreen_tests wsm_fullscreen_tests.cpp)
-target_link_libraries(wsm_fullscreen_tests PRIVATE wsm-compositor)
-add_test(NAME wsm_fullscreen_tests COMMAND wsm_fullscreen_tests)
+add_executable(lsm_fullscreen_tests lsm_fullscreen_tests.cpp)
+target_link_libraries(lsm_fullscreen_tests PRIVATE lsm-compositor)
+add_test(NAME lsm_fullscreen_tests COMMAND lsm_fullscreen_tests)
 
-add_executable(wsm_qmp_inheritance_tests wsm_qmp_inheritance_tests.cpp)
-target_link_libraries(wsm_qmp_inheritance_tests PRIVATE wsm-core)
-add_test(NAME wsm_qmp_inheritance_tests COMMAND wsm_qmp_inheritance_tests)
+add_executable(lsm_qmp_inheritance_tests lsm_qmp_inheritance_tests.cpp)
+target_link_libraries(lsm_qmp_inheritance_tests PRIVATE lsm-core)
+add_test(NAME lsm_qmp_inheritance_tests COMMAND lsm_qmp_inheritance_tests)
 
-add_executable(wsm_runtime_storage_tests wsm_runtime_storage_tests.cpp)
-target_link_libraries(wsm_runtime_storage_tests PRIVATE wsm-appman)
-add_test(NAME wsm_runtime_storage_tests COMMAND wsm_runtime_storage_tests)
+add_executable(lsm_runtime_storage_tests lsm_runtime_storage_tests.cpp)
+target_link_libraries(lsm_runtime_storage_tests PRIVATE lsm-appman)
+add_test(NAME lsm_runtime_storage_tests COMMAND lsm_runtime_storage_tests)
 
-find_program(WSM_TEST_BASH NAMES bash PATHS "${PROJECT_SOURCE_DIR}/toolchains/msys64/usr/bin" NO_DEFAULT_PATH)
-if(WSM_TEST_BASH)
-    add_executable(wsm_recovery_script_tests wsm_recovery_script_tests.cpp)
-    target_link_libraries(wsm_recovery_script_tests PRIVATE wsm-appman)
-    add_test(NAME wsm_recovery_script_tests COMMAND wsm_recovery_script_tests "${WSM_TEST_BASH}")
-    add_test(NAME wsm_stage_installer_tests COMMAND "${WSM_TEST_BASH}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
-        "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
+find_program(LSM_TEST_BASH NAMES bash PATHS "${PROJECT_SOURCE_DIR}/toolchains/msys64/usr/bin" NO_DEFAULT_PATH)
+if(LSM_TEST_BASH)
+    add_executable(lsm_recovery_script_tests lsm_recovery_script_tests.cpp)
+    target_link_libraries(lsm_recovery_script_tests PRIVATE lsm-appman)
+    add_test(NAME lsm_recovery_script_tests COMMAND lsm_recovery_script_tests "${LSM_TEST_BASH}")
+    add_test(NAME lsm_stage_installer_tests COMMAND "${LSM_TEST_BASH}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lsm-stage-installer-tests.sh"
+        "${PROJECT_SOURCE_DIR}/src/lsm-guest/provision/lsm-stage-installer.sh")
 endif()

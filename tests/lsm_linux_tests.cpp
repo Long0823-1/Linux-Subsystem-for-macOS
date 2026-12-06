@@ -1,0 +1,488 @@
+#include "lsm/app_registry.hpp"
+#include "lsm/host_probe.hpp"
+#include "lsm/paths.hpp"
+#include "lsm/qmp_unix.hpp"
+#include "lsm/services.hpp"
+#include "lsm/shell_integration.hpp"
+#include "lsm/disk_import.hpp"
+#include "lsm/fresh_install.hpp"
+#include "lsm/guest_session_policy.hpp"
+#include "lsm/guest_app_sync.hpp"
+#include "lsm/smbios.hpp"
+#include "lsm/tcc_grant.hpp"
+#include "lsm/compositor.hpp"
+#include "lsm/updater.hpp"
+#include "lsm/vm_manager.hpp"
+#include "lsm/webdav_server.hpp"
+#include <arpa/inet.h>
+#include <cassert>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+namespace fs=std::filesystem;
+static int failures=0;
+#define CHECK(x) do{if(!(x)){std::cerr<<"FAIL "<<__LINE__<<": "<<#x<<"\n";++failures;}}while(0)
+static std::string http_get(uint16_t port,const std::string& path){
+ int s=socket(AF_INET,SOCK_STREAM,0);sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ if(connect(s,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0){close(s);return {};}
+ std::string req="PROPFIND "+path+" HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+ send(s,req.data(),req.size(),0);std::string r;char b[4096];ssize_t n;while((n=recv(s,b,sizeof(b),0))>0)r.append(b,n);close(s);return r;
+}
+int main(){
+ auto root=fs::temp_directory_path()/("lsm-linux-test-"+std::to_string(getpid()));
+ fs::create_directories(root);setenv("LSM_ROOT",root.string().c_str(),1);
+ CHECK(lsm::core::resolve_lsm_root()==root.string());
+ // Isolation overrides (second instance beside the default VM).
+ setenv("LSM_VM_NAME","lsm-verify",1);setenv("LSM_SSH_PORT","12222",1);
+ setenv("LSM_AGENT_PORT","14445",1);setenv("LSM_MANAGER_PORT","27421",1);
+ setenv("LSM_WEBDAV_PORT","27422",1);
+ CHECK(lsm::core::resolve_vm_name()=="lsm-verify");
+ CHECK(lsm::core::resolve_ssh_port()==12222);
+ CHECK(lsm::core::resolve_agent_port()==14445);
+ CHECK(lsm::core::resolve_manager_port()==27421);
+ CHECK(lsm::core::resolve_webdav_port()==27422);
+ CHECK(lsm::core::resolve_vm_dir(root.string())==
+       (root/"runtime"/"reims-ctl"/"vms"/"lsm-verify").string());
+ {lsm::core::VmConfig iso;CHECK(iso.name=="lsm-verify");
+  CHECK(iso.ssh_forward_port==12222);CHECK(iso.agent_port==14445);
+  CHECK(iso.system_disk.find("lsm-verify")!=std::string::npos);}
+ setenv("XDG_DATA_HOME",(root/"xdg-empty").string().c_str(),1);
+ setenv("LSM_VM_NAME","../escape",1);setenv("LSM_SSH_PORT","80",1);
+ CHECK(lsm::core::resolve_vm_name()=="lsm-default");
+ CHECK(lsm::core::resolve_ssh_port()==2222);
+ setenv("LSM_VM_NAME","lsm-verify",1);setenv("LSM_SSH_PORT","12222",1);
+ {auto xdg=root/"xdg-data";fs::create_directories(xdg);
+  setenv("XDG_DATA_HOME",xdg.string().c_str(),1);
+  setenv("XDG_DESKTOP_DIR",(root/"no-desktop").string().c_str(),1);
+  std::string out;
+  CHECK(lsm::runtime::create_app_start_menu_shortcut(
+      "Verify App","com.example.Verify","",out));
+  CHECK(out.find("lsm-lsm-verify-com.example.Verify.desktop")!=std::string::npos);
+  std::ifstream f(out);std::string body((std::istreambuf_iterator<char>(f)),
+                                        std::istreambuf_iterator<char>());
+  CHECK(body.find("LSM_VM_NAME=\"lsm-verify\"")!=std::string::npos);
+  CHECK(body.find("LSM_SSH_PORT=\"12222\"")!=std::string::npos);
+  CHECK(body.find("LSM_AGENT_PORT=\"14445\"")!=std::string::npos);}
+ unsetenv("LSM_VM_NAME");unsetenv("LSM_SSH_PORT");unsetenv("LSM_AGENT_PORT");
+ unsetenv("LSM_MANAGER_PORT");unsetenv("LSM_WEBDAV_PORT");
+ CHECK(lsm::core::resolve_vm_name()=="lsm-default");
+ CHECK(lsm::core::resolve_ssh_port()==2222);
+ auto host=lsm::core::probe_host_system(root.string());
+ CHECK(host.logical_cpus>0);CHECK(host.total_ram_bytes>0);
+ CHECK(lsm::core::host_report_to_json(host).find("\"kvm\"")!=std::string::npos);
+ // QMP fake server
+ fs::path sock=root/"qmp.sock";
+ std::thread server([sock]{
+   int fd=socket(AF_UNIX,SOCK_STREAM,0);sockaddr_un a{};a.sun_family=AF_UNIX;strcpy(a.sun_path,sock.string().c_str());
+   bind(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));listen(fd,4);
+   for(int conn=0;conn<1;++conn){int c=accept(fd,nullptr,nullptr);if(c<0)break;
+     auto send_line=[&](const char*s){send(c,s,strlen(s),0);};
+     send_line("{\"QMP\":{\"version\":{}}}\n");char buf[4096];
+     for(int i=0;i<2;++i){ssize_t n=recv(c,buf,sizeof(buf)-1,0);if(n<=0)break;buf[n]=0;
+       if(strstr(buf,"qmp_capabilities"))send_line("{\"return\":{}}\n");
+       else if(strstr(buf,"query-status"))send_line("{\"return\":{\"status\":\"running\"}}\n");
+       else send_line("{\"return\":{}}\n");}
+     close(c);}
+   close(fd);
+ });
+ std::this_thread::sleep_for(std::chrono::milliseconds(100));
+ lsm::core::QmpUnixClient qmp(sock.string());std::string resp;
+ CHECK(qmp.execute("{\"execute\":\"query-status\"}",resp));
+ CHECK(resp.find("running")!=std::string::npos);
+ lsm::core::QmpKeySpec spec{};CHECK(lsm::core::ascii_to_qmp_key('A',spec)&&spec.shift);
+ CHECK(lsm::core::build_input_key_event_cmd({{"a",true}}).find("input-send-event")!=std::string::npos);
+ server.join();
+ // VM argv
+ lsm::core::VmManager vm;lsm::core::VmConfig cfg;cfg.qemu_binary="qemu-system-x86_64";
+ cfg.system_disk=(root/"disk.qcow2").string();cfg.opencore_disk=(root/"opencore.iso").string();
+ {std::ofstream(cfg.system_disk)<<"x";std::ofstream(cfg.opencore_disk)<<"x";}
+ auto argv=vm.build_qemu_argv(cfg);std::string joined;for(auto&a:argv)joined+=a+" ";
+ CHECK(joined.find("-accel kvm")!=std::string::npos);
+ CHECK(joined.find("reims-graphics-pci")!=std::string::npos);
+ CHECK(joined.find("hostfwd=tcp:127.0.0.1:2222-:22")!=std::string::npos);
+ CHECK(vm.build_qemu_command(cfg).find("qemu-system-x86_64")!=std::string::npos);
+ // App registry with synthetic .app + Mach-O
+ fs::path app=root/"Demo.app";fs::create_directories(app/"Contents"/"MacOS");fs::create_directories(app/"Contents"/"Resources");
+ {std::ofstream f(app/"Contents"/"Info.plist");f<<"<plist><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string>"
+  <<"<key>CFBundleName</key><string>Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>";}
+ {std::ofstream f(app/"Contents"/"MacOS"/"Demo",std::ios::binary);uint32_t magic=0xFEEDFACF,cpu=0x01000007;f.write((char*)&magic,4);f.write((char*)&cpu,4);}
+ lsm::runtime::AppRegistry reg((root/"apps.json").string());lsm::runtime::AppBundleInfo info;std::string err;
+ CHECK(reg.register_app(app.string(),info,err));
+ CHECK(info.id=="com.example.Demo");CHECK(info.arch==lsm::runtime::BinaryArch::X86_64);
+ lsm::runtime::AppRegistry reg2((root/"apps.json").string());CHECK(reg2.load());CHECK(reg2.list().size()==1);
+ // Shared folder safety
+ lsm::services::SharedFolderManager shares;std::string out;
+ CHECK(shares.add_mapping({"home",root.string(),"/Volumes/Linux",false},err));
+ CHECK(shares.resolve_safe_host_path("home","apps.json",out));
+ CHECK(!shares.resolve_safe_host_path("home","../etc/passwd",out));
+ // Updater version compare
+ CHECK(lsm::runtime::compare_versions("v0.10.0","0.2.5")>0);
+ CHECK(lsm::runtime::compare_versions("0.2.5","0.2.5")==0);
+ // WebDAV token + PROPFIND
+ lsm::runtime::WebDavServer dav(17499,"testtoken123456");
+ CHECK(dav.start(err));
+ auto dav_resp=http_get(17499,"/testtoken123456/");
+ CHECK(dav_resp.find("207")!=std::string::npos);
+ CHECK(dav_resp.find("home")!=std::string::npos);
+ auto bad=http_get(17499,"/wrong/");
+ CHECK(bad.find("403")!=std::string::npos);
+ dav.stop();
+
+ // SMBIOS generation / validation / config.plist apply
+ {
+   using namespace lsm::runtime;
+   SmbiosIdentity a,b;std::string e;
+   CHECK(smbios_generate("iMac20,1",42,a,e));
+   CHECK(smbios_generate("iMac20,1",42,b,e));
+   CHECK(a.system_serial_number==b.system_serial_number);
+   CHECK(a.system_serial_number.size()==12);
+   CHECK(a.mlb.size()==17);CHECK(a.system_uuid.size()==36);CHECK(a.rom.size()==12);
+   CHECK(!smbios_generate("Nope1,1",1,b,e));
+   SmbiosIdentity bad=a;bad.rom="XYZ";CHECK(!smbios_validate(bad,e));
+   bad=a;bad.system_uuid="not-a-uuid";CHECK(!smbios_validate(bad,e));
+   fs::path cfgp=root/"config.plist";
+   {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n"
+     "\t<key>PlatformInfo</key>\n\t<dict>\n\t\t<key>Generic</key>\n\t\t<dict>\n"
+     "\t\t\t<key>SystemProductName</key>\n\t\t\t<string>iMac19,1</string>\n"
+     "\t\t\t<key>ROM</key>\n\t\t\t<data>AAECAwQFBg==</data>\n"
+     "\t\t</dict>\n\t</dict>\n</dict>\n</plist>\n";}
+   SmbiosIdentity cur;CHECK(smbios_read_config(cfgp.string(),cur,e));
+   CHECK(cur.system_product_name=="iMac19,1");CHECK(cur.rom=="00010203040506"||cur.rom.size()==12);
+   std::string backup;
+   CHECK(smbios_apply_config(cfgp.string(),a,backup,e));
+   CHECK(fs::exists(backup));
+   SmbiosIdentity back;CHECK(smbios_read_config(cfgp.string(),back,e));
+   CHECK(back.system_product_name==a.system_product_name);
+   CHECK(back.system_serial_number==a.system_serial_number);
+   CHECK(back.mlb==a.mlb);CHECK(back.system_uuid==a.system_uuid);
+   CHECK(back.rom==a.rom);CHECK(back.board_product==a.board_product);
+   // Partial free-form edit keeps other fields.
+   SmbiosIdentity partial;partial.system_serial_number="C02ABC123PN5";
+   partial.rom="02:11:22:33:44:55";
+   CHECK(smbios_apply_config(cfgp.string(),partial,backup,e));
+   CHECK(smbios_read_config(cfgp.string(),back,e));
+   CHECK(back.system_serial_number=="C02ABC123PN5");
+   CHECK(back.rom=="021122334455");CHECK(back.mlb==a.mlb);
+ }
+
+ // csr-active-config edit + TCC auto-grant ordering + stale windows
+ {
+   using namespace lsm::runtime;
+   std::string e,backup;uint32_t csr=99;bool present=true;
+   fs::path cfgp=root/"csr-config.plist";
+   {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n"
+     "\t<key>PlatformInfo</key>\n\t<dict>\n\t\t<key>Generic</key>\n\t\t<dict>\n"
+     "\t\t\t<key>SystemProductName</key>\n\t\t\t<string>iMac20,1</string>\n"
+     "\t\t</dict>\n\t</dict>\n</dict>\n</plist>\n";}
+   CHECK(opencore_config_read_csr(cfgp.string(),csr,present,e));
+   CHECK(!present&&csr==0);
+   CHECK(opencore_config_set_csr(cfgp.string(),0x02,backup,e));
+   CHECK(fs::exists(backup));
+   CHECK(opencore_config_read_csr(cfgp.string(),csr,present,e));
+   CHECK(present&&csr==0x02);
+   {std::ifstream f(cfgp);std::string xml((std::istreambuf_iterator<char>(f)),
+        std::istreambuf_iterator<char>());
+    // Delete entry enforces the Add value; SMBIOS untouched.
+    CHECK(xml.find("<string>csr-active-config</string>")!=std::string::npos);
+    CHECK(xml.find("iMac20,1")!=std::string::npos);}
+   CHECK(opencore_config_set_csr(cfgp.string(),0,backup,e));
+   CHECK(opencore_config_read_csr(cfgp.string(),csr,present,e));
+   CHECK(present&&csr==0);
+   // Existing NVRAM without Delete: entry is added exactly once.
+   {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n"
+     "\t<key>NVRAM</key>\n\t<dict>\n\t\t<key>Add</key>\n\t\t<dict>\n"
+     "\t\t\t<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>\n\t\t\t<dict>\n"
+     "\t\t\t\t<key>csr-active-config</key>\n\t\t\t\t<data>AAAAAA==</data>\n"
+     "\t\t\t</dict>\n\t\t</dict>\n\t</dict>\n</dict>\n</plist>\n";}
+   CHECK(opencore_config_set_csr(cfgp.string(),0x02,backup,e));
+   CHECK(opencore_config_set_csr(cfgp.string(),0x02,backup,e));
+   {std::ifstream f(cfgp);std::string xml((std::istreambuf_iterator<char>(f)),
+        std::istreambuf_iterator<char>());
+    size_t first=xml.find("<string>csr-active-config</string>");
+    CHECK(first!=std::string::npos);
+    CHECK(xml.find("<string>csr-active-config</string>",first+1)==std::string::npos);}
+   // Fast path: already granted in the current boot, no csr cycle.
+   TccGrantHooks hooks;
+   hooks.ssh=[](const std::string&,std::string& out){
+     out="screen_recording_grant=granted";return 0;};
+   auto granted=tcc_auto_grant((root/"missing.qcow2").string(),hooks,1);
+   CHECK(granted.status==TccGrantStatus::Granted);
+   CHECK(granted.csr_restored);
+   // Denied + unreadable OpenCore: needs_user fallback, csr untouched.
+   hooks.ssh=[](const std::string&,std::string& out){
+     out="screen_recording_grant=needs_user reason=tcc-write-denied";return 3;};
+   auto denied=tcc_auto_grant((root/"missing.qcow2").string(),hooks,1);
+   CHECK(denied.status==TccGrantStatus::NeedsUser);
+   CHECK(denied.csr_restored);
+   CHECK(denied.detail.find("Privacy")!=std::string::npos);
+   // Stale windows from a previous boot are dropped on clear.
+   lsm::compositor::RootlessCompositor comp;
+   lsm::proto::WindowDescriptor d{};d.window_id=42;d.pid=7;
+   d.bounds.width=200;d.bounds.height=100;d.visible=1;
+   CHECK(comp.create_or_update_window(d,"Stale"));
+   CHECK(comp.list_windows().size()==1);
+   comp.clear_windows();
+   CHECK(comp.list_windows().empty());
+ }
+
+ // Disk image inspect/import (source never modified)
+ {
+   using namespace lsm::runtime;
+   std::string e;
+   // Fake qemu-img: info fails (header detection path), convert copies,
+   // FAKE_QEMU_FAIL=1 makes convert fail after creating a partial output.
+   fs::path fakebin=root/"fakebin";fs::create_directories(fakebin);
+   {std::ofstream f(fakebin/"qemu-img");
+    f<<"#!/bin/sh\n"
+       "if [ \"$1\" = info ]; then exit 1; fi\n"
+       "if [ \"$1\" = convert ]; then\n"
+       "  for last; do :; done\n"
+       "  if [ \"${FAKE_QEMU_FAIL:-0}\" = 1 ]; then echo partial > \"$last\"; exit 1; fi\n"
+       "  cp \"$4\" \"$last\"; exit 0; fi\n"
+       "exit 1\n";}
+   fs::permissions(fakebin/"qemu-img",fs::perms::owner_all);
+   std::string saved_path=std::getenv("PATH")?std::getenv("PATH"):"";
+   setenv("PATH",(fakebin.string()+":"+saved_path).c_str(),1);
+   auto no_import_temps=[&](const fs::path& dir){
+     std::error_code ec2;
+     for(auto&en:fs::directory_iterator(dir,ec2))
+       if(en.path().filename().string().rfind(".lsm-import-",0)==0)return false;
+     return true;};
+   // Bare APFS partition image.
+   fs::path part=root/"part.img";
+   {std::ofstream f(part,std::ios::binary);std::vector<char> b(4*1024*1024,0);
+    std::memcpy(b.data()+32,"NXSB",4);f.write(b.data(),b.size());}
+   DiskImageInfo info;
+   CHECK(disk_inspect(part.string(),info,e));
+   CHECK(info.format=="raw");CHECK(info.filesystem=="APFS");
+   CHECK(info.classification=="partition-image");
+   // Wrap into GPT + convert (needs qemu-img).
+   DiskImportResult res;
+   if(disk_import(part.string(),(root/"imported").string(),"macos-part",
+                  DiskImportMode::Auto,res,e)){
+     CHECK(res.mode_used=="wrap-gpt");
+     CHECK(fs::exists(res.output_path));
+     DiskImageInfo wrapped;
+     CHECK(disk_inspect((root/"imported"/"macos-part-wrapped.raw").string(),
+                        wrapped,e));
+     CHECK(wrapped.has_gpt);CHECK(wrapped.partitions.size()==2);
+     CHECK(wrapped.partitions[1].name=="macOS");
+     // Source untouched: still a bare partition image.
+     CHECK(disk_inspect(part.string(),info,e));
+     CHECK(info.classification=="partition-image");
+     // Refuses overwrite.
+     DiskImportResult again;
+     CHECK(!disk_import(part.string(),(root/"imported").string(),
+                        "macos-part",DiskImportMode::Auto,again,e));
+   } else {
+     std::cerr<<"disk import skipped: "<<e<<"\n";
+   }
+   // VMDK magic detection (no qemu-img needed for the header check path
+   // when qemu-img rejects the synthetic file).
+   fs::path vmdk=root/"fake.vmdk";
+   {std::ofstream f(vmdk,std::ios::binary);std::vector<char> b(4096,0);
+    std::memcpy(b.data(),"KDMV",4);f.write(b.data(),b.size());}
+   CHECK(disk_inspect(vmdk.string(),info,e));
+   CHECK(info.format=="vmdk"||info.format=="raw");
+
+   // Free-space pre-flight.
+   CHECK(disk_check_free_space(root.string(),1,e));
+   CHECK(!disk_check_free_space(root.string(),UINT64_MAX/2,e));
+   CHECK(e.find("not enough free space")!=std::string::npos);
+
+   // Output conflict is detected before any work: no wrapped sibling,
+   // no temporaries.
+   {
+     fs::path dest=root/"imported-conflict";fs::create_directories(dest);
+     {std::ofstream(dest/"macos-part.qcow2")<<"existing";}
+     DiskImportResult r;
+     CHECK(!disk_import(part.string(),dest.string(),"macos-part",
+                        DiskImportMode::Auto,r,e));
+     CHECK(e.find("already exists")!=std::string::npos);
+     CHECK(!fs::exists(dest/"macos-part-wrapped.raw"));
+     CHECK(no_import_temps(dest));
+   }
+   // Convert failure: nothing published, partial temporaries removed.
+   {
+     fs::path dest=root/"imported-fail";
+     setenv("FAKE_QEMU_FAIL","1",1);
+     DiskImportResult r;
+     CHECK(!disk_import(part.string(),dest.string(),"macos-part",
+                        DiskImportMode::Auto,r,e));
+     unsetenv("FAKE_QEMU_FAIL");
+     CHECK(!fs::exists(dest/"macos-part.qcow2"));
+     CHECK(!fs::exists(dest/"macos-part-wrapped.raw"));
+     CHECK(no_import_temps(dest));
+   }
+   // gzip raw APFS partition (.img.gz): magic detection, streaming
+   // decompression, exact size confirmation, source unchanged.
+   if(std::system("command -v gzip >/dev/null 2>&1")==0){
+     fs::path raw=root/"apfs-part.img";
+     {std::ofstream f(raw,std::ios::binary);
+      std::vector<char> b(2*1024*1024,0);
+      std::memcpy(b.data()+32,"NXSB",4);
+      for(size_t i=4096;i<b.size();i+=65536)b[i]=static_cast<char>(i>>8);
+      f.write(b.data(),b.size());}
+     fs::path gz=root/"apfs-part.img.gz";
+     std::string cmd="gzip -c '"+raw.string()+"' > '"+gz.string()+"'";
+     CHECK(std::system(cmd.c_str())==0);
+     uint64_t gz_size=fs::file_size(gz);
+     CHECK(disk_inspect(gz.string(),info,e));
+     CHECK(info.gzip_compressed);CHECK(info.format=="raw");
+     CHECK(info.filesystem=="APFS");
+     CHECK(info.classification=="partition-image");
+     CHECK(disk_info_json(info).find("\"gzip_compressed\":true")!=std::string::npos);
+     fs::path dest=root/"imported-gz";
+     DiskImportResult r;
+     CHECK(disk_import(gz.string(),dest.string(),"apfs-gz",
+                       DiskImportMode::Auto,r,e));
+     CHECK(r.mode_used=="wrap-gpt");
+     CHECK(fs::exists(r.output_path));CHECK(fs::exists(r.wrapped_path));
+     CHECK(r.info.uncompressed_bytes==2ull*1024*1024);
+     CHECK(r.info.virtual_bytes==2ull*1024*1024);
+     CHECK(fs::file_size(gz)==gz_size);  // source unchanged
+     CHECK(no_import_temps(dest));
+     DiskImageInfo wrapped;
+     CHECK(disk_inspect(r.wrapped_path,wrapped,e));
+     CHECK(wrapped.has_gpt);CHECK(wrapped.partitions.size()==2);
+     // Truncated gzip: import fails and leaves no outputs/temporaries.
+     fs::path bad=root/"apfs-bad.img.gz";
+     {std::ifstream in(gz,std::ios::binary);std::ofstream out(bad,std::ios::binary);
+      std::vector<char> b(1024);in.read(b.data(),b.size());
+      out.write(b.data(),in.gcount());}
+     fs::path dest2=root/"imported-gz-bad";
+     DiskImportResult r2;
+     CHECK(!disk_import(bad.string(),dest2.string(),"apfs-bad",
+                        DiskImportMode::Auto,r2,e));
+     CHECK(!fs::exists(dest2/"apfs-bad.qcow2"));
+     CHECK(!fs::exists(dest2/"apfs-bad-wrapped.raw"));
+     CHECK(no_import_temps(dest2));
+   }
+   // .gz suffix without gzip magic is rejected, not treated as raw.
+   {
+     fs::path fake=root/"not-gzip.img.gz";
+     {std::ofstream f(fake,std::ios::binary);std::vector<char> b(4096,0);
+      std::memcpy(b.data()+32,"NXSB",4);f.write(b.data(),b.size());}
+     CHECK(!disk_inspect(fake.string(),info,e));
+     CHECK(e.find("no gzip magic")!=std::string::npos);
+   }
+   setenv("PATH",saved_path.c_str(),1);
+ }
+
+ // Guest session policy host integration (no guest contact, no password path)
+ {
+   using namespace lsm::runtime;
+   CHECK(valid_guest_session_user("alice"));
+   CHECK(!valid_guest_session_user("root"));
+   CHECK(!valid_guest_session_user("alice;rm"));
+   fs::path script=root/"lsm-session-policy.sh";
+   {std::ofstream(script)<<"#!/bin/sh\n";}
+   setenv("LSM_GUEST_SESSION_SCRIPT",script.string().c_str(),1);
+   setenv("LSM_GUEST_SSH_TARGET","alice@127.0.0.1",1);
+   auto hs=guest_session_host_status(root.string(),2222);
+   CHECK(hs.script_present);CHECK(hs.ssh_target_configured);
+   std::string js=guest_session_status_json(hs,false,0,"stopped");
+   CHECK(js.find("\"guest_contacted\":false")!=std::string::npos);
+   CHECK(js.find("\"password_via_api\":false")!=std::string::npos);
+   auto enable=guest_session_ssh_argv(hs,"enable","alice",false,true);
+   std::string joined;for(auto&a:enable)joined+=a+" ";
+   CHECK(joined.find("ssh -tt")!=std::string::npos);
+   CHECK(joined.find("lsm-session-policy.sh enable --user alice")!=std::string::npos);
+   CHECK(joined.find("password")==std::string::npos);
+   auto scp=guest_session_scp_argv(hs);
+   CHECK(scp.size()>=3&&scp[0]=="scp");
+   CHECK(scp.back()=="alice@127.0.0.1:.local/share/lsm/lsm-session-policy.sh");
+   auto mkdir_argv=guest_session_mkdir_argv(hs);
+   std::string mkdir_joined;for(auto&a:mkdir_argv)mkdir_joined+=a+" ";
+   CHECK(mkdir_joined.find("mkdir -p ~/.local/share/lsm")!=std::string::npos);
+   CHECK(mkdir_joined.find("share/wsm")==std::string::npos);
+   CHECK(joined.find("sh ~/.local/share/lsm/lsm-session-policy.sh")!=std::string::npos);
+   unsetenv("LSM_GUEST_SESSION_SCRIPT");unsetenv("LSM_GUEST_SSH_TARGET");
+ }
+
+ {
+   auto apps=lsm::runtime::parse_guest_app_list(
+     "com.apple.Safari\tSafari\t26.0\t/Applications/Safari.app\n"
+     "bad;id\tBad\t1\t/Applications/Bad.app\n"
+     "com.example.App\tExample\t2\t/System/Applications/Example.app\n");
+   CHECK(apps.size()==2);
+   CHECK(apps[0].id=="com.apple.Safari");
+   CHECK(apps[1].bundle_path=="/System/Applications/Example.app");
+   lsm::runtime::SmbiosIdentity id;std::string e;
+   CHECK(lsm::runtime::smbios_generate("iMac20,1",7,id,e));
+   std::string red=lsm::runtime::smbios_redacted_json(id);
+   CHECK(red.find(id.system_serial_number)==std::string::npos);
+   CHECK(red.find(id.mlb)==std::string::npos);
+   CHECK(red.find("identifiers_redacted")!=std::string::npos);
+ }
+
+ // Fresh-install pre-input: free choice preserved, validation before install,
+ // password never persisted in state/settings JSON, payload erased.
+ {
+   using namespace lsm::runtime;
+   FreshInstallSettings st;std::string e;
+   CHECK(parse_fresh_install_settings_json(
+     "{\"username\":\"taro\",\"display_name\":\"Taro \\u5c71\\u7530\",\"password\":\"secret-pw\","
+     "\"language\":\"en-GB\",\"region\":\"GB\",\"keyboard\":\"com.apple.keylayout.British\","
+     "\"timezone\":\"Europe/London\"}",st,e));
+   CHECK(st.username=="taro");CHECK(st.language=="en-GB");CHECK(st.region=="GB");
+   CHECK(st.keyboard=="com.apple.keylayout.British");CHECK(st.timezone=="Europe/London");
+   CHECK(fresh_install_settings_json(st).find("secret-pw")==std::string::npos);
+   FreshInstallState state;state.origin="fresh";state.phase="prepared";state.settings=st;
+   fs::path froot=root/"fresh";fs::create_directories(froot);
+   CHECK(save_fresh_install_state(froot.string(),state,e));
+   std::ifstream sf(froot/"runtime/config/fresh-install.state");
+   std::string state_text((std::istreambuf_iterator<char>(sf)),std::istreambuf_iterator<char>());
+   CHECK(state_text.find("secret-pw")==std::string::npos);
+   CHECK(state_text.find("taro")!=std::string::npos);
+   CHECK(!mark_imported_install(froot.string(),e)); // incomplete fresh wins
+   // Defaults only fill absent fields.
+   FreshInstallSettings d;
+   CHECK(parse_fresh_install_settings_json("{\"username\":\"alice\",\"password\":\"abcd\"}",d,e));
+   CHECK(d.language=="ja-JP"&&d.region=="JP"&&d.timezone=="Asia/Tokyo");
+   CHECK(d.display_name=="alice");
+   // Invalid values rejected.
+   for(const char* bad:{
+     "{\"username\":\"Root\",\"password\":\"abcd\"}",
+     "{\"username\":\"alice\",\"password\":\"abc\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"not a tag\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"region\":\"JPN\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"keyboard\":\"bad;id\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"timezone\":\"../etc/passwd\"}"}){
+     FreshInstallSettings b;CHECK(!parse_fresh_install_settings_json(bad,b,e));CHECK(b.password.empty());
+   }
+   // Payload with fixture assets.
+   fs::path assets=root/"assets";fs::create_directories(assets/"guest");
+   fs::create_directories(assets/"guest-agent");
+   {std::ofstream(assets/"guest/lsm-offline-setup.sh")<<"#!/bin/sh\n";}
+   {std::ofstream(assets/"guest/lsm-session-policy.sh")<<"#!/bin/sh\n";}
+   setenv("LSM_FRESH_INSTALL_ASSET_DIR",assets.string().c_str(),1);
+   std::string payload;
+   if(prepare_fresh_install_payload(froot.string(),st,payload,e)){
+     std::ifstream pf(fs::path(payload)/"settings");
+     std::string settings_text((std::istreambuf_iterator<char>(pf)),std::istreambuf_iterator<char>());
+     CHECK(settings_text.find("username=taro")!=std::string::npos);
+     CHECK(settings_text.find("timezone=Europe/London")!=std::string::npos);
+     CHECK(settings_text.find("secret-pw")==std::string::npos);
+     CHECK(fs::exists(fs::path(payload)/"password"));
+     CHECK(fs::exists(fs::path(payload)/"kcpassword"));
+     CHECK(fs::exists(fs::path(payload)/"authorized_keys"));
+     CHECK(!fs::exists(fs::path(payload)/"id_ed25519"));
+     erase_fresh_install_payload(froot.string());
+     CHECK(!fs::exists(payload));
+   }else{
+     std::cerr<<"payload test skipped: "<<e<<"\n";
+   }
+   unsetenv("LSM_FRESH_INSTALL_ASSET_DIR");
+   st.wipe_password();CHECK(st.password.empty());
+ }
+ fs::remove_all(root);
+ if(failures){std::cerr<<failures<<" failures\n";return 1;}
+ std::cout<<"lsm_linux_tests: all checks passed\n";return 0;
+}

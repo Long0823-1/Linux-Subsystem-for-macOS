@@ -1,6 +1,11 @@
 # Performance
 
-These example measurements were recorded upstream on Windows 11 with the runtime stored on an SSD. Performance varies with the host system, storage, workload and configuration.
+These example measurements were recorded **upstream (WSM) on Windows 11**
+with the runtime stored on an SSD. They are historical upstream
+reference only, **not** LSM-on-Linux benchmarks, and must not be quoted
+as Linux performance. No equivalent LSM/Arch Linux measurement set has
+been recorded yet. Performance varies with the host system, storage,
+workload and configuration.
 
 | Measurement | Example result |
 | --- | --- |

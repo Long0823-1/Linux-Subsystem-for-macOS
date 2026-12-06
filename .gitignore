@@ -1,4 +1,4 @@
-# WSM — Windows Subsystem for macOS
+# LSM — Linux Subsystem for macOS (Linux-only; see README for the Windows policy)
 # Keep proprietary Apple software, large images, caches, and build artifacts out of git.
 
 upstream/
@@ -6,6 +6,7 @@ third_party/
 toolchains/
 cache/
 build/
+build-linux/
 dist/
 logs/
 
@@ -38,8 +39,8 @@ runtime/config/local*.json
 
 # Node / Electron / Web UI
 node_modules/
-src/wsm-manager/dist/
-src/wsm-manager/out/
+src/lsm-manager/dist/
+src/lsm-manager/out/
 
 # Python
 __pycache__/
@@ -58,7 +59,7 @@ runtime/config/license-acceptance.json
 runtime/config/runtime-ready.json
 runtime/config/apps.json
 
-# Per-machine runtime state written by wsmd
+# Per-machine runtime state written by lsmd
 runtime/config/recent-apps.txt
 runtime/config/setup-cleaned
 runtime/config/compact-*
@@ -74,7 +75,7 @@ runtime/config/setup-running
 .claude/
 docs/HANDOFF*.md
 
-# More per-machine runtime state written by wsmd
+# More per-machine runtime state written by lsmd
 runtime/config/reims-ctl/
 runtime/config/update-checked
 runtime/config/auto-update

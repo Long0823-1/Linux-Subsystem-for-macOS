@@ -1,0 +1,10 @@
+[Unit]
+Description=Linux Subsystem for macOS daemon
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/lsmd
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

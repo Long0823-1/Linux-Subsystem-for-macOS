@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(WSM VERSION 0.2.5 LANGUAGES C CXX)
+project(LSM VERSION 0.2.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,27 +16,43 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-add_subdirectory(src/wsm-proto)
-add_subdirectory(src/wsm-core)
-add_subdirectory(src/wsm-compositor)
-add_subdirectory(src/wsm-services)
-add_subdirectory(src/wsm-runtime)
+add_subdirectory(src/lsm-proto)
+add_subdirectory(src/lsm-core)
+add_subdirectory(src/lsm-compositor)
+add_subdirectory(src/lsm-services)
+add_subdirectory(src/lsm-runtime)
+if(UNIX AND NOT APPLE)
+    option(LSM_REQUIRE_MANAGER
+        "Fail configuration when Qt6 is missing instead of silently omitting LsmManager"
+        OFF)
+    add_subdirectory(src/lsm-manager-app)
+endif()
 
 enable_testing()
 add_subdirectory(tests)
 
 if(UNIX AND NOT APPLE)
     include(GNUInstallDirs)
-    install(TARGETS wsm wsmd wsmlaunch WsmManager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(DIRECTORY src/wsm-manager/ DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/manager)
-    install(FILES packaging/linux/wsm.desktop packaging/linux/wsmd.service
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm)
-    install(PROGRAMS packaging/linux/install-user.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm)
-    install(PROGRAMS src/wsm-guest/agent/wsm-session-policy.sh src/wsm-guest/provision/wsm-offline-setup.sh src/wsm-guest/provision/wsm-stage-installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest)
-    install(FILES src/wsm-guest-agent/wsm_guest_agent.m
-                  src/wsm-guest-agent/com.wsm.guestagent.plist
-                  src/wsm-guest/agent/wsm-session-policy.sh
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest-agent)
-    install(PROGRAMS src/wsm-guest-agent/install-in-guest-linux.sh
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest-agent)
+    install(TARGETS lsm lsmd lsmlaunch RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(LSM_MANAGER_APP_BUILT)
+        install(TARGETS LsmManagerApp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+    install(DIRECTORY src/lsm-manager/ DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/manager)
+    install(FILES packaging/linux/lsm.desktop packaging/linux/lsmd.service
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
+    install(PROGRAMS packaging/linux/install-user.sh packaging/linux/agent-iso.sh packaging/linux/installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
+    install(PROGRAMS src/lsm-guest/agent/lsm-session-policy.sh src/lsm-guest/agent/lsm-tcc-grant.sh src/lsm-guest/provision/lsm-offline-setup.sh src/lsm-guest/provision/lsm-stage-installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest)
+    install(FILES src/lsm-guest-agent/lsm_guest_agent.m
+                  src/lsm-guest-agent/com.lsm.guestagent.plist
+                  src/lsm-guest-agent/Info.plist
+                  src/lsm-guest/agent/lsm-session-policy.sh
+                  src/lsm-guest/agent/lsm-tcc-grant.sh
+                  src/lsm-manager/lsm.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
+    install(PROGRAMS src/lsm-guest-agent/install-in-guest-linux.sh
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/lsm-guest-agent/prebuilt/lsm-guest-agent)
+        install(PROGRAMS src/lsm-guest-agent/prebuilt/lsm-guest-agent
+                DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
+    endif()
 endif()

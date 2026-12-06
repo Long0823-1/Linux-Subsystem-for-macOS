@@ -1,23 +1,43 @@
 # Linux Subsystem for macOS on Arch Linux
 
-Forked from [WSM](https://github.com/mxhm11cr/WSM). Internal identifiers
-(`wsm`, `wsmd`, `~/.local/share/wsm`) keep their WSM names for
-compatibility; the upstream Windows build remains behind `WIN32`
-CMake/source conditionals.
+Forked from [WSM](https://github.com/mxhm11cr/WSM) (Windows Subsystem
+for macOS). LSM is Linux-only; the tested/supported host is Arch Linux
+x86_64 with KVM, and other distributions are untested. LSM names
+(`lsm`, `lsmd`, `~/.local/share/lsm`, `lsm-default`) are primary; the
+old WSM names remain only as compatibility aliases. Shared upstream
+`WIN32` code remains behind CMake/source conditionals as an
+unsupported compile guard only — this repository ships no Windows
+installer or winget package (see README "Windows policy").
 
 ## Build and install (user-local)
 
 ```sh
 packaging/linux/build-user.sh
-~/.local/bin/wsm doctor
-~/.local/bin/WsmManager
+~/.local/bin/lsm doctor
+~/.local/bin/LsmManager
 ```
 
-`build-user.sh` uses CMake/Ninja when present and falls back to a direct
-`g++` build on minimal Arch installs without them. It installs binaries to
-`~/.local/bin`, the Manager UI to `~/.local/share/wsm/manager`, a desktop
-entry to `~/.local/share/applications/wsm.desktop`, and a user service unit
-to `~/.config/systemd/user/wsmd.service` (not enabled automatically).
+Prerequisites: KVM (`/dev/kvm` accessible) and, for the Qt Manager app,
+Arch packages `qt6-base` and `qt6-webengine` (Qt6 Widgets +
+WebEngineWidgets + Network; without Qt6 CMake skips the Manager app
+with a warning and only the CLI/launcher remain). `build-user.sh` uses
+CMake/Ninja when present and falls back to a direct `g++` build on
+minimal Arch installs without them. It installs binaries to
+`~/.local/bin`, the Manager UI to `~/.local/share/lsm/manager`, a desktop
+entry to `~/.local/share/applications/lsm.desktop`, and a user service unit
+to `~/.config/systemd/user/lsmd.service` (not enabled automatically).
+
+Isolated instance (recommended entry point; existing VMs/disks are
+never touched, reims-vgpu runtime assets are reused read-only via
+symlinks, and the instance gets its own root `~/.local/share/lsm-NAME`,
+VM `lsm-NAME` and ports, carried by `~/lsm-NAME.env`):
+
+```sh
+packaging/linux/installer.sh --isolated NAME           # default: user-verify
+packaging/linux/installer.sh --isolated NAME --smoke   # verify only; no install
+source ~/lsm-NAME.env
+lsm setup-progress --watch
+```
 
 With CMake:
 
@@ -29,19 +49,24 @@ ctest --test-dir build-linux --output-on-failure
 
 ## What runs on Linux
 
-- XDG paths (`WSM_ROOT`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`), KVM/GPU/RAM/CPU
-  host probe (`wsm doctor`).
+- XDG paths (`LSM_ROOT`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`), KVM/GPU/RAM/CPU
+  host probe (`lsm doctor`).
 - QEMU/KVM command generation and process management, POSIX AF_UNIX QMP
   (status, input, screendump, stop/powerdown, snapshots, USB host devices).
-- Manager UI (existing HTML/JS) served by `wsmd` on `127.0.0.1:17421` with
+- Manager UI (existing HTML/JS) served by `lsmd` on `127.0.0.1:17421` with
   the apps/VM/setup/settings/update/USB/share/diagnostics API.
 - App registry: `.app`/Mach-O inspection, `.dmg`/`.pkg`/archive extraction via
   `7z`/`7zz`/`bsdtar`, XDG `.desktop` entries and MIME handlers.
 - Guest bridge TCP protocol dispatch to the rootless compositor, clipboard
-  (`wl-copy`/`xclip`/`xsel`) and audio (`pw-cat`/`pacat`).
+  (`wl-copy`/`xclip`/`xsel`, KDE Klipper via `qdbus6`, or native
+  X11/Xwayland selection; verified with the real guest in both
+  directions) and audio (`pw-cat`/`pacat`).
 - Rootless windows through X11/Xwayland (libX11 is loaded dynamically; no X11
-  development headers are required). Native Wayland window management is not
-  implemented yet; on KDE Wayland the windows appear through Xwayland.
+  development headers are required). Screen Recording for
+  `lsm-guest-agent` is auto-granted during setup / guest-agent install
+  (no user toggle) and live rootless frames are verified. Native
+  Wayland window management is not implemented yet; on KDE Wayland the
+  windows appear through Xwayland.
 - WebDAV share of `$HOME` for the guest (`~/Linux/home`), token-protected.
 - Provisioning asset discovery and `reims-ctl` invocation when a Linux
   runtime is installed.
@@ -51,23 +76,23 @@ ctest --test-dir build-linux --output-on-failure
 This repository does not contain the macOS runtime: Linux `reims-ctl` /
 `reims-util`, the reims-vgpu custom QEMU, prebuilt GPU ROM/kexts,
 OpenCore/OVMF images, a provisioned macOS disk, or the guest account/agent.
-Without them WSM starts, the Manager and setup plan work, and setup fails
+Without them LSM starts, the Manager and setup plan work, and setup fails
 explicitly naming the missing component instead of pretending to install.
 
-Expected layout under the WSM root (`~/.local/share/wsm` by default):
+Expected layout under the LSM root (`~/.local/share/lsm` by default; an existing `~/.local/share/wsm` root is kept):
 
 ```text
 cache/cargo/bin/reims-ctl
 runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64
 runtime/reims-ctl/prebuilt/...
-runtime/reims-ctl/vms/wsm-default/{disk.qcow2,opencore.qcow2,OVMF_CODE.fd,OVMF_VARS.fd}
+runtime/reims-ctl/vms/lsm-default/{disk.qcow2,opencore.qcow2,OVMF_CODE.fd,OVMF_VARS.fd}
 ```
 
-Overrides: `WSM_QEMU_BINARY`, `WSM_SYSTEM_DISK`, `WSM_OPENCORE_DISK`,
-`WSM_OVMF_CODE`, `WSM_OVMF_VARS`, `WSM_QMP_SOCKET`, `WSM_DISPLAY`
-(`none|gtk|sdl|vnc`), `WSM_AUDIO` (`none|pa|pipewire|alsa|sdl`),
-`WSM_REIMS_VGPU=0` for a standard-QEMU VGA guest, `WSM_HEADLESS=0`,
-`WSM_GUEST_SSH_TARGET`/`WSM_GUEST_SSH_KEY` for SSH app launch fallback.
+Overrides: `LSM_QEMU_BINARY`, `LSM_SYSTEM_DISK`, `LSM_OPENCORE_DISK`,
+`LSM_OVMF_CODE`, `LSM_OVMF_VARS`, `LSM_QMP_SOCKET`, `LSM_DISPLAY`
+(`none|gtk|sdl|vnc`), `LSM_AUDIO` (`none|pa|pipewire|alsa|sdl`),
+`LSM_REIMS_VGPU=0` for a standard-QEMU VGA guest, `LSM_HEADLESS=0`,
+`LSM_GUEST_SSH_TARGET`/`LSM_GUEST_SSH_KEY` for SSH app launch fallback.
 
 System packages for a standard QEMU guest on Arch: `qemu-system-x86`,
 `edk2-ovmf`. Optional: `wl-clipboard` or `xclip` for clipboard,
@@ -75,13 +100,23 @@ System packages for a standard QEMU guest on Arch: `qemu-system-x86`,
 
 ## Known limitations
 
-- The reims-vgpu runtime is built separately (see below); until
-  `install-reims.sh` has run on the host, real macOS app rootless
-  rendering is unverified.
+Verified on Arch Linux hardware: fresh install (headless, with
+Manager/`lsm setup-progress --watch` progress) to the macOS desktop,
+full-desktop display with audio/mouse/keyboard/GPU, Metal **compute**,
+guest-agent ISO generation/mount/unmount, rootless live frames with
+auto-granted Screen Recording, clipboard in both directions,
+auto-login/Dock/powernap suppression after reboot, and
+headless-to-desktop restart. Not yet verified / not yet working:
+
+- Rootless input/focus/resize/close through the Linux compositor.
+- Installing from the guest-agent ISO inside an imported macOS
+  (generation, mount/unmount and guest visibility are verified).
+- Metal beyond compute; full app rendering is not claimed.
 - Automatic self-update is intentionally unsupported on Arch; update the
   checkout/package and reinstall. Runtime data is preserved.
 - Tray icon (StatusNotifier) is not implemented; use the Manager window,
   `.desktop` entries, or `systemctl --user` for the daemon.
+- Distributions other than Arch Linux are untested.
 
 ## reims-vgpu runtime (QEMU + GPU)
 
@@ -92,25 +127,25 @@ packaging/linux/install-reims.sh
 ```
 
 This clones https://github.com/steelbrain/reims-vgpu (to `~/reims-vgpu`,
-override `WSM_REIMS_SRC`) and runs its `scripts/install-ctl.sh --yes`
-with `XDG_DATA_HOME=$WSM_ROOT/runtime`, `XDG_CACHE_HOME=$WSM_ROOT/cache`
-and `CARGO_INSTALL_ROOT=$WSM_ROOT/cache/cargo`, so `reims-ctl`, the custom
+override `LSM_REIMS_SRC`) and runs its `scripts/install-ctl.sh --yes`
+with `XDG_DATA_HOME=$LSM_ROOT/runtime`, `XDG_CACHE_HOME=$LSM_ROOT/cache`
+and `CARGO_INSTALL_ROOT=$LSM_ROOT/cache/cargo`, so `reims-ctl`, the custom
 QEMU and the GPU library land in the layout above. The upstream installer
 may ask to install distro packages (sudo pacman) and Rust (rustup).
 Walkthrough: https://reims-vgpu.com/#walkthrough
 
-WSM then drives it directly:
+LSM then drives it directly:
 
 ```sh
-wsm reims doctor
-wsm reims create wsm-default --macos tahoe
-wsm reims start wsm-default
-wsm reims show wsm-default
-wsm reims command wsm-default
+lsm reims doctor
+lsm reims create lsm-default --macos tahoe
+lsm reims start lsm-default
+lsm reims show lsm-default
+lsm reims command lsm-default
 ```
 
 The daemon exposes `/api/reims/doctor|list|show|command`, and setup
-provisioning runs `reims-ctl create wsm-default --macos tahoe ...`.
+provisioning runs `reims-ctl create lsm-default --macos tahoe ...`.
 
 ## OpenCore SMBIOS
 
@@ -120,11 +155,11 @@ Free-form editing and per-model generation for OpenCore
 `.bak-<epoch>` copy beside the config and verify by re-reading.
 
 ```sh
-wsm smbios models
-wsm smbios generate --model iMac20,1
-wsm smbios show  EFI/OC/config.plist
-wsm smbios apply EFI/OC/config.plist --model iMac20,1
-wsm smbios set   EFI/OC/config.plist --serial C02ABC123PN5 --rom 02:11:22:33:44:55
+lsm smbios models
+lsm smbios generate --model iMac20,1
+lsm smbios show  EFI/OC/config.plist
+lsm smbios apply EFI/OC/config.plist --model iMac20,1
+lsm smbios set   EFI/OC/config.plist --serial C02ABC123PN5 --rom 02:11:22:33:44:55
 ```
 
 Daemon: `GET /api/smbios/models`, `GET /api/smbios/generate?model=iMac20,1`,
@@ -140,19 +175,19 @@ capacity and partition table are inspected read-only, then the image is
 copy-converted to qcow2 with `qemu-img convert`.
 
 ```sh
-wsm disk inspect /path/to/macos.vmdk
-wsm disk import  /path/to/macos.vmdk --name system
-wsm disk import  /path/to/partition.img --mode wrap-gpt
-wsm disk import  /path/to/data.vdi --mode data
+lsm disk inspect /path/to/macos.vmdk
+lsm disk import  /path/to/macos.vmdk --name system
+lsm disk import  /path/to/partition.img --mode wrap-gpt
+lsm disk import  /path/to/data.vdi --mode data
 ```
 
 Supported: raw/img (including bare partition images), VMDK, VDI, qcow2,
 VHD/VHDX and anything else `qemu-img` reads. A bare partition image
 (APFS/HFS+/FAT/... with no GPT/MBR) is not bootable alone: `--mode auto`
 wraps it into a GPT disk (512 MiB ESP + the partition; the ESP is
-unformatted because OpenCore boots from WSM's `opencore.qcow2`), or use
+unformatted because OpenCore boots from LSM's `opencore.qcow2`), or use
 `--mode data` to attach it as a data disk. Output goes to
-`runtime/reims-ctl/vms/wsm-default/imported/<name>.qcow2` by default and
+`runtime/reims-ctl/vms/lsm-default/imported/<name>.qcow2` by default and
 existing outputs are never overwritten. Daemon:
 `GET /api/disk/inspect?path=...`, `POST /api/disk/import` (key=value
 lines: `path`, `name`, `mode`, `dest`).
@@ -163,13 +198,13 @@ Like Parallels' Coherence vs full-screen desktop:
 
 - `window` mode: macOS apps appear as individual rootless windows on the
   Linux desktop (guest bridge + X11/Xwayland compositor); the VM starts
-  headless (`reims-ctl start --headless`).
+  headless (`reims-ctl start --headless`). Live frames verified.
 - `desktop` mode: the whole macOS desktop in one window
   (`reims-ctl start` with its display window).
 
 ```sh
-wsm display-mode            # show current mode
-wsm display-mode desktop    # or: window
+lsm display-mode            # show current mode
+lsm display-mode desktop    # or: window
 ```
 
 The mode is saved in `runtime/config/linux-settings.txt`
@@ -182,7 +217,7 @@ Switching while the VM runs applies at the next VM start (reported as
   (`"<cpus> <memory_mib>"`); saved in settings and applied to the
   reims-ctl VM with `reims-ctl set` — effective at next start.
 - Disk: qcow2 is variable-size. Grow with
-  `wsm disk resize <image> <size-gib>` (or `POST /api/disk/resize`
+  `lsm disk resize <image> <size-gib>` (or `POST /api/disk/resize`
   with `path=`, `size_gib=`). Shrinking is refused unless
   `--allow-shrink` / `allow_shrink=1` is given explicitly.
   After growing, expand the APFS container inside macOS
@@ -190,8 +225,8 @@ Switching while the VM runs applies at the next VM start (reported as
 
 ## Fresh install: pre-entered settings, desktop at the end
 
-A fresh install asks for your settings first — in WSM Manager's Account
-step or with `wsm setup` — and finishes on the macOS desktop. Every value
+A fresh install asks for your settings first — in LSM Manager's Account
+step or with `lsm setup` — and finishes on the macOS desktop. Every value
 is freely chosen by you; defaults are only input aids and never overwrite
 your choices:
 
@@ -201,16 +236,16 @@ your choices:
 - time zone (IANA name, e.g. `Asia/Tokyo`)
 
 ```sh
-wsm setup --username taro --display-name "Taro Yamada" \
+lsm setup --username taro --display-name "Taro Yamada" \
   --language ja-JP --region JP \
   --keyboard com.apple.keylayout.Japanese --timezone Asia/Tokyo
 # password is prompted on the terminal; --password is refused
 ```
 
-Invalid values are rejected before installation starts. WSM then drives
+Invalid values are rejected before installation starts. LSM then drives
 the offline installer, creates the account with your settings, skips
 Setup Assistant, enables auto-login, disables sleep/display-off/screen
-lock (plus a caffeinate LaunchAgent), enables SSH with a WSM-generated
+lock (plus a caffeinate LaunchAgent), enables SSH with an LSM-generated
 key, stages the guest agent, syncs Linux app shortcuts, and verifies a
 logged-in Finder desktop over SSH. No Remote Login toggle or SSH
 post-setup is needed for a fresh install.
@@ -226,10 +261,11 @@ disk is preserved. The guest-agent build needs `clang` in the guest; if
 Command Line Tools are absent it retries at the next login while SSH and
 app sync still work.
 
-> Status: this pre-input route is implemented and covered by unit/mock
-> tests, but a real end-to-end fresh install with it has not yet been
-> verified on hardware. The previously verified desktop was installed
-> interactively.
+> Status: this pre-input fresh-install route is verified on Arch
+> Linux hardware, running headless with Manager progress (and
+> `lsm setup-progress --watch`) to the macOS desktop. Auto-login,
+> Dock visibility and powernap suppression after a subsequent reboot
+> are verified.
 
 ## Imported disks: manual guest integration
 
@@ -240,21 +276,36 @@ account already exists. Passwords are prompted for inside macOS only.
 2. On Linux:
 
 ```sh
-export WSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
-export WSM_GUEST_USER=<macos-user>
-wsm guest-agent install     # builds/registers wsm-guest-agent (sudo prompt in guest)
-wsm guest-session enable    # auto-login + no sleep/display-off/screen-lock
-wsm apps-sync               # discover /Applications, create Linux .desktop shortcuts
-wsm guest-session verify    # logged-in Finder session check
+export LSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
+export LSM_GUEST_USER=<macos-user>
+lsm guest-agent install     # builds/registers lsm-guest-agent (sudo prompt in guest)
+lsm guest-session enable    # auto-login + no sleep/display-off/screen-lock
+lsm apps-sync               # discover /Applications, create Linux .desktop shortcuts
+lsm guest-session verify    # logged-in Finder session check
 ```
 
 `guest-session enable` fails explicitly while FileVault is on, refuses to
 replace another account's auto-login without `--replace-existing`,
-captures prior non-secret settings, and `wsm guest-session disable`
-restores them. Rootless window capture may also need Screen Recording
-permission for `wsm-guest-agent` in System Settings > Privacy & Security.
+captures prior non-secret settings, and `lsm guest-session disable`
+restores them. Screen Recording for `lsm-guest-agent` is auto-granted
+during guest-agent install; the Manager shows a manual fallback only
+if auto-grant fails.
 
-Linux shortcuts run `wsmlaunch <bundle-id>`: the daemon wakes the VM
+The same agent can be delivered as an ISO (generation, mount/unmount
+and guest visibility verified; installing from it inside an imported
+macOS is not yet verified):
+
+```sh
+packaging/linux/agent-iso.sh build     # $LSM_ROOT/agent/lsm-guest-agent.iso
+packaging/linux/agent-iso.sh mount     # attach to the VM (applies at next start)
+packaging/linux/agent-iso.sh status
+packaging/linux/agent-iso.sh unmount
+```
+
+macOS never auto-runs ISO content: install over SSH (above) or
+double-click `install.command` in Finder.
+
+Linux shortcuts run `lsmlaunch <bundle-id>`: the daemon wakes the VM
 (QMP `cont`/`system_wakeup`, loopback SSH/agent host forwards), verifies a
 logged-in Finder session, and only then launches the app.
 
@@ -264,9 +315,9 @@ logged-in Finder session, and only then launches the app.
 directly (qemu-img + mtools on a converted copy):
 
 ```sh
-wsm smbios esp-show   ~/.local/share/wsm/runtime/reims-ctl/vms/wsm-default/opencore.qcow2
-wsm smbios esp-apply  <opencore.qcow2> --model iMac20,1 [--seed N]
-wsm smbios esp-restore <opencore.qcow2> <backup.qcow2>
+lsm smbios esp-show   ~/.local/share/lsm/runtime/reims-ctl/vms/lsm-default/opencore.qcow2
+lsm smbios esp-apply  <opencore.qcow2> --model iMac20,1 [--seed N]
+lsm smbios esp-restore <opencore.qcow2> <backup.qcow2>
 ```
 
 Identifiers are redacted by default (`--show-identifiers` opts in).

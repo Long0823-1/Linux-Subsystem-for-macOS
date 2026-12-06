@@ -1,11 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: WSM Discord community
-    url: https://discord.gg/xYSAg4SfAJ
-    about: Community help, discussion and testing feedback. Use issue forms for reproducible bugs.
   - name: Report a security vulnerability privately
-    url: https://github.com/mxhm11cr/WSM/security/advisories/new
+    url: https://github.com/Long0823-1/Linux-Subsystem-for-macOS/security/advisories/new
     about: Do not post vulnerabilities, credentials or exploit details publicly.
   - name: Diagnostic instructions and support
-    url: https://github.com/mxhm11cr/WSM/blob/main/SUPPORT.md
-    about: Find the setup logs, optional PPM screens and WSM diagnostic report.
+    url: https://github.com/Long0823-1/Linux-Subsystem-for-macOS/blob/main/SUPPORT.md
+    about: Find the setup logs, optional PPM screens and LSM diagnostic report.

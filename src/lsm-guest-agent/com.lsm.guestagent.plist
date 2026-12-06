@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lsm.guestagent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/lib/lsm/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent</string>
+        <string>4445</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/lsm-guest-agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/lsm-guest-agent.err</string>
+</dict>
+</plist>

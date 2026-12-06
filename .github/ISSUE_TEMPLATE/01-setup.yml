@@ -8,7 +8,7 @@ body:
       value: |
         Search existing reports first. Preserve logs/screens before retrying if possible.
         Review attachments for private data. Never upload passwords, tokens, SSH keys or runtime disks.
-        See [diagnostic instructions](https://github.com/mxhm11cr/WSM/blob/main/SUPPORT.md).
+        See [diagnostic instructions](https://github.com/Long0823-1/Linux-Subsystem-for-macOS/blob/main/SUPPORT.md).
   - type: checkboxes
     id: searched
     attributes:
@@ -19,15 +19,15 @@ body:
   - type: input
     id: version
     attributes:
-      label: WSM version and download source
-      placeholder: "Example: 0.2.5, GitHub release installer"
+      label: LSM version and download source
+      placeholder: "Example: commit abc1234, built from source on Arch Linux"
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
-      label: Windows and hardware
-      description: Include Windows version/build, CPU, GPU, total/available RAM, runtime drive type and free space. Is Windows itself inside a VM?
+      label: Linux and hardware
+      description: Include Linux distribution/kernel (Arch Linux is the tested target), CPU, GPU, total/available RAM, runtime drive type and free space, and whether /dev/kvm is accessible. Is Linux itself inside a VM?
     validations:
       required: true
   - type: dropdown
@@ -37,7 +37,7 @@ body:
       options:
         - Fresh macOS setup
         - Retry or resume after a failed setup
-        - Upgrade of an existing WSM installation
+        - Upgrade of an existing LSM installation
         - Other or unsure
     validations:
       required: true
@@ -59,7 +59,7 @@ body:
     id: provision
     attributes:
       label: provision.log
-      description: Attach <WSM root>/logs/provision.log, paste relevant text, or explain why the log is unavailable. Do not just paste a screenshot of the progress percentage.
+      description: Attach <LSM root>/logs/provision.log, paste relevant text, or explain why the log is unavailable. Do not just paste a screenshot of the progress percentage.
     validations:
       required: true
   - type: textarea
@@ -72,5 +72,5 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: Additional WSM diagnostic report or screenshots
-      description: Attach WSM-diagnostics-*.txt and related images if available. Review private information first.
+      label: Additional LSM diagnostic report or screenshots
+      description: Attach LSM-diagnostics-*.txt and related images if available. Review private information first.

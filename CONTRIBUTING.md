@@ -1,6 +1,6 @@
 # Contributing to Linux Subsystem for macOS
 
-Thank you for helping improve Linux Subsystem for macOS (forked from [WSM](https://github.com/mxhm11cr/WSM)). It is still actively developed; preserving
+Thank you for helping improve Linux Subsystem for macOS (forked from [WSM](https://github.com/mxhm11cr/WSM), Windows Subsystem for macOS). It is still actively developed; preserving
 working installations matters more than merging changes quickly.
 
 ## Before starting
@@ -38,7 +38,7 @@ Use an isolated test installation and preserve working data. Never erase a user'
 runtime to make a test pass. Attach relevant logs/screenshots or concise results,
 reviewed for sensitive information. Setup reports benefit greatly from
 `logs/provision.log` and the corresponding `.ppm` screen (ZIP it if necessary).
-Runtime/app reports should include WSM's exported diagnostic report.
+Runtime/app reports should include LSM's exported diagnostic report.
 
 Documentation-only changes do not need a full macOS setup. Explain that scope
 and validate links, examples and rendering. Maintainers decide the appropriate
@@ -52,15 +52,20 @@ approval or its testing evidence. Maintainers review compatibility, scope,
 diagnostics and regression risk, and may request changes or further testing.
 Submission does not guarantee acceptance, even when checks pass.
 
-The `Windows build and headless tests` CI check builds the native targets and
-runs selected tests that do not need a live macOS guest or desktop/GPU testing.
-It is **not** proof that installation, rendering, input or a real device works.
+LSM is Linux-only: this repository does not build or distribute a Windows
+installer or winget package (for Windows, use upstream WSM). The
+`Linux build and tests` CI check is the supported target; it installs the
+Qt6 Widgets/WebEngine dependencies explicitly, builds the native targets
+(including the Qt Manager app) and runs the test suite. A legacy
+`Windows compatibility build (unsupported)` job only guards shared code
+against bit-rot; it is not a supported LSM target or release path.
+Neither check is proof that installation, rendering, input or a real device works.
 Those workflows still need manual verification. There is no automatic merge
 based solely on checked boxes or a green build.
 
 ## Licensing and attribution
 
-Original WSM code is Apache-2.0 unless stated otherwise. Submit contributions
+Original WSM code (and LSM additions) are Apache-2.0 unless stated otherwise; preserve the fork attribution in `NOTICE`. Submit contributions
 under the same terms for the original code you contribute; you retain your
 copyright. Existing upstream code keeps its own license.
 

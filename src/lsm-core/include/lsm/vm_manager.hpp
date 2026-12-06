@@ -1,0 +1,120 @@
+#pragma once
+#include "lsm/paths.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lsm::core {
+
+enum class VmState {
+    NotInstalled,
+    Stopped,
+    Starting,
+    Booting,
+    WaitingForGuest,
+    Ready,
+    Paused,
+    Stopping,
+    Crashed,
+};
+
+struct VmConfig {
+#ifdef _WIN32
+    std::string name = "wsm-default";
+#else
+    std::string name = lsm::core::resolve_vm_name();
+#endif
+#ifdef _WIN32
+    std::string qemu_binary = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe";
+    std::string ovmf_code_path = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\OVMF_CODE.fd";
+    std::string ovmf_vars_path = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\OVMF_VARS.fd";
+    std::string opencore_disk = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\opencore.qcow2";
+    std::string system_disk = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\disk.qcow2";
+    std::string reims_rom_path = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\prebuilt\\ReimsGraphics-4da5fbb5f7090a4f.rom";
+    std::string shared_dir = lsm::core::resolve_lsm_root() + "\\fs";
+    std::string log_dir = lsm::core::resolve_lsm_root() + "\\logs";
+#else
+    std::string qemu_binary = lsm::core::resolve_lsm_root() + "/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
+    std::string ovmf_code_path = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/OVMF_CODE.fd";
+    std::string ovmf_vars_path = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/OVMF_VARS.fd";
+    std::string opencore_disk = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/opencore.qcow2";
+    std::string system_disk = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/disk.qcow2";
+    std::string reims_rom_path = lsm::core::resolve_lsm_root() + "/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
+    std::string shared_dir = lsm::core::resolve_lsm_root() + "/fs";
+    std::string log_dir = lsm::core::resolve_lsm_root() + "/logs";
+    std::string qmp_socket = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/qmp.sock";
+    std::string display_backend = "none"; // none, gtk, sdl, vnc
+    std::string audio_backend = "none";   // none, pa, pipewire, alsa, sdl
+    bool enable_kvm = true;
+    bool allow_missing_opencore = false;
+#endif
+
+    uint32_t vcpus = 6;
+    uint32_t ram_mb = 5120;
+    uint32_t display_width = 1920;
+    uint32_t display_height = 1080;
+    bool headless = true;
+    bool enable_reims_vgpu = true;
+    bool enable_whpx = true;
+
+    uint16_t qmp_port = 4444;
+#ifdef _WIN32
+    uint16_t agent_port = 4445;
+    uint16_t ssh_forward_port = 2222;
+#else
+    uint16_t agent_port = lsm::core::resolve_agent_port();
+    uint16_t ssh_forward_port = lsm::core::resolve_ssh_port();
+#endif
+    std::string smc_osk = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
+};
+
+struct VmStatus {
+    VmState state = VmState::Stopped;
+    uint32_t pid = 0;
+    uint32_t last_exit_code = 0;
+    uint64_t uptime_ms = 0;
+    bool qmp_reachable = false;
+    std::string last_error;
+    std::string qemu_log_path;
+    std::string qemu_cmdline;
+};
+
+class VmManager {
+public:
+    VmManager() = default;
+    ~VmManager();
+
+    VmManager(const VmManager&) = delete;
+    VmManager& operator=(const VmManager&) = delete;
+
+    std::string build_qemu_command(const VmConfig& cfg) const;
+#ifndef _WIN32
+    std::vector<std::string> build_qemu_argv(const VmConfig& cfg) const;
+#endif
+
+    bool start(const VmConfig& cfg, std::string& err);
+    bool stop_graceful(uint32_t timeout_ms = 10000);
+    bool force_terminate();
+    bool save_snapshot(const std::string& tag, std::string& err);
+    bool load_snapshot(const std::string& tag, std::string& err);
+    bool send_qmp_command(const std::string& json_cmd, std::string& response) const;
+
+    // Reads last N lines of captured QEMU stdout/stderr log
+    std::string read_qemu_log_tail(size_t max_lines = 40) const;
+
+    VmStatus status(bool guest_agent_connected = false) const;
+
+private:
+    VmConfig config_{};
+    VmState state_ = VmState::Stopped;
+    void* process_handle_ = nullptr;
+    void* log_file_handle_ = nullptr;
+    uint32_t pid_ = 0;
+    uint32_t last_exit_code_ = 0;
+    uint64_t start_tick_ms_ = 0;
+    std::string last_error_;
+    std::string last_cmdline_;
+    std::string qemu_log_path_;
+};
+
+} // namespace lsm::core

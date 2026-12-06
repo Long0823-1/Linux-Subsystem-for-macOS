@@ -1,0 +1,8 @@
+if(WIN32)
+    add_library(lsm-services STATIC src/services.cpp)
+    target_link_libraries(lsm-services PUBLIC lsm-proto ole32 user32)
+else()
+    add_library(lsm-services STATIC src/services_linux.cpp)
+    target_link_libraries(lsm-services PUBLIC lsm-proto ${CMAKE_DL_LIBS})
+endif()
+target_include_directories(lsm-services PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

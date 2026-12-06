@@ -5,23 +5,32 @@ to a matching report instead of opening duplicates. Use the setup, runtime/app
 or feature-request form that fits the problem.
 
 Use GitHub issues in this repository for questions and reproducible bugs so
-diagnostics and investigation remain in one place. Linux-specific problems
-belong here, not in upstream WSM. Report
+diagnostics and investigation remain in one place. LSM is Linux-only
+(tested target: Arch Linux x86_64 with KVM); Linux-specific problems
+belong here, not in upstream WSM, and Windows problems belong upstream.
+Report
 security vulnerabilities through the private channel in SECURITY.md.
 
 ## Setup diagnostics
 
-Record the version/commit, stage/percentage, elapsed time, Linux distribution/kernel, drive
+Record the commit, stage/percentage and elapsed time (Manager progress or `lsm setup-progress`), Linux distribution/kernel, drive
 type/free space and whether this is a fresh setup or a retry. Preserve evidence
 before restarting or retrying where possible.
 
-- Attach `<WSM root>/logs/provision.log`, or explain if it could not be obtained.
+- Attach `<LSM root>/logs/provision.log`, or explain if it could not be obtained.
 - A matching PPM is optional but **strongly recommended**: for example
   `logs/installer-error-screen.ppm`, `logs/last-installer-screen.ppm`,
   `logs/last-signin-screen.ppm` or `cache/tmp/prov_screen.ppm`, when present.
   Names vary by stage/build; use the screen from the failed attempt, not an
   unrelated older image. ZIP a PPM if GitHub does not accept its extension.
 - An exported diagnostic report and its accompanying screenshots also help.
+
+Known unverified areas (see README "Status") are not regressions:
+rootless windows staying black while guest Screen Recording permission
+is denied, clipboard sharing, auto-login after reboot, powernap
+suppression, and mounting/installing from the guest-agent ISO. Reports
+with evidence from those areas are still welcome; state the guest
+permission state for rootless/clipboard reports.
 
 ## Runtime or Mac app problems
 

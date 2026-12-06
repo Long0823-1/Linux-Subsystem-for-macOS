@@ -1,0 +1,8 @@
+if(WIN32)
+    add_library(lsm-compositor STATIC src/compositor.cpp)
+    target_link_libraries(lsm-compositor PUBLIC lsm-proto d3d11 dxgi dcomp user32)
+else()
+    add_library(lsm-compositor STATIC src/compositor_linux.cpp)
+    target_link_libraries(lsm-compositor PUBLIC lsm-proto ${CMAKE_DL_LIBS})
+endif()
+target_include_directories(lsm-compositor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

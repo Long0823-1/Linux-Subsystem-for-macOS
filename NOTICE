@@ -17,6 +17,7 @@ In particular, this license does not relicense QEMU, reims-vgpu,
 metal2vulkan, maclator, rebar, Microsoft WebView2 or their dependencies.
 
 macOS, application interfaces shown in screenshots/videos, trademarks and
-community-contributed media are not licensed as WSM source code by this
-notice. Their respective owners retain their rights. WSM is independent
-of Apple and Microsoft; attribution does not imply endorsement.
+community-contributed media are not licensed as LSM or WSM source code by
+this notice. Their respective owners retain their rights. LSM and WSM
+are independent of Apple and Microsoft; attribution does not imply
+endorsement.

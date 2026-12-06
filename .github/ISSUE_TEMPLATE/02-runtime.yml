@@ -1,4 +1,4 @@
-name: WSM runtime or Mac app problem
+name: LSM runtime or Mac app problem
 description: App launching, windows, input, performance, sharing, updates or devices.
 title: "[Runtime]: "
 labels: [bug]
@@ -8,7 +8,7 @@ body:
       value: |
         For initial macOS installation failures use the Setup form instead.
         Do not publish vulnerabilities or credentials here. Review diagnostic files before attaching them.
-        [How to collect diagnostics](https://github.com/mxhm11cr/WSM/blob/main/SUPPORT.md).
+        [How to collect diagnostics](https://github.com/Long0823-1/Linux-Subsystem-for-macOS/blob/main/SUPPORT.md).
   - type: checkboxes
     id: searched
     attributes:
@@ -19,7 +19,7 @@ body:
   - type: input
     id: versions
     attributes:
-      label: WSM and Windows versions
+      label: LSM commit, Linux distribution/kernel and macOS versions
     validations:
       required: true
   - type: input
@@ -33,7 +33,7 @@ body:
     id: environment
     attributes:
       label: Relevant environment
-      description: Include CPU/GPU/RAM, runtime drive type, display scaling and connected device/driver where relevant.
+      description: Include CPU/GPU/RAM, runtime drive type, desktop environment (Wayland/X11) and display scaling, and connected device/driver where relevant. For rootless/clipboard reports, state the guest Screen Recording permission state.
     validations:
       required: true
   - type: textarea
@@ -52,8 +52,8 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: WSM diagnostic report
-      description: In WSM Settings save a diagnostic report and attach WSM-diagnostics-*.txt plus relevant companion images. If export fails, explain and provide available logs. Remove private data first.
+      label: LSM diagnostic report
+      description: In LSM Settings save a diagnostic report and attach LSM-diagnostics-*.txt plus relevant companion images. If export fails, explain and provide available logs. Remove private data first.
     validations:
       required: true
   - type: textarea
