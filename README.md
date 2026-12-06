@@ -66,36 +66,6 @@ Do not treat unverified items as finished features.
 - **Integration**: Linux `.desktop` shortcuts launch macOS apps; the
   daemon wakes the VM and verifies a logged-in Finder session first.
 
-## Fresh install
-
-Enter your settings first — account name, display name, password,
-language, region, keyboard and time zone are all freely chosen
-(defaults are only input aids) — and installation runs headless (no
-macOS window; watch the Manager progress bar/stages or
-`lsm setup-progress --watch`) and finishes on the macOS desktop, with
-sleep/display-off/screen-lock prevention, SSH key access, guest-agent
-staging and Linux app shortcuts. Auto-login after a later reboot is
-verified. Invalid values are rejected before installation starts.
-The password is held only transiently and erased after setup is
-applied; it is never stored in settings, logs or argv.
-
-```sh
-lsm setup --username taro --display-name "Taro Yamada" \
-  --language ja-JP --region JP \
-  --keyboard com.apple.keylayout.Japanese --timezone Asia/Tokyo
-```
-
-Or use the Account step in the Manager setup wizard.
-
-Imported existing disk images (raw `.img` including partition-only
-images, VMDK, VDI, qcow2, VHD/VHDX) are copy-converted without
-modifying the source; only imported disks need the manual
-guest-integration pass afterwards. A complete VM created by LSM can
-also be imported — pick its VM folder, or an LSM root containing
-several VMs and choose one; disk, OpenCore/SMBIOS, OVMF/NVRAM and
-settings are copied and the source VM is never modified
-(`lsm vm inspect|import <folder>`). See [docs/LINUX.md](docs/LINUX.md).
-
 ## Install
 
 One line, Homebrew-style. An install dialog opens (confirmation,
