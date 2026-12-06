@@ -446,6 +446,13 @@ int main(){
    fs::path vm1=src_root/"runtime"/"reims-ctl"/"vms"/"alpha";
    fs::path ext_disk=make_vm(vm1,"alpha",true);
    make_vm(src_root/"runtime"/"reims-ctl"/"vms"/"beta","beta",false);
+   // Runtime components live in the source LSM root, not the VM folder.
+   fs::create_directories(src_root/"cache/cargo/bin");
+   fs::create_directories(src_root/"runtime/reims-ctl/qemu/current/bin");
+   fs::create_directories(src_root/"runtime/reims-ctl/prebuilt");
+   {std::ofstream(src_root/"cache/cargo/bin/reims-ctl")<<"reims";}
+   {std::ofstream(src_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64")<<"qemu";}
+   {std::ofstream(src_root/"runtime/reims-ctl/prebuilt/ReimsGraphics.rom")<<"rom";}
    uint64_t ext_size=fs::file_size(ext_disk);
    std::vector<VmImportCandidate> cands;
    CHECK(vm_import_inspect(src_root.string(),cands,e));
@@ -453,6 +460,7 @@ int main(){
    CHECK(cands[0].name=="alpha");CHECK(cands[0].cpus==4);
    CHECK(cands[0].memory_mib==8192);CHECK(cands[0].display_mode=="desktop");
    CHECK(cands[0].agent_iso_mounted);CHECK(cands[0].error.empty());
+   CHECK(cands[0].source_root==src_root.string());
    CHECK(!cands[0].warnings.empty()); // external disk reference reported
    CHECK(vm_import_candidates_json(cands).find("\"alpha\"")!=std::string::npos);
    // Single VM folder inspect.
@@ -468,6 +476,12 @@ int main(){
    CHECK(fs::exists(dest/"disk.qcow2"));CHECK(fs::exists(dest/"opencore.qcow2"));
    CHECK(fs::exists(dest/"OVMF_CODE.fd"));CHECK(fs::exists(dest/"OVMF_VARS.fd"));
    CHECK(fs::exists(dest/"lsm-vm.json"));
+   // Importing from an LSM root carries the runtime assets over, so the
+   // imported VM can actually start in the destination root.
+   CHECK(fs::is_symlink(dest_root/"cache/cargo/bin/reims-ctl"));
+   CHECK(fs::is_symlink(dest_root/"runtime/reims-ctl/qemu"));
+   CHECK(fs::is_symlink(dest_root/"runtime/reims-ctl/prebuilt"));
+   CHECK(fs::exists(dest_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"));
    {std::ifstream f(dest/"vm.toml");std::string toml((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
     CHECK(toml.find("name = \"alpha-copy\"")!=std::string::npos);
     CHECK(toml.find((dest/"disk.qcow2").string())!=std::string::npos);

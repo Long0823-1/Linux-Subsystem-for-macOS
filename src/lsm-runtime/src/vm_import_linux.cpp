@@ -1,5 +1,6 @@
 #include "lsm/vm_import.hpp"
 #include "lsm/disk_import.hpp"
+#include "lsm/setup_options.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -81,6 +82,19 @@ bool disk_like(const fs::path&rel){
 }
 VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
  VmImportCandidate c;c.path=canon(dir).string();auto t=toml(dir/"vm.toml");
+ {
+   fs::path d=canon(dir);
+   if(d.parent_path().filename()=="vms"&&
+      d.parent_path().parent_path().filename()=="reims-ctl"&&
+      d.parent_path().parent_path().parent_path().filename()=="runtime")
+     c.source_root=d.parent_path().parent_path().parent_path().parent_path().string();
+   else {
+     std::error_code ec;
+     if(fs::is_directory(root/"runtime"/"reims-ctl",ec)||
+        fs::is_directory(root/"cache"/"cargo"/"bin",ec))
+       c.source_root=canon(root).string();
+   }
+ }
  c.name=get(t,"name",dir.filename().string());c.profile=get(t,"profile");c.cpus=toint(t,"cpus");c.memory_mib=toint(t,"memory_mib");c.ssh_port=toint(t,"ssh_port");
  std::istringstream ss(read_file(dir/"lsm-settings.conf"));std::string l;while(std::getline(ss,l))if(l.rfind("display_mode=",0)==0)c.display_mode=trim(l.substr(13));
  auto disk=resolve_ref(dir,root,get(t,"disk","disk.qcow2"));c.disk_path=disk.string();
@@ -200,7 +214,7 @@ bool vm_import_inspect(const std::string&path,std::vector<VmImportCandidate>&out
 std::string vm_import_candidates_json(const std::vector<VmImportCandidate>&cs){
  std::ostringstream o;o<<"[";
  for(size_t i=0;i<cs.size();++i){auto&c=cs[i];if(i)o<<",";
-  o<<"{\"name\":\""<<esc(c.name)<<"\",\"path\":\""<<esc(c.path)<<"\",\"profile\":\""<<esc(c.profile)
+  o<<"{\"name\":\""<<esc(c.name)<<"\",\"path\":\""<<esc(c.path)<<"\",\"source_root\":\""<<esc(c.source_root)<<"\",\"profile\":\""<<esc(c.profile)
    <<"\",\"cpus\":"<<c.cpus<<",\"memory_mib\":"<<c.memory_mib<<",\"ssh_port\":"<<c.ssh_port
    <<",\"display_mode\":\""<<esc(c.display_mode)<<"\",\"disk_path\":\""<<esc(c.disk_path)
    <<"\",\"disk_format\":\""<<esc(c.disk_format)<<"\",\"disk_file_bytes\":"<<c.disk_file_bytes
@@ -234,6 +248,13 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  if(inside(dest,src)||inside(src,dest)){error="Source and destination VM folders overlap; choose another storage location or VM name.";return false;}
  std::error_code ec;fs::create_directories(vms,ec);
  if(fs::exists(dest,ec)){error="VM '"+opt.dest_name+"' already exists; it was not modified. Choose another VM name.";return false;}
+ // A VM folder alone cannot boot: reims-ctl/QEMU/prebuilt assets live in
+ // the source LSM root. Carry them into the destination root (symlinks,
+ // existing destination entries win) before copying the VM, otherwise
+ // the import would register a VM that cannot start.
+ if(!candidate.source_root.empty()&&
+    !carry_reims_runtime_assets(candidate.source_root,dest_root,error))
+   return false;
  if(!disk_check_free_space(vms.string(),candidate.total_bytes+(64ull<<20),error))return false;
  fs::path tmp=vms/("."+opt.dest_name+".importing."+std::to_string(getpid()));
  fs::remove_all(tmp,ec);fs::create_directories(tmp,ec);

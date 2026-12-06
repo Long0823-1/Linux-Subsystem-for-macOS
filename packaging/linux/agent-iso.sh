@@ -29,10 +29,20 @@ else
 fi
 REIMS=${LSM_REIMS_CTL:-}
 if [ -z "$REIMS" ]; then
-  REIMS="$ROOT/cache/cargo/bin/reims-ctl"
-  [ -x "$REIMS" ] || REIMS="$HOME/.local/share/wsm/cache/cargo/bin/reims-ctl"
-  [ -x "$REIMS" ] || REIMS=reims-ctl
+  for candidate in     "$ROOT/cache/cargo/bin/reims-ctl"     "$ROOT/runtime/reims-ctl/bin/reims-ctl"     "$ROOT/bin/reims-ctl"     "$HOME/.cargo/bin/reims-ctl"     "$HOME/.local/bin/reims-ctl"     "$HOME/.local/share/wsm/cache/cargo/bin/reims-ctl"; do
+    if [ -x "$candidate" ]; then REIMS=$candidate; break; fi
+  done
+  [ -n "$REIMS" ] || REIMS=$(command -v reims-ctl || true)
 fi
+# reims-ctl locates VMs under XDG_DATA_HOME; LSM keeps them in $ROOT/runtime.
+XDG_DATA_HOME="$ROOT/runtime"
+XDG_CACHE_HOME="$ROOT/cache"
+export XDG_DATA_HOME XDG_CACHE_HOME
+require_reims() {
+  [ -n "$REIMS" ] && [ -x "$REIMS" ] && return 0
+  echo "reims-ctl runtime component is missing in $ROOT (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again." >&2
+  return 1
+}
 
 # Input files whose content ends up on the ISO (relative to $SHARE).
 inputs() {
@@ -202,6 +212,7 @@ restore_installer() {
 }
 
 mount_iso() {
+  require_reims || return 1
   state=$(iso_state)
   if [ "$state" != fresh ]; then
     echo "agent ISO is $state; rebuilding before mount"
@@ -228,6 +239,7 @@ mount_iso() {
 }
 
 unmount_iso() {
+  require_reims || return 1
   if [ "$(mount_state)" = not-mounted ]; then
     echo "agent ISO already ejected from $VM"
     restore_installer

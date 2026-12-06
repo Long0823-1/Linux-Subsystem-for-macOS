@@ -13,6 +13,7 @@ namespace lsm::runtime {
 struct VmImportCandidate {
   std::string name;          // name recorded in vm.toml / folder name
   std::string path;          // VM folder
+  std::string source_root;   // LSM root that owns path, when recognisable
   std::string profile;
   int cpus = 0;
   int memory_mib = 0;

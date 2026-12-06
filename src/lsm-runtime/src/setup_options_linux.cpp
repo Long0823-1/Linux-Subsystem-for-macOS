@@ -609,6 +609,55 @@ bool inspect_storage_path(const std::string& path, StorageInfo& out,
   return true;
 }
 
+bool carry_reims_runtime_assets(const std::string& source_root,
+                                const std::string& dest_root,
+                                std::string& error) {
+  error.clear();
+  if (source_root.empty() || dest_root.empty()) return true;
+  std::string source_expanded, dest_expanded, ignored;
+  if (!expand_home(source_root, source_expanded, ignored) ||
+      !expand_home(dest_root, dest_expanded, ignored))
+    return true;
+  if (same_path(source_expanded, dest_expanded)) return true;
+  fs::path source = fs::path(source_expanded).lexically_normal();
+  fs::path dest = fs::path(dest_expanded).lexically_normal();
+  std::error_code ec;
+  if (!fs::is_directory(source, ec)) return true;
+  const fs::path assets[] = {
+      fs::path("runtime/reims-ctl/qemu"),
+      fs::path("runtime/reims-ctl/prebuilt"),
+      fs::path("runtime/reims-ctl/installers"),
+      fs::path("runtime/reims-ctl/ambrosia"),
+      fs::path("runtime/reims-ctl/install.toml"),
+      fs::path("runtime/reims-ctl/bin/reims-ctl"),
+      fs::path("cache/cargo/bin/reims-ctl"),
+      fs::path("cache/cargo/bin/reims-util"),
+      fs::path("cache/cargo/bin/reims-restore"),
+      fs::path("bin/reims-ctl"),
+  };
+  for (auto& rel : assets) {
+    fs::path from = source / rel;
+    fs::path to = dest / rel;
+    if (!fs::exists(fs::symlink_status(from, ec))) continue;
+    if (fs::exists(fs::symlink_status(to, ec))) continue;
+    // Link to the canonical target so a source asset that is itself a
+    // symlink does not become a dangling link if the source root moves.
+    fs::path target = fs::weakly_canonical(fs::absolute(from, ec), ec);
+    if (ec) target = from;
+    fs::create_directories(to.parent_path(), ec);
+    if (fs::is_directory(target, ec))
+      fs::create_directory_symlink(target, to, ec);
+    else
+      fs::create_symlink(target, to, ec);
+    if (ec) {
+      error = "could not link " + from.string() +
+              " into the destination LSM root: " + ec.message();
+      return false;
+    }
+  }
+  return true;
+}
+
 bool prepare_storage_root(const std::string& selected,
                           const std::string& current_root,
                           std::string& new_root, StorageInfo& info,
@@ -651,43 +700,11 @@ bool prepare_storage_root(const std::string& selected,
   // Carry the reims runtime assets over from the current root by
   // symlink, so moving storage does not force a re-download/rebuild.
   // Anything already present in the new root wins.
-  std::string current_expanded, ignored;
-  if (!current_root.empty() &&
-      expand_home(current_root, current_expanded, ignored) &&
-      !same_path(current_expanded, new_root)) {
-    fs::path current = fs::path(current_expanded).lexically_normal();
-    const fs::path assets[] = {
-        fs::path("runtime/reims-ctl/qemu"),
-        fs::path("runtime/reims-ctl/prebuilt"),
-        fs::path("runtime/reims-ctl/installers"),
-        fs::path("runtime/reims-ctl/ambrosia"),
-        fs::path("runtime/reims-ctl/install.toml"),
-        fs::path("runtime/reims-ctl/bin/reims-ctl"),
-        fs::path("cache/cargo/bin/reims-ctl"),
-        fs::path("cache/cargo/bin/reims-util"),
-        fs::path("cache/cargo/bin/reims-restore"),
-        fs::path("bin/reims-ctl"),
-    };
-    for (auto& rel : assets) {
-      fs::path source = current / rel;
-      fs::path dest = root / rel;
-      if (!fs::exists(fs::symlink_status(source, ec))) continue;
-      if (fs::exists(fs::symlink_status(dest, ec))) continue;
-      fs::create_directories(dest.parent_path(), ec);
-      if (fs::is_directory(source, ec))
-        fs::create_directory_symlink(source, dest, ec);
-      else
-        fs::create_symlink(source, dest, ec);
-      if (ec) {
-        error = "could not link " + source.string() + " into the new "
-                "storage root: " + ec.message();
-        std::string inspect_error;
-        inspect_storage_path(new_root, info, inspect_error);
-        return false;
-      }
-    }
+  if (!carry_reims_runtime_assets(current_root, new_root, error)) {
+    std::string inspect_error;
+    inspect_storage_path(new_root, info, inspect_error);
+    return false;
   }
-
   if (!inspect_storage_path(new_root, info, error)) return false;
   if (!info.writable) {
     error = info.error.empty() ? "prepared storage root is not writable"

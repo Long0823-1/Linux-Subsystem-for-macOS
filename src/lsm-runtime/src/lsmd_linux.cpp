@@ -48,6 +48,13 @@ void on_signal(int){g_stop=true;}
 std::string esc(const std::string& s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else o+=c;}return o;}
 std::string ok_json(bool ok,const std::string& extra=""){return std::string("{\"ok\":")+(ok?"true":"false")+extra+"}";}
 std::string err_json(const std::string& e){return "{\"ok\":false,\"error\":\""+esc(e)+"\"}";}
+std::string failure_detail(const std::string& out,int rc,const std::string& what){
+ std::string detail=out;
+ while(!detail.empty()&&(detail.back()=='\n'||detail.back()=='\r'||detail.back()==' '))detail.pop_back();
+ if(!detail.empty())return detail;
+ return what+" exited with code "+std::to_string(rc)+" and produced no output. "+
+        "Check that the reims/QEMU runtime assets are installed in the current LSM root, then try again.";
+}
 std::string read_file(const fs::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());}
 std::string url_decode(const std::string& s){std::string o;for(size_t i=0;i<s.size();++i){if(s[i]=='%'&&i+2<s.size()&&std::isxdigit((unsigned char)s[i+1])&&std::isxdigit((unsigned char)s[i+2])){o+=static_cast<char>(std::stoi(s.substr(i+1,2),nullptr,16));i+=2;}else if(s[i]=='+')o+=' ';else o+=s[i];}return o;}
 std::string query_get(const std::string& q,const std::string& key){
@@ -1085,7 +1092,7 @@ struct Daemon{
        }
        if(cpus<1||cpus>64||memory<1024||memory>262144){code=400;return err_json("CPU or memory value is out of range");}
        std::string out;int rc=provisioner.reims("set "+name+" --cpus "+std::to_string(cpus)+" --memory "+std::to_string(memory)+"M",&out);
-       if(rc!=0){code=409;return err_json("reims-ctl set failed: "+out);}
+       if(rc!=0){code=409;return err_json("Could not save CPU/memory: "+failure_detail(out,rc,"reims-ctl set"));}
        if(name==cfg.name){settings.cpus=static_cast<uint32_t>(cpus);settings.ram_mb=static_cast<uint32_t>(memory);save_settings();build_cfg();}
      }
      if(kv.count("hdd_gib")){
@@ -1138,7 +1145,7 @@ struct Daemon{
        if(rc==0&&running&&!wait_vm_stopped(name)){code=409;return err_json("VM did not stop in time; restart was not completed.");}
        if(rc==0)rc=provisioner.reims(std::string("start ")+(headless?"--headless ":"")+name,&out);
      }else{code=400;return err_json("action must be start, stop, restart, or desktop");}
-     if(rc!=0){code=409;return err_json("VM action failed: "+out);}
+     if(rc!=0){code=409;return err_json("VM "+action+" failed for "+name+": "+failure_detail(out,rc,"reims-ctl "+action));}
      if(name==cfg.name){
        if(action=="stop")compositor.clear_windows();
        else {compositor.clear_windows();ensure_hostfwds(20);}
@@ -1156,7 +1163,7 @@ struct Daemon{
      if(!fs::exists(script)){code=409;return err_json("agent-iso.sh is not installed");}
      std::string out;
      int rc=run_argv({"/bin/sh","-c","LSM_ROOT=\"$1\" LSM_VM_NAME=\"$2\" sh \"$3\" \"$4\"","lsm-agent-iso",root,name,script.string(),action},&out);
-     if(rc!=0){code=409;return err_json("agent ISO action failed: "+out);}
+     if(rc!=0){code=409;return err_json("Agent ISO "+action+" failed for "+name+": "+failure_detail(out,rc,"agent-iso.sh "+action));}
      return ok_json(true,",\"action\":\""+esc(action)+"\",\"output\":\""+esc(out)+"\",\"applies\":\"next-start\""
        ",\"auto_run_in_macos\":false"
        ",\"install_routes\":[\"ssh: lsm guest-agent install (Remote Login + LSM_GUEST_SSH_TARGET)\",\"iso: double-click install.command on the LSM_AGENT volume\"]");
@@ -1203,13 +1210,13 @@ struct Daemon{
      }
      settings.display_mode="desktop";save_settings();
      std::string show;int show_rc=provisioner.reims("show "+cfg.name,&show);
-     if(show_rc==127){code=409;return err_json("reims-ctl is not installed; run packaging/linux/install-reims.sh");}
+     if(show_rc!=0){code=409;return err_json("Could not open the macOS desktop for "+cfg.name+": "+failure_detail(show,show_rc,"reims-ctl show"));}
      bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
      bool headless=running&&show.find("running headless")!=std::string::npos;
      auto start_desktop=[&](const std::string& action)->std::string{
        std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;int rc=provisioner.reims("start "+cfg.name,&out);
-       if(rc!=0){code=409;return err_json("reims-ctl start failed: "+out);}
+       if(rc!=0){code=409;return err_json("Could not start the macOS desktop for "+cfg.name+": "+failure_detail(out,rc,"reims-ctl start"));}
        compositor.clear_windows();
        ensure_hostfwds(20);
        return ok_json(true,",\"display_mode\":\"desktop\",\"action\":\""+action+"\"");
@@ -1234,7 +1241,7 @@ struct Daemon{
        return "{\"ok\":false,\"needs_restart\":true,\"display_mode\":\"desktop\",\"error\":\"macOS is running headless; restart it to open the full desktop window.\"}";
      }
      std::string out;int rc=provisioner.reims("stop "+cfg.name,&out);
-     if(rc!=0){code=409;return err_json("reims-ctl stop failed: "+out);}
+     if(rc!=0){code=409;return err_json("Could not stop "+cfg.name+" to open the desktop: "+failure_detail(out,rc,"reims-ctl stop"));}
      for(int i=0;i<100;++i){
        std::string s;provisioner.reims("show "+cfg.name,&s);
        if(s.find("state         running")==std::string::npos&&s.find("state running")==std::string::npos)break;
@@ -1264,7 +1271,7 @@ struct Daemon{
          return ok_json(true,",\"display_mode\":\""+settings.display_mode
            +"\",\"agent_forward\":"+(fwd?"true":"false"));
        }
-       if(rc!=127){code=409;return err_json("reims-ctl start failed: "+out);}
+       code=409;return err_json("Could not start "+cfg.name+": "+failure_detail(out,rc,"reims-ctl start"));
      }
      std::string err;
      if(vm.start(cfg,err)){compositor.clear_windows();ensure_hostfwds(20);return ok_json(true);}

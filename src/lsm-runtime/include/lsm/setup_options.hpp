@@ -77,6 +77,16 @@ bool prepare_storage_root(const std::string& selected,
                           std::string& new_root, StorageInfo& info,
                           std::string& error);
 
+// Link reims runtime assets (reims-ctl binaries, QEMU, prebuilt GPU
+// files, ambrosia and install metadata) from source_root into dest_root.
+// Existing destination entries always win. This is used both when the
+// storage root changes and when importing a VM from another LSM root:
+// importing only the VM folder must not leave the destination unable to
+// start it because the runtime components stayed behind.
+bool carry_reims_runtime_assets(const std::string& source_root,
+                                const std::string& dest_root,
+                                std::string& error);
+
 std::string storage_info_json(const StorageInfo& info);
 
 // ---- temporary CSR state ---------------------------------------------------

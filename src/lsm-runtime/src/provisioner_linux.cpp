@@ -39,6 +39,13 @@ std::string find_in_path(const char* name){
  while(s<=p.size()){auto e=p.find(':',s);std::string d=p.substr(s,e==std::string::npos?std::string::npos:e-s);if(d.empty())d=".";fs::path c=fs::path(d)/name;if(executable(c))return c.string();if(e==std::string::npos)break;s=e+1;}
  return {};
 }
+
+std::string find_reims_ctl(const std::string& root){
+ std::vector<fs::path> candidates={fs::path(root)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root)/"runtime"/"reims-ctl"/"bin"/"reims-ctl",fs::path(root)/"bin"/"reims-ctl"};
+ if(const char* home=std::getenv("HOME");home&&*home){candidates.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");candidates.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
+ for(auto&c:candidates)if(executable(c))return c.string();
+ return find_in_path("reims-ctl");
+}
 int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
  int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
  if(pid==0){if(!root.empty()){::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
@@ -116,10 +123,7 @@ const char* prov_state_name(ProvState s){
 }
 Provisioner::Provisioner(std::string root):root_(std::move(root)){
  vm_dir_=core::resolve_vm_dir(root_);
- std::vector<fs::path> candidates={fs::path(root_)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root_)/"runtime"/"reims-ctl"/"bin"/"reims-ctl",fs::path(root_)/"bin"/"reims-ctl"};
- if(const char* home=std::getenv("HOME");home&&*home){candidates.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");candidates.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
- for(auto&c:candidates)if(executable(c)){reims_ctl_=c.string();break;}
- if(reims_ctl_.empty())reims_ctl_=find_in_path("reims-ctl");
+ reims_ctl_=find_reims_ctl(root_);
  qemu_img_=find_in_path("qemu-img");
  share_dir_=root_+"/fs";
  bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
@@ -144,11 +148,7 @@ void Provisioner::set_root(std::string root){
  if(running_.load()||root.empty())return;
  root_=std::move(root);
  vm_dir_=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_;
- std::vector<fs::path> candidates={fs::path(root_)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root_)/"runtime"/"reims-ctl"/"bin"/"reims-ctl",fs::path(root_)/"bin"/"reims-ctl"};
- if(const char* home=std::getenv("HOME");home&&*home){candidates.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");candidates.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
- reims_ctl_.clear();
- for(auto&c:candidates)if(executable(c)){reims_ctl_=c.string();break;}
- if(reims_ctl_.empty())reims_ctl_=find_in_path("reims-ctl");
+ reims_ctl_=find_reims_ctl(root_);
  share_dir_=root_+"/fs";
  bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
  FreshInstallState st;
@@ -264,9 +264,24 @@ ProvPlan Provisioner::plan() const {
  return p;
 }
 int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* out) const {
- if(reims_ctl_.empty())return 127;
+ // Runtime assets may be linked in after lsmd started (storage switch or
+ // VM import from another LSM root); rediscover instead of failing with
+ // an empty reason until the daemon is restarted.
+ if(reims_ctl_.empty()||!executable(fs::path(reims_ctl_)))
+   const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
+ if(reims_ctl_.empty()){
+   std::string why="reims-ctl runtime component is missing in "+root_+
+     " (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). "+
+     "Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again.";
+   if(out)*out=why;
+   log("reims-ctl unavailable: "+why);
+   return 127;
+ }
  std::vector<std::string> argv={reims_ctl_};argv.insert(argv.end(),args.begin(),args.end());
- std::string captured;int rc=run_capture(argv,captured,root_);if(out)*out=captured;
+ std::string captured;int rc=run_capture(argv,captured,root_);
+ if(rc!=0&&captured.empty())
+   captured="reims-ctl exited with code "+std::to_string(rc)+" and produced no output (binary: "+reims_ctl_+", LSM root: "+root_+"). Check that the reims/QEMU runtime assets are installed in this LSM root, then try again.";
+ if(out)*out=captured;
  std::string joined;for(auto&a:args)joined+=a+" ";
  log("reims-ctl "+joined+"-> "+std::to_string(rc)+"\n"+captured);return rc;
 }
