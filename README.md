@@ -107,13 +107,48 @@ terminal. Re-running updates in place and preserves existing VM data:
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"
 ```
 
+### Installation requirements
+
+- Linux x86_64 with KVM available (`/dev/kvm` accessible to your user)
+- `bash`, `curl`, and `git`
+- A C++ compiler (`g++` / GCC)
+- **CMake** (required for the full install, including the Manager)
+- Ninja (recommended; CMake can use another generator when Ninja is absent)
+- Qt6 Widgets and Qt6 WebEngine development files for the Manager and
+  install dialog. Without a GUI dialog backend (Qt6 Widgets, `zenity`,
+  or `kdialog`), the installer falls back to the terminal.
+- `sudo` access if missing dependencies must be installed automatically
+
+The one-line installer checks these tools before building. For example,
+if it reports `Missing dependencies: cmake`, install CMake and the other
+requirements first, or approve the installer's dependency-install step.
+
+Arch Linux:
+
+```sh
+sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine
+```
+
+Debian / Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev libqt6webenginewidgets6-dev
+```
+
+Fedora:
+
+```sh
+sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtwebengine-devel
+```
+
 ## Build and install (Arch Linux, manual)
 
-Prerequisites: Arch Linux x86_64, KVM (`/dev/kvm` accessible), and for
-the Qt Manager app `qt6-base` and `qt6-webengine` (without Qt6 the
-Manager app is skipped and only the CLI/launcher remain). CMake/Ninja
-are used when available; a direct g++ build is the fallback for
-minimal installs.
+Prerequisites: Arch Linux x86_64, KVM (`/dev/kvm` accessible), `git`,
+`curl`, GCC, CMake, Ninja (recommended), and for the Qt Manager app
+`qt6-base` and `qt6-webengine`. CMake is required for the full install;
+without it, only an explicit CLI-only fallback build is possible and the
+Manager app is not installed.
 
 ```sh
 packaging/linux/install-reims.sh   # reims-ctl + custom QEMU/GPU library
