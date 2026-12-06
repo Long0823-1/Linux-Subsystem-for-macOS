@@ -187,10 +187,8 @@ Switching while the VM runs applies at the next VM start (reported as
   (Disk Utility, or `diskutil apfs resizeContainer disk0s2 0`).
 
 ## Unattended first install
-New installs are driven unattended as far as possible: language
-(Japanese), Disk Utility erase of the new VM disk, installer,
-and post-reboot Setup Assistant (existing `setup_assistant`
-screen recognition; unknown screens are never auto-clicked).
-The first screen the user is meant to see is the macOS
-"ようこそ" (Welcome) screen. Account name/password are
-pre-configuration and are never recorded in plain text.
+New installs are driven unattended up to the Setup Assistant
+"国または地域を選択" (country or region) screen: language
+(Japanese), Disk Utility erase of the new VM disk, and the
+installer. From that screen on, initial setup is done by the
+user; WSM does not automate it.
