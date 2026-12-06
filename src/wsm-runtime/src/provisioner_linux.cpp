@@ -130,7 +130,7 @@ void Provisioner::run(){
  set(ProvState::Downloading,5,"Downloading macOS from Apple","reims-ctl is preparing the runtime");
  uint32_t cpus=6,ram=8192;core::compute_recommended_guest_resources(cpus,ram);
  std::string out;
- int rc=reims("create wsm-default --macos tahoe --memory "+std::to_string(ram/1024)+"G --cpus "+std::to_string(cpus),&out);
+ int rc=reims("create wsm-default --macos tahoe --memory "+std::to_string(ram/1024)+"G --cpus "+std::to_string(cpus)+" --ssh-port 2222",&out);
  if(rc!=0){fail("reims-ctl create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.");return;}
  set(ProvState::BootingRecovery,70,"Starting macOS installer");
  rc=reims("start wsm-default",&out);
