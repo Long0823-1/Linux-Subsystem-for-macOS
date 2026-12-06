@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build the reims-vgpu runtime WSM uses on Linux: reims-ctl, the custom
+# Build the reims-vgpu runtime used on Linux: reims-ctl, the custom
 # QEMU with the reims-graphics device, and the GPU library.
 # Upstream: https://github.com/steelbrain/reims-vgpu (walkthrough:
 # https://reims-vgpu.com/#walkthrough). Their scripts/install-ctl.sh does
 # the build; it may ask to install distro packages / Rust via sudo/rustup.
 #
-# WSM keeps the runtime under its own root so the daemon, CLI and
+# The runtime is kept under its own root so the daemon, CLI and
 # provisioner agree on paths:
 #   $WSM_ROOT/runtime/reims-ctl/{qemu/current,vms,installers}
 #   $WSM_ROOT/cache/cargo/bin/reims-ctl

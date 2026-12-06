@@ -1,5 +1,5 @@
 [Unit]
-Description=WSM Linux daemon
+Description=Linux Subsystem for macOS daemon
 After=graphical-session.target
 
 [Service]

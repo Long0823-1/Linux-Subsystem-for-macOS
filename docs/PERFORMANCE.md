@@ -1,6 +1,6 @@
-# WSM performance
+# Performance
 
-These example measurements were recorded on Windows 11 with the runtime stored on an SSD. Performance varies with the host system, storage, workload and configuration.
+These example measurements were recorded upstream on Windows 11 with the runtime stored on an SSD. Performance varies with the host system, storage, workload and configuration.
 
 | Measurement | Example result |
 | --- | --- |

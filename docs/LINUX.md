@@ -1,7 +1,9 @@
-# WSM on Arch Linux
+# Linux Subsystem for macOS on Arch Linux
 
-Linux support is on the `feature/arch-linux-port` branch. The Windows build is
-kept behind `WIN32` CMake/source conditionals.
+Forked from [WSM](https://github.com/mxhm11cr/WSM). Internal identifiers
+(`wsm`, `wsmd`, `~/.local/share/wsm`) keep their WSM names for
+compatibility; the upstream Windows build remains behind `WIN32`
+CMake/source conditionals.
 
 ## Build and install (user-local)
 

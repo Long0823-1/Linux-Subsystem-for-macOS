@@ -68,7 +68,7 @@ const VIEWS = {
         <img src="/ui/wsm.png" alt="" />
       </div>
       <h2>Mac apps, at home on Linux</h2>
-      <p class="lede">WSM quietly adds a macOS runtime to this Linux PC. Enter your account settings once; installation finishes on your macOS desktop.</p>
+      <p class="lede">Linux Subsystem for macOS quietly adds a macOS runtime to this Linux PC. Enter your account settings once; installation finishes on your macOS desktop.</p>
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
         <div class="feature"><div class="fi">${ICON.start}</div><b>Linux shortcuts</b><span>Linux .desktop shortcuts for macOS apps.</span></div>
@@ -107,7 +107,7 @@ const VIEWS = {
         <label>Time zone<input id="acct-timezone" list="tz-list"><datalist id="tz-list"><option value="Asia/Tokyo"><option value="UTC"><option value="America/Los_Angeles"><option value="Europe/London"><option value="Asia/Seoul"></datalist></label>
       </div>
       <div id="account-error"></div>
-      <p class="fine">The password is sent only to the local WSM daemon, is not saved in settings, and is erased after setup is applied.</p>`;
+      <p class="fine">The password is sent only to the local daemon, is not saved in settings, and is erased after setup is applied.</p>`;
     const set = (id, v) => { document.getElementById(id).value = v || ""; };
     set("acct-username", a.username); set("acct-display", a.display_name);
     set("acct-language", a.language); set("acct-region", a.region);
@@ -164,7 +164,7 @@ const VIEWS = {
       <p class="lede">Takes about ${e.minutes || 45} minutes. Keep using your PC meanwhile; keep it plugged in and awake.</p>
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
-        WSM downloads macOS directly from Apple and never redistributes it.</p>`;
+        This project downloads macOS directly from Apple and never redistributes it.</p>`;
     document.getElementById("storage-path").textContent = `Runtime storage: ${e.storage_path || e.drive || "Default location"}`;
     if (e.drive_kind === "hdd" || e.drive_kind === "usb") {
       // macOS installs and runs from many small reads and writes: on a hard disk or USB drive
@@ -234,8 +234,8 @@ const VIEWS = {
         <span class="burst">${bits}</span>
       </div>
       <h2>You're all set</h2>
-      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
-    foot(["Open WSM", () => (location.href = "/"), true]);
+      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on the Manager, and it installs with an icon on your Desktop.</p>`;
+    foot(["Open Manager", () => (location.href = "/"), true]);
   },
 };
 

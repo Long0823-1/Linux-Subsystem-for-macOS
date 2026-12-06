@@ -74,7 +74,7 @@ bool prompt_password(const char* label,std::string& out){
  return true;
 }
 void usage(){
- std::cout<<"WSM — macOS apps on Linux (CLI "<<wsm::kWsmVersion<<")\nUsage:\n"
+ std::cout<<"Linux Subsystem for macOS — Like WSL — but for macOS apps (CLI "<<wsm::kWsmVersion<<")\nUsage:\n"
   <<"  wsm doctor              Probe KVM, GPU, storage and host readiness\n"
   <<"  wsm setup --username NAME [--display-name NAME] [--language ja-JP] [--region JP] [--keyboard ID] [--timezone Asia/Tokyo] [--accept-license]\n"
   <<"                          Fresh install with freely chosen settings; password is prompted on the TTY\n"

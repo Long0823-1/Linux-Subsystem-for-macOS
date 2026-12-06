@@ -2,18 +2,18 @@
 
 ## Supported versions
 
-Security fixes target the latest stable WSM release. Update before checking
+Security fixes target the latest Linux Subsystem for macOS build. Update before checking
 whether an issue remains reproducible. Older versions do not have a separate
 security maintenance branch. This policy does not imply a completed security
-audit or guarantee that WSM or its bundled components are free of vulnerabilities.
+audit or guarantee that this project or its bundled components are free of vulnerabilities.
 
 ## Report a vulnerability privately
 
-Use [Report a vulnerability](https://github.com/mxhm11cr/WSM/security/advisories/new)
+Use [Report a vulnerability](https://github.com/Long0823-1/Linux-Subsystem-for-macOS/security/advisories/new)
 in this repository's Security tab. Do not post exploit details or sensitive
-information in public issues, pull requests or Discord messages.
+information in public issues or pull requests.
 
-Include the affected WSM version, Windows version, relevant configuration,
+Include the affected version, Linux distribution/kernel and macOS version, relevant configuration,
 reproduction steps, expected security boundary, potential impact and a minimal
 proof of concept where appropriate. Test only systems you own or have permission
 to assess. Reports involving the daemon, local APIs, shared files, guest/host

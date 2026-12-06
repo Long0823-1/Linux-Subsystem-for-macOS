@@ -10,6 +10,6 @@ cp "$PREFIX/share/wsm/wsmd.service" "$HOME/.config/systemd/user/wsmd.service"
 if [ -f "$PREFIX/share/wsm/manager/wsm.png" ]; then
   cp "$PREFIX/share/wsm/manager/wsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/wsm.png"
 fi
-echo "WSM installed to $PREFIX"
+echo "Linux Subsystem for macOS installed to $PREFIX"
 echo "Start: $PREFIX/bin/WsmManager"
 echo "Optional daemon autostart: systemctl --user enable --now wsmd.service"

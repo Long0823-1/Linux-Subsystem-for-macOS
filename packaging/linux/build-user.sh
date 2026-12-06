@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build + install WSM for the current user. Uses CMake when available and a
+# Build + install Linux Subsystem for macOS for the current user. Uses CMake when available and a
 # direct g++ build otherwise (Arch minimal installs may lack cmake/ninja).
 set -eu
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -61,6 +61,6 @@ cp "$PREFIX/share/wsm/wsmd.service" "$HOME/.config/systemd/user/wsmd.service"
 if [ -f "$PREFIX/share/wsm/manager/wsm.png" ]; then
   cp "$PREFIX/share/wsm/manager/wsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/wsm.png"
 fi
-echo "WSM installed to $PREFIX"
+echo "Linux Subsystem for macOS installed to $PREFIX"
 echo "Manager: $PREFIX/bin/WsmManager"
 echo "CLI:     $PREFIX/bin/wsm doctor"

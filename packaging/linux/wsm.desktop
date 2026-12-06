@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=WSM
-Comment=macOS apps on Linux
+Name=Linux Subsystem for macOS
+Comment=Like WSL — but for macOS apps
 Exec=WsmManager
 Icon=wsm
 Terminal=false
