@@ -9,6 +9,7 @@
 #include "lsm/shell_integration.hpp"
 #include "lsm/setup_options.hpp"
 #include "lsm/tcc_grant.hpp"
+#include "lsm/vm_import.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
@@ -494,6 +495,7 @@ void Provisioner::run(){
      "--cpus",std::to_string(cpus),"--ssh-port",std::to_string(ssh_port_),
      "--network","false","--audio","false"},&out);
    if(rc!=0){finish_fail("reims-ctl create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.","needs-password");return;}
+   std::string meta_err;vm_write_metadata(vm_dir_,"fresh-install",meta_err);
  }
  // OpenCore csr/boot-args options chosen in the Manager. Applied only to
  // this fresh VM's OpenCore (never an existing VM), before the installer

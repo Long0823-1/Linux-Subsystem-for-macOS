@@ -395,3 +395,41 @@ image before replacing the original, and refuse while the VM is running
 unless `--allow-running-replace` is given (then it applies at next start).
 Daemon: `GET /api/smbios/esp-show`, `POST /api/smbios/esp-apply`
 (requires `confirm=apply`).
+
+
+## Importing a VM created by LSM
+
+The setup wizard's import step accepts either a disk image or a
+complete LSM/reims-ctl VM: choose **LSM VM folder** and pick a VM
+folder (containing `vm.toml`) or an LSM root — when the root contains
+several VMs (`runtime/reims-ctl/vms/*`) you choose which one. The
+system disk (including an absolute/external `disk =` path in
+`vm.toml`), OpenCore image with its SMBIOS identity, OVMF code/NVRAM,
+CPU/memory, display mode and agent-ISO mount state are copied into the
+current LSM root and registered under the chosen name; absolute paths
+in the copied `vm.toml` are rewritten to the copy. A running source
+VM, a name conflict, missing files and insufficient free space are
+refused before copying, and the source VM is never modified. Imported
+VMs get an `lsm-vm.json` metadata file so future versions recognise
+the folder directly. CLI/API equivalents:
+
+```sh
+lsm vm inspect <vm-folder-or-lsm-root>
+lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]
+# POST /api/setup/import/inspect and /api/setup/import
+#   {"source_kind":"vm","source_vm_name":"...","path":"...","vm_name":"..."}
+```
+
+## One-line installer
+
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"
+```
+
+`install.sh` shows an install dialog when a GUI is available
+(confirmation, install location, progress, failure reason + retry,
+completion, Manager launch) and falls back to the terminal with the
+reason when it is not. It checks/installs dependencies, fetches or
+updates the source, builds, installs, creates the desktop entry and
+the LSM desktop shortcut, and opens the Manager. Re-running updates
+in place; existing VM data is preserved.

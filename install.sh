@@ -1,0 +1,377 @@
+#!/bin/bash
+# Linux Subsystem for macOS — one-line installer.
+#
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"
+#
+# Shows an install dialog (start confirmation, install location,
+# progress, failure reason + retry, completion, Manager launch) when a
+# GUI is available; otherwise it explains why and falls back to the
+# terminal. Re-running updates in place and never touches existing VM
+# data (~/.local/share/lsm runtime / imported VMs are preserved).
+set -u
+
+REPO_URL="${LSM_INSTALL_REPO:-https://github.com/Long0823-1/Linux-Subsystem-for-macOS.git}"
+BRANCH="${LSM_INSTALL_BRANCH:-main}"
+PREFIX="${LSM_INSTALL_PREFIX:-$HOME/.local}"
+SRC_DIR="${LSM_INSTALL_SRC:-$HOME/.local/share/lsm-src}"
+ASSUME_YES=0
+NO_GUI=0
+NO_LAUNCH="${LSM_INSTALL_NO_LAUNCH:-0}"
+DRY_RUN=0
+ONE_LINER='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"'
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) PREFIX="$2"; shift 2 ;;
+    --src) SRC_DIR="$2"; shift 2 ;;
+    --branch) BRANCH="$2"; shift 2 ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    --no-gui) NO_GUI=1; shift ;;
+    --no-launch) NO_LAUNCH=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --help|-h)
+      cat <<EOF
+Linux Subsystem for macOS installer
+Usage: install.sh [--prefix DIR] [--src DIR] [--branch NAME]
+                  [--yes] [--no-gui] [--no-launch] [--dry-run]
+One-line install:
+  $ONE_LINER
+EOF
+      exit 0 ;;
+    *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '%s\n' "$*"; }
+# Progress protocol for the dialog: "PCT<TAB>text" lines on fd 3 when set.
+progress() {
+  log "[$1%] $2"
+  if [ -n "${PROGRESS_FD:-}" ]; then printf '%s\t%s\n' "$1" "$2" >&3; fi
+}
+
+# ---------------------------------------------------------------- dialog
+DIALOG_BIN=""
+DIALOG_KIND=""
+build_qt_dialog() {
+  command -v g++ >/dev/null 2>&1 || return 1
+  local inc="" libdir=""
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists Qt6Widgets 2>/dev/null; then
+    inc="$(pkg-config --cflags Qt6Widgets)"; libdir="$(pkg-config --libs Qt6Widgets)"
+  elif [ -d /usr/include/qt6/QtWidgets ]; then
+    inc="-I/usr/include/qt6 -I/usr/include/qt6/QtWidgets -I/usr/include/qt6/QtGui -I/usr/include/qt6/QtCore -fPIC"
+    libdir="-lQt6Widgets -lQt6Gui -lQt6Core"
+  else
+    return 1
+  fi
+  local dir; dir="$(mktemp -d)" || return 1
+  cat > "$dir/dialog.cpp" <<'CPP'
+#include <QApplication>
+#include <QDialog>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QProgressBar>
+#include <QPlainTextEdit>
+#include <QSocketNotifier>
+#include <unistd.h>
+#include <cstdio>
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  QString mode = argc > 1 ? argv[1] : "message";
+  auto arg = [&](int i) { return i < argc ? QString::fromUtf8(argv[i]) : QString(); };
+  QDialog d;
+  d.setWindowTitle("Linux Subsystem for macOS — Installer");
+  d.resize(560, mode == "progress" ? 380 : 300);
+  auto* lay = new QVBoxLayout(&d);
+  auto* title = new QLabel("<b>Linux Subsystem for macOS</b>");
+  title->setStyleSheet("font-size:18px");
+  lay->addWidget(title);
+  if (mode == "confirm") {
+    auto* body = new QLabel(arg(2));
+    body->setWordWrap(true);
+    lay->addWidget(body);
+    lay->addWidget(new QLabel("Install location (prefix):"));
+    auto* prefix = new QLineEdit(arg(3));
+    lay->addWidget(prefix);
+    auto* row = new QHBoxLayout();
+    auto* cancel = new QPushButton("Cancel");
+    auto* install = new QPushButton("Install");
+    install->setDefault(true);
+    row->addStretch(); row->addWidget(cancel); row->addWidget(install);
+    lay->addLayout(row);
+    QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
+    QObject::connect(install, &QPushButton::clicked, [&] {
+      printf("%s\n", prefix->text().toUtf8().constData());
+      fflush(stdout);
+      d.accept();
+    });
+    return d.exec() == QDialog::Accepted ? 0 : 1;
+  }
+  if (mode == "progress") {
+    auto* status = new QLabel("Preparing…");
+    status->setWordWrap(true);
+    lay->addWidget(status);
+    auto* bar = new QProgressBar();
+    bar->setRange(0, 0);
+    lay->addWidget(bar);
+    auto* log = new QPlainTextEdit();
+    log->setReadOnly(true);
+    lay->addWidget(log);
+    auto* row = new QHBoxLayout();
+    auto* retry = new QPushButton("Retry");
+    auto* close = new QPushButton("Close");
+    retry->hide(); close->hide();
+    row->addStretch(); row->addWidget(retry); row->addWidget(close);
+    lay->addLayout(row);
+    int result = 1;
+    QObject::connect(retry, &QPushButton::clicked, [&] { result = 3; d.accept(); });
+    QObject::connect(close, &QPushButton::clicked, [&] { d.accept(); });
+    auto* notifier = new QSocketNotifier(STDIN_FILENO, QSocketNotifier::Read, &d);
+    QObject::connect(notifier, &QSocketNotifier::activated, [&] {
+      char buf[8192];
+      ssize_t n = read(STDIN_FILENO, buf, sizeof(buf) - 1);
+      if (n <= 0) { notifier->setEnabled(false); return; }
+      buf[n] = 0;
+      for (QString line : QString::fromUtf8(buf).split('\n')) {
+        if (line.isEmpty()) continue;
+        if (line.startsWith("DONE")) {
+          bar->setRange(0, 100); bar->setValue(100);
+          status->setText(line.mid(5));
+          close->setText("Open Manager"); close->show();
+          result = 0;
+        } else if (line.startsWith("FAIL")) {
+          bar->setRange(0, 100); bar->setValue(0);
+          status->setText(line.mid(5));
+          retry->show(); close->setText("Close"); close->show();
+          result = 1;
+        } else {
+          int tab = line.indexOf('\t');
+          if (tab > 0) {
+            bool ok = false; int pct = line.left(tab).toInt(&ok);
+            if (ok && pct >= 0) { bar->setRange(0, 100); bar->setValue(pct); }
+            status->setText(line.mid(tab + 1));
+            log->appendPlainText(line.mid(tab + 1));
+          } else {
+            log->appendPlainText(line);
+          }
+        }
+      }
+    });
+    d.exec();
+    return result;
+  }
+  // message mode: arg2 = text, arg3 = primary button label
+  auto* body = new QLabel(arg(2));
+  body->setWordWrap(true);
+  lay->addWidget(body);
+  auto* row = new QHBoxLayout();
+  auto* cancel = new QPushButton("Close");
+  auto* ok = new QPushButton(arg(3).isEmpty() ? "OK" : arg(3));
+  ok->setDefault(true);
+  row->addStretch(); row->addWidget(cancel); row->addWidget(ok);
+  lay->addLayout(row);
+  QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
+  QObject::connect(ok, &QPushButton::clicked, &d, &QDialog::accept);
+  return d.exec() == QDialog::Accepted ? 0 : 1;
+}
+CPP
+  # shellcheck disable=SC2086
+  if g++ -std=c++17 -O1 -fPIC $inc "$dir/dialog.cpp" -o "$dir/lsm-install-dialog" $libdir 2>"$dir/build.log"; then
+    DIALOG_BIN="$dir/lsm-install-dialog"; DIALOG_KIND="qt"; return 0
+  fi
+  return 1
+}
+detect_dialog() {
+  [ "$NO_GUI" = 1 ] && { GUI_REASON="--no-gui was given"; return 1; }
+  if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    GUI_REASON="no DISPLAY/WAYLAND_DISPLAY (no GUI session)"; return 1
+  fi
+  if build_qt_dialog; then return 0; fi
+  if command -v zenity >/dev/null 2>&1; then DIALOG_KIND="zenity"; return 0; fi
+  if command -v kdialog >/dev/null 2>&1; then DIALOG_KIND="kdialog"; return 0; fi
+  GUI_REASON="no Qt6 Widgets development files, zenity, or kdialog found"
+  return 1
+}
+GUI_REASON=""
+USE_GUI=0
+if detect_dialog; then USE_GUI=1; else log "Install dialog unavailable: $GUI_REASON. Continuing in the terminal."; fi
+
+dialog_confirm() { # $1 = body text; echoes chosen prefix, rc 0 = install
+  if [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = qt ]; then
+    "$DIALOG_BIN" confirm "$1" "$PREFIX"
+  elif [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = zenity ]; then
+    zenity --question --title="Linux Subsystem for macOS — Installer" --text="$1" --ok-label="Install" --cancel-label="Cancel" \
+      && printf '%s\n' "$PREFIX"
+  elif [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = kdialog ]; then
+    kdialog --title "Linux Subsystem for macOS — Installer" --yesno "$1" \
+      && printf '%s\n' "$PREFIX"
+  else
+    printf '%s\nInstall to %s? [y/N] ' "$1" "$PREFIX" >&2
+    local ans; read -r ans </dev/tty || ans=""
+    case "$ans" in y|Y|yes|YES) printf '%s\n' "$PREFIX" ;; *) return 1 ;; esac
+  fi
+}
+dialog_message() { # $1 = text, $2 = primary label; rc 0 = primary
+  if [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = qt ]; then
+    "$DIALOG_BIN" message "$1" "$2"
+  elif [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = zenity ]; then
+    zenity --question --title="Linux Subsystem for macOS — Installer" --text="$1" --ok-label="$2" --cancel-label="Close"
+  elif [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = kdialog ]; then
+    kdialog --title "Linux Subsystem for macOS — Installer" --yesno "$1"
+  else
+    printf '%s\n' "$1" >&2
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------- deps
+missing_deps() {
+  local missing=""
+  for c in git curl g++ cmake; do command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done
+  if [ ! -d /usr/include/qt6/QtWidgets ] && ! { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists Qt6Widgets Qt6WebEngineWidgets 2>/dev/null; }; then
+    missing="$missing qt6"
+  fi
+  printf '%s' "$missing"
+}
+dep_install_command() {
+  # Graphical sudo prompt when the dialog is in use, so the password
+  # prompt is visible instead of hiding behind the progress dialog.
+  local sudo="sudo"
+  if [ "$USE_GUI" = 1 ] && command -v pkexec >/dev/null 2>&1; then sudo="pkexec"; fi
+  if command -v pacman >/dev/null 2>&1; then
+    echo "$sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "$sudo apt-get update && $sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev libqt6webenginewidgets6-dev"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "$sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtwebengine-devel"
+  else
+    echo ""
+  fi
+}
+
+# ---------------------------------------------------------------- steps
+run_install() {
+  local missing; missing="$(missing_deps)"
+  if [ -n "$missing" ]; then
+    progress 5 "Missing dependencies:$missing"
+    local cmd; cmd="$(dep_install_command)"
+    if [ -z "$cmd" ]; then
+      log "No supported package manager found. Install manually:$missing (Qt6 Widgets + WebEngine development files)."
+      return 1
+    fi
+    log "Installing dependencies: $cmd"
+    if [ "$DRY_RUN" = 1 ]; then log "(dry-run) would run: $cmd"; return 0; fi
+    if ! eval "$cmd"; then
+      log "Dependency installation failed. Run it manually, then re-run:"
+      log "  $cmd"
+      log "  $ONE_LINER"
+      return 1
+    fi
+    missing="$(missing_deps)"
+    if [ -n "$missing" ]; then log "Still missing:$missing"; return 1; fi
+  fi
+  progress 15 "Dependencies OK"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "(dry-run) would fetch $REPO_URL ($BRANCH) into $SRC_DIR"
+    log "(dry-run) would build and install into $PREFIX"
+    log "(dry-run) would create desktop entry + LSM desktop shortcut and launch Manager"
+    return 0
+  fi
+  progress 25 "Fetching Linux Subsystem for macOS…"
+  if [ -d "$SRC_DIR/.git" ]; then
+    git -C "$SRC_DIR" fetch --depth 1 origin "$BRANCH" || return 1
+    git -C "$SRC_DIR" checkout -q "$BRANCH" || return 1
+    git -C "$SRC_DIR" pull --ff-only -q origin "$BRANCH" || {
+      log "Existing source at $SRC_DIR has local changes; not overwriting it."
+      log "Move it aside or set LSM_INSTALL_SRC to another folder, then re-run."
+      return 1; }
+  elif [ -f "$SRC_DIR/packaging/linux/build-user.sh" ]; then
+    log "Using existing source tree at $SRC_DIR"
+  else
+    mkdir -p "$(dirname "$SRC_DIR")"
+    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" || return 1
+  fi
+  progress 45 "Building and installing into $PREFIX…"
+  LSM_INSTALL_PREFIX="$PREFIX" sh "$SRC_DIR/packaging/linux/build-user.sh" || return 1
+  progress 90 "Desktop entry and LSM shortcut created"
+  if [ ! -x "$PREFIX/bin/LsmManager" ]; then
+    log "LsmManager was not installed (Qt6 Manager missing). See the build output above."
+    return 1
+  fi
+  progress 100 "Installed"
+  return 0
+}
+
+# ---------------------------------------------------------------- main
+MISSING="$(missing_deps)"
+CONFIRM_TEXT="Install Linux Subsystem for macOS (Like WSL — but for macOS apps)?
+
+• Downloads the source and builds it.
+• Installs the Manager, CLI and daemon.
+• Creates a desktop entry and an LSM
+  shortcut on your desktop.
+• Existing VM data is preserved;
+  re-running updates in place."
+if [ -n "$MISSING" ]; then
+  CONFIRM_TEXT="$CONFIRM_TEXT
+
+Missing dependencies:$MISSING — the installer will ask for sudo to install them."
+fi
+
+if [ "$ASSUME_YES" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+  CHOSEN="$(dialog_confirm "$CONFIRM_TEXT")" || { log "Installation cancelled."; exit 1; }
+  [ -n "$CHOSEN" ] && PREFIX="$CHOSEN"
+fi
+log "Installing Linux Subsystem for macOS into $PREFIX"
+
+while :; do
+  if [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = qt ] && [ "$DRY_RUN" != 1 ]; then
+    # Progress dialog fed through a pipe; fd 3 carries progress lines.
+    rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
+    exec 3> >( "$DIALOG_BIN" progress; echo $? > "${TMPDIR:-/tmp}/lsm-install-dialog.rc" )
+    PROGRESS_FD=1
+    if run_install; then
+      printf 'DONE\tInstallation complete. Open the Manager to set up macOS.\n' >&3
+      exec 3>&-
+      while [ ! -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc" ]; do sleep 1; done
+      RC="$(cat "${TMPDIR:-/tmp}/lsm-install-dialog.rc" 2>/dev/null || echo 1)"
+      rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
+      break
+    else
+      printf 'FAIL\tInstallation failed. See the terminal output for the reason, fix it, then Retry.\nRe-run any time with:\n%s\n' "$ONE_LINER" >&3
+      exec 3>&-
+      while [ ! -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc" ]; do sleep 1; done
+      RC="$(cat "${TMPDIR:-/tmp}/lsm-install-dialog.rc" 2>/dev/null || echo 1)"
+      rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
+      if [ "$RC" = 3 ]; then log "Retrying…"; continue; fi
+      log "Installation failed. Re-run with:"
+      log "  $ONE_LINER"
+      exit 1
+    fi
+  else
+    if run_install; then break; fi
+    if [ "$USE_GUI" = 1 ] && dialog_message "Installation failed. See the terminal output for the reason.
+
+Fix it, then choose Retry — or re-run:
+$ONE_LINER" "Retry"; then
+      log "Retrying…"; continue
+    fi
+    log "Installation failed. Re-run with:"
+    log "  $ONE_LINER"
+    exit 1
+  fi
+done
+
+log "Linux Subsystem for macOS installed to $PREFIX"
+log "Manager: $PREFIX/bin/LsmManager"
+log "CLI:     $PREFIX/bin/lsm doctor"
+if [ "$NO_LAUNCH" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    log "Opening LSM Manager…"
+    nohup "$PREFIX/bin/LsmManager" --setup >/dev/null 2>&1 &
+  else
+    log "No GUI session; start the Manager later with: $PREFIX/bin/LsmManager"
+  fi
+fi

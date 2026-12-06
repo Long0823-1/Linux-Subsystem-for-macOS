@@ -90,9 +90,24 @@ Or use the Account step in the Manager setup wizard.
 Imported existing disk images (raw `.img` including partition-only
 images, VMDK, VDI, qcow2, VHD/VHDX) are copy-converted without
 modifying the source; only imported disks need the manual
-guest-integration pass afterwards. See [docs/LINUX.md](docs/LINUX.md).
+guest-integration pass afterwards. A complete VM created by LSM can
+also be imported — pick its VM folder, or an LSM root containing
+several VMs and choose one; disk, OpenCore/SMBIOS, OVMF/NVRAM and
+settings are copied and the source VM is never modified
+(`lsm vm inspect|import <folder>`). See [docs/LINUX.md](docs/LINUX.md).
 
-## Build and install (Arch Linux)
+## Install
+
+One line, Homebrew-style. An install dialog opens (confirmation,
+install location, progress, failure reason + retry, completion,
+Manager launch); without a GUI it explains why and falls back to the
+terminal. Re-running updates in place and preserves existing VM data:
+
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"
+```
+
+## Build and install (Arch Linux, manual)
 
 Prerequisites: Arch Linux x86_64, KVM (`/dev/kvm` accessible), and for
 the Qt Manager app `qt6-base` and `qt6-webengine` (without Qt6 the

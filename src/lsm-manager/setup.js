@@ -9,7 +9,8 @@ const S = { step: "welcome", mode: "fresh", runtime: "full", accepted: false, en
   account: { username: "", display_name: "", language: "ja-JP", region: "JP",
              keyboard: "com.apple.keylayout.Japanese", timezone: "Asia/Tokyo" },
   storage: { path: "", appliedPath: "", info: null, msg: "", tone: "" },
-  importCfg: { path: "", info: null, inspectedPath: "", vm_name: "", cpus: null, memory_mib: null,
+  importCfg: { kind: "disk", path: "", info: null, candidates: [], source_vm_name: "",
+               inspectedPath: "", vm_name: "", cpus: null, memory_mib: null,
                display_mode: "window", agent_iso: true },
   csr: { profile: "sip", custom: "", temporary: true, boot_args: "", boot_args_confirmed: false } };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -369,22 +370,77 @@ function importInfoHtml(info) {
     (info.note ? `<div class="warn">${esc(info.note)}</div>` : "");
 }
 
+function vmCandidateHtml(c) {
+  if (!c) return "";
+  const rows = [
+    `<div class="fact"><dt>VM</dt><dd>${esc(c.name)}</dd></div>`,
+    c.cpus ? `<div class="fact"><dt>CPUs</dt><dd>${esc(c.cpus)}</dd></div>` : "",
+    c.memory_mib ? `<div class="fact"><dt>Memory</dt><dd>${gb(c.memory_mib * 1048576)}</dd></div>` : "",
+    c.display_mode ? `<div class="fact"><dt>Display</dt><dd>${esc(c.display_mode)}</dd></div>` : "",
+    c.disk_format ? `<div class="fact"><dt>Disk</dt><dd>${esc(c.disk_format)} · ${gb(c.disk_virtual_bytes || c.disk_file_bytes || 0)}</dd></div>` : "",
+    `<div class="fact"><dt>Copy size</dt><dd>${gb(c.total_bytes || 0)}</dd></div>`,
+    `<div class="fact"><dt>Carried over</dt><dd>disk, OpenCore/SMBIOS, OVMF/NVRAM, settings${c.agent_iso_mounted ? ", agent-ISO mount" : ""}</dd></div>`,
+  ].join("");
+  return `<dl class="facts facts-compact">${rows}</dl>` +
+    (c.error ? `<div class="warn">${esc(c.error)}</div>` : "") +
+    (c.warnings || []).map((w) => `<div class="warn">${esc(w)}</div>`).join("");
+}
+function selectedCandidate() {
+  const c = S.importCfg;
+  return (c.candidates || []).find((v) => v.name === c.source_vm_name) || (c.candidates || [])[0] || null;
+}
 async function inspectImport() {
   const c = S.importCfg;
   const msg = document.getElementById("import-msg");
   const path = (document.getElementById("import-path")?.value ?? c.path).trim();
   c.path = path;
-  if (!path) { setMsg(msg, "Choose or type a disk image path first.", "bad"); return false; }
-  setMsg(msg, "Inspecting the image…", "");
+  if (!path) { setMsg(msg, c.kind === "vm" ? "Choose an LSM VM folder or LSM root first." : "Choose or type a disk image path first.", "bad"); return false; }
+  setMsg(msg, c.kind === "vm" ? "Inspecting the VM…" : "Inspecting the image…", "");
   const r = await post("/api/setup/import/inspect", { path });
   if (!r.ok) {
-    c.info = null; c.inspectedPath = "";
+    c.info = null; c.candidates = []; c.inspectedPath = "";
     const box = document.getElementById("import-info"); if (box) box.innerHTML = "";
-    setMsg(msg, r.error || "This image could not be inspected.", "bad");
+    const sel = document.getElementById("import-source-vm-field"); if (sel) sel.hidden = true;
+    setMsg(msg, r.error || "This source could not be inspected.", "bad");
     return false;
   }
-  c.info = r.info || {}; c.inspectedPath = path;
+  c.inspectedPath = path;
   const box = document.getElementById("import-info");
+  if (r.kind === "vm-folder") {
+    c.kind = "vm"; c.candidates = r.candidates || [];
+    if (!c.candidates.some((v) => v.name === c.source_vm_name))
+      c.source_vm_name = c.candidates[0]?.name || "";
+    const cand = selectedCandidate();
+    const sel = document.getElementById("import-source-vm-field");
+    const select = document.getElementById("import-source-vm");
+    if (sel && select) {
+      sel.hidden = c.candidates.length < 2;
+      select.innerHTML = c.candidates.map((v) =>
+        `<option value="${esc(v.name)}" ${v.name === c.source_vm_name ? "selected" : ""}>${esc(v.name)}</option>`).join("");
+    }
+    if (cand) {
+      c.vm_name = cand.name;
+      if (cand.cpus) c.cpus = cand.cpus;
+      if (cand.memory_mib) c.memory_mib = cand.memory_mib;
+      if (cand.display_mode) c.display_mode = cand.display_mode;
+      c.agent_iso = !!cand.agent_iso_mounted;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+      setVal("import-vm-name", c.vm_name); setVal("import-cpus", c.cpus); setVal("import-memory", c.memory_mib);
+      const iso = document.getElementById("import-agent-iso"); if (iso) iso.checked = c.agent_iso;
+      document.querySelectorAll("[data-display]").forEach((b) => {
+        const on = b.dataset.display === c.display_mode;
+        b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+      });
+    }
+    if (box) box.innerHTML = vmCandidateHtml(cand);
+    if (cand?.error) { setMsg(msg, cand.error, "bad"); return false; }
+    if (cand?.running) { setMsg(msg, "That VM appears to be running; stop it before importing.", "bad"); return false; }
+    setMsg(msg, c.candidates.length > 1
+      ? `Found ${c.candidates.length} VMs — choose one. The source VM will not be modified.`
+      : "LSM VM looks usable. The source VM will not be modified.", "ok");
+    return true;
+  }
+  c.info = r.info || {};
   if (box) box.innerHTML = importInfoHtml(c.info);
   setMsg(msg, "Image looks usable. The original file will not be modified.", "ok");
   return true;
@@ -412,10 +468,10 @@ const VIEWS = {
   runtime() {
     pane.innerHTML = `
       <h2>Choose setup</h2>
-      <p class="lede">Install macOS fresh, or bring an existing macOS disk image with you.</p>
+      <p class="lede">Install macOS fresh, or bring an existing macOS disk image or LSM VM with you.</p>
       <div class="choices" role="radiogroup" aria-label="Setup type">
         <button class="choice" type="button" role="radio" data-mode="fresh"><span class="dot"></span><span><b>New installation <em class="tag">Recommended</em></b><span>Download macOS from Apple and set up a new account. Takes about 45 minutes.</span></span></button>
-        <button class="choice" type="button" role="radio" data-mode="import"><span class="dot"></span><span><b>Import an existing disk image</b><span>Use a macOS disk you already have (raw, img, img.gz, VMDK, VDI, qcow2, VHD/VHDX…). The original image is copied/converted and never modified. No account setup — the disk keeps its own users.</span></span></button>
+        <button class="choice" type="button" role="radio" data-mode="import"><span class="dot"></span><span><b>Import an existing macOS</b><span>Bring a disk image (raw, img, img.gz, VMDK, VDI, qcow2, VHD/VHDX…) or a complete VM created by LSM. The original is copied and never modified. No account setup — it keeps its own users.</span></span></button>
       </div>
       <section class="form-section" aria-labelledby="runtime-heading">
         <h3 id="runtime-heading">Runtime</h3>
@@ -821,24 +877,32 @@ const VIEWS = {
     seedFromPlan(e);
     const c = S.importCfg;
     pane.innerHTML = `
-      <h2>Import a disk image</h2>
-      <p class="lede">Bring an existing macOS disk. It is copied/converted into the runtime
-        storage — <b>the original image is never modified</b>. The disk keeps its own user
-        accounts, so there is no account step.</p>
+      <h2>Import an existing macOS</h2>
+      <p class="lede">Bring an existing macOS disk image, or a complete VM created by LSM.
+        It is copied into the runtime storage — <b>the original is never modified</b>.
+        It keeps its own user accounts, so there is no account step.</p>
       <section class="form-section" aria-labelledby="import-image-heading">
-        <h3 id="import-image-heading">Disk image</h3>
+        <h3 id="import-image-heading">Source</h3>
+        <div class="segmented segmented-wide" role="radiogroup" aria-label="Import source type" id="import-kind">
+          <button class="seg" type="button" role="radio" data-kind="disk">Disk image</button>
+          <button class="seg" type="button" role="radio" data-kind="vm">LSM VM folder</button>
+        </div>
         <div class="field">
-          <label class="field-label" for="import-path">Image path</label>
+          <label class="field-label" for="import-path" id="import-path-label">Image path</label>
           <div class="path-row">
             <input id="import-path" type="text" spellcheck="false" autocomplete="off"
                    placeholder="/home/you/macos.img.gz" value="${esc(c.path)}">
             <button class="btn picker" id="choose-image" type="button">Choose disk image…</button>
-            <button class="btn" id="inspect-image" type="button">Inspect image</button>
+            <button class="btn" id="inspect-image" type="button">Inspect</button>
           </div>
-          <p class="field-note">Supported: raw, img, img.gz, VMDK, VDI, qcow2, VHD, VHDX and similar disk images.</p>
+          <p class="field-note" id="import-path-note">Supported: raw, img, img.gz, VMDK, VDI, qcow2, VHD, VHDX and similar disk images.</p>
           <p class="status-msg" id="import-msg" aria-live="polite" hidden></p>
         </div>
-        <div id="import-info">${importInfoHtml(c.info)}</div>
+        <div class="field" id="import-source-vm-field" ${(c.candidates || []).length < 2 ? "hidden" : ""}>
+          <label class="field-label" for="import-source-vm">VM in that LSM root</label>
+          <select id="import-source-vm"></select>
+        </div>
+        <div id="import-info">${c.kind === "vm" ? vmCandidateHtml(selectedCandidate()) : importInfoHtml(c.info)}</div>
       </section>
       ${storageSectionHtml()}
       <section class="form-section" aria-labelledby="import-vm-heading">
@@ -875,8 +939,8 @@ const VIEWS = {
         </label>
       </section>
       ${csrSectionHtml()}
-      <p class="fine">Importing copies/converts the image into the storage location above.
-        The source file is opened read-only and left exactly as it is.</p>
+      <p class="fine">Importing copies the source into the storage location above.
+        The source is opened read-only and left exactly as it is.</p>
       <div id="import-error" aria-live="assertive"></div>`;
     bindCsr();
     bindStorage();
@@ -886,7 +950,7 @@ const VIEWS = {
       c.path = pathInput.value;
       if (c.path.trim() !== c.inspectedPath) {
         c.info = null; document.getElementById("import-info").innerHTML = "";
-        setMsg(msg, c.path.trim() ? "Path changed — inspect the image to verify it." : "", "");
+        setMsg(msg, c.path.trim() ? "Path changed — inspect the source to verify it." : "", "");
       }
     });
     pathInput.addEventListener("keydown", (ev) => {
@@ -896,10 +960,38 @@ const VIEWS = {
       ev.currentTarget.disabled = true;
       try { await inspectImport(); } finally { ev.currentTarget.disabled = false; }
     };
+    const syncKind = () => {
+      pane.querySelectorAll("[data-kind]").forEach((b) => {
+        const on = b.dataset.kind === c.kind;
+        b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+      });
+      const vm = c.kind === "vm";
+      document.getElementById("import-path-label").textContent = vm ? "VM folder or LSM root" : "Image path";
+      document.getElementById("choose-image").textContent = vm ? "Choose VM folder…" : "Choose disk image…";
+      document.getElementById("import-path-note").textContent = vm
+        ? "A VM folder containing vm.toml, or an LSM root containing several VMs. Disk, OpenCore/SMBIOS, firmware/NVRAM and settings are carried over."
+        : "Supported: raw, img, img.gz, VMDK, VDI, qcow2, VHD, VHDX and similar disk images.";
+      pathInput.placeholder = vm ? "/home/you/.local/share/lsm" : "/home/you/macos.img.gz";
+    };
+    pane.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => {
+      if (c.kind !== b.dataset.kind) { c.kind = b.dataset.kind; c.info = null; c.candidates = []; c.inspectedPath = "";
+        document.getElementById("import-info").innerHTML = "";
+        document.getElementById("import-source-vm-field").hidden = true; setMsg(msg, "", ""); }
+      syncKind();
+    }));
+    syncKind();
+    const sourceSelect = document.getElementById("import-source-vm");
+    if (sourceSelect) {
+      sourceSelect.innerHTML = (c.candidates || []).map((v) =>
+        `<option value="${esc(v.name)}" ${v.name === c.source_vm_name ? "selected" : ""}>${esc(v.name)}</option>`).join("");
+      sourceSelect.onchange = async () => { c.source_vm_name = sourceSelect.value; await inspectImport(); };
+    }
     document.getElementById("choose-image").onclick = (ev) => runPicker(ev.currentTarget, msg,
-      { kind: "file", title: "Choose disk image",
-        filter: "*.raw *.img *.img.gz *.vmdk *.vdi *.qcow2 *.vhd *.vhdx",
-        start: pathInput.value.trim() },
+      c.kind === "vm"
+        ? { kind: "directory", title: "Choose LSM VM folder or LSM root", start: pathInput.value.trim() }
+        : { kind: "file", title: "Choose disk image",
+            filter: "*.raw *.img *.img.gz *.vmdk *.vdi *.qcow2 *.vhd *.vhdx",
+            start: pathInput.value.trim() },
       async (path) => { pathInput.value = path; c.path = path; await inspectImport(); });
     document.getElementById("import-vm-name").addEventListener("input", (ev) => { c.vm_name = ev.target.value; });
     document.getElementById("import-cpus").addEventListener("input", (ev) => { c.cpus = ev.target.value; });
@@ -933,7 +1025,7 @@ const VIEWS = {
   install() {
     const phases = phasesFor(S.mode);
     pane.innerHTML = `
-      <h2 id="install-title">${S.mode === "import" ? "Importing your macOS disk" : "Installing the macOS runtime"}</h2>
+      <h2 id="install-title">${S.mode === "import" ? "Importing your macOS" : "Installing the macOS runtime"}</h2>
       <p class="lede">You can close this window. ${S.mode === "import" ? "Import" : "Installation"} carries on in the background.</p>
       <div class="install">
         <div class="big-ring">
@@ -1037,7 +1129,7 @@ async function startImport() {
   c.vm_name = (document.getElementById("import-vm-name")?.value ?? c.vm_name).trim();
   const cpus = Number(document.getElementById("import-cpus")?.value ?? c.cpus);
   const memory = Number(document.getElementById("import-memory")?.value ?? c.memory_mib);
-  if (!c.path) { showSetupError("import-error", "Choose or type a disk image path first."); return; }
+  if (!c.path) { showSetupError("import-error", c.kind === "vm" ? "Choose an LSM VM folder or LSM root first." : "Choose or type a disk image path first."); return; }
   if (!c.vm_name) { showSetupError("import-error", "Give the imported VM a name."); return; }
   if (!Number.isInteger(cpus) || cpus < 1 || cpus > 64) {
     showSetupError("import-error", "CPUs must be a whole number between 1 and 64."); return;
@@ -1047,7 +1139,7 @@ async function startImport() {
   }
   c.cpus = cpus; c.memory_mib = memory;
   if (c.inspectedPath !== c.path && !(await inspectImport())) {
-    showSetupError("import-error", "The image could not be verified — see the message above.");
+    showSetupError("import-error", "The source could not be verified — see the message above.");
     return;
   }
   if (!(await ensureStorageApplied())) {
@@ -1055,6 +1147,7 @@ async function startImport() {
     return;
   }
   const r = await post("/api/setup/import", {
+    source_kind: c.kind, source_vm_name: c.source_vm_name || "",
     path: c.path, vm_name: c.vm_name, cpus, memory_mib: memory,
     display_mode: c.display_mode, agent_iso: !!c.agent_iso, ...csr,
   });
@@ -1091,7 +1184,7 @@ async function poll() {
     S.mode = s.mode; S.installMode = s.mode;
     const phases = phasesFor(s.mode);
     document.getElementById("install-title").textContent =
-      s.mode === "import" ? "Importing your macOS disk" : "Installing the macOS runtime";
+      s.mode === "import" ? "Importing your macOS" : "Installing the macOS runtime";
     document.getElementById("phases").innerHTML =
       phases.map((p) => `<li data-stage="${p.id}"><span class="pi">${CHECK}</span>${p.name}</li>`).join("");
     document.getElementById("bar").innerHTML = phases.map(() => `<span class="seg"></span>`).join("");

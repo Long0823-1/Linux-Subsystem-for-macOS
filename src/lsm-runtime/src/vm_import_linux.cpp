@@ -1,0 +1,217 @@
+#include "lsm/vm_import.hpp"
+#include "lsm/disk_import.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <unistd.h>
+namespace fs=std::filesystem;
+namespace lsm::runtime {
+namespace {
+std::string esc(const std::string&s){std::string o;for(unsigned char c:s){if(c=='"'||c=='\\'){o+='\\';o+=c;}else if(c=='\n')o+="\\n";else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}else o+=c;}return o;}
+std::string read_file(const fs::path&p){std::ifstream f(p);return {std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>()};}
+std::string trim(std::string s){size_t a=s.find_first_not_of(" \t\r\n"),b=s.find_last_not_of(" \t\r\n");return a==std::string::npos?"":s.substr(a,b-a+1);}
+fs::path expand(const std::string&s){if(s=="~"||s.rfind("~/",0)==0){const char*h=getenv("HOME");if(h)return fs::path(h)/s.substr(s.size()>1?2:1);}return s;}
+fs::path canon(const fs::path&p){std::error_code ec;auto c=fs::weakly_canonical(fs::absolute(p,ec),ec);return ec?p:c;}
+bool inside(const fs::path&p,const fs::path&base){auto a=canon(p).string(),b=canon(base).string();return a==b||a.rfind(b+"/",0)==0;}
+std::map<std::string,std::string> toml(const fs::path&p){std::map<std::string,std::string>m;std::istringstream is(read_file(p));std::string l;while(std::getline(is,l)){auto e=l.find('=');if(e==std::string::npos)continue;auto k=trim(l.substr(0,e)),v=trim(l.substr(e+1));if(v.size()>=2&&v.front()=='"'&&v.back()=='"')v=v.substr(1,v.size()-2);if(!k.empty()&&k[0]!='#'&&k[0]!='[')m[k]=v;}return m;}
+int toint(const std::map<std::string,std::string>&m,const char*k){auto i=m.find(k);if(i==m.end())return 0;try{return std::stoi(i->second);}catch(...){return 0;}}
+std::string get(const std::map<std::string,std::string>&m,const char*k,const std::string&d=""){auto i=m.find(k);return i==m.end()?d:i->second;}
+fs::path resolve_ref(const fs::path&dir,const std::string&v){if(v.empty())return {};fs::path p=expand(v);return p.is_absolute()?canon(p):canon(dir/p);}
+bool valid_name(const std::string&s){if(s.empty()||s.size()>63||s[0]=='-'||s[0]=='.'||s.find("..")!=std::string::npos)return false;for(unsigned char c:s)if(!(isalnum(c)||c=='-'||c=='_'||c=='.'))return false;return true;}
+bool running_source(const fs::path&dir,const fs::path&disk){
+ std::error_code ec;
+ for(auto&e:fs::directory_iterator("/proc",ec)){auto n=e.path().filename().string();if(n.empty()||!isdigit((unsigned char)n[0]))continue;if(std::stoi(n)==getpid())continue;std::ifstream f(e.path()/"cmdline",std::ios::binary);std::string c((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());if(c.find("qemu")!=std::string::npos&&(c.find(dir.string())!=std::string::npos||(!disk.empty()&&c.find(disk.string())!=std::string::npos)))return true;}
+ return false;
+}
+bool skip_file(const fs::path&rel){
+ auto n=rel.filename().string();
+ if(rel.begin()!=rel.end()&&rel.begin()->string()=="logs")return true;
+ auto ends=[&](const char*s){return n.size()>=strlen(s)&&n.substr(n.size()-strlen(s))==s;};
+ return ends(".sock")||ends(".pid")||ends(".log")||n.rfind(".lsm-import-",0)==0;
+}
+VmImportCandidate inspect_one(const fs::path&dir){
+ VmImportCandidate c;c.path=canon(dir).string();auto t=toml(dir/"vm.toml");
+ c.name=get(t,"name",dir.filename().string());c.profile=get(t,"profile");c.cpus=toint(t,"cpus");c.memory_mib=toint(t,"memory_mib");c.ssh_port=toint(t,"ssh_port");
+ std::istringstream ss(read_file(dir/"lsm-settings.conf"));std::string l;while(std::getline(ss,l))if(l.rfind("display_mode=",0)==0)c.display_mode=trim(l.substr(13));
+ auto disk=resolve_ref(dir,get(t,"disk","disk.qcow2"));c.disk_path=disk.string();
+ auto oc=resolve_ref(dir,get(t,"opencore","opencore.qcow2"));
+ auto code=resolve_ref(dir,get(t,"firmware_code","OVMF_CODE.fd"));
+ auto vars=resolve_ref(dir,get(t,"firmware_vars","OVMF_VARS.fd"));
+ auto installer=resolve_ref(dir,get(t,"installer"));
+ c.agent_iso_mounted=!installer.empty()&&installer.filename()=="lsm-guest-agent.iso";
+ std::set<std::string> counted;auto add=[&](const fs::path&p,const char*what,bool required){
+   std::error_code ec;if(p.empty()||!fs::is_regular_file(p,ec)){if(required&&c.error.empty())c.error=std::string("missing ")+what+": "+p.string();return false;}
+   auto key=canon(p).string();if(counted.insert(key).second)c.total_bytes+=fs::file_size(p,ec);
+   if(!inside(p,dir))c.warnings.push_back(std::string(what)+" is outside the VM folder and will be copied in: "+p.string());
+   if(fs::is_symlink(p,ec))c.warnings.push_back(std::string(what)+" is a symlink; its target will be copied.");
+   return true;};
+ bool disk_ok=add(disk,"system disk",true);
+ c.has_opencore=add(oc,"OpenCore image",true);
+ c.has_firmware_code=add(code,"OVMF_CODE firmware",true);
+ c.has_firmware_vars=add(vars,"OVMF_VARS NVRAM",true);
+ if(!installer.empty()&&!c.agent_iso_mounted)add(installer,"installer image",false);
+ if(disk_ok){DiskImageInfo di;std::string e;if(disk_inspect(disk.string(),di,e)){c.disk_format=di.format;c.disk_file_bytes=di.file_bytes;c.disk_virtual_bytes=di.virtual_bytes;}else{c.disk_format=get(t,"disk_format");c.warnings.push_back("disk inspect failed: "+e);}}
+ std::error_code ec;
+ for(auto&e:fs::recursive_directory_iterator(dir,ec)){
+   auto rel=fs::relative(e.path(),dir,ec);if(ec)continue;
+   if(e.is_symlink(ec)){
+     auto target=canon(e.path());
+     if(!inside(target,dir)){c.warnings.push_back("external symlink will not be copied: "+rel.string());continue;}
+   }
+   if(!e.is_regular_file(ec)||skip_file(rel))continue;
+   c.files.push_back(rel.string());
+   auto key=canon(e.path()).string();if(counted.insert(key).second)c.total_bytes+=fs::file_size(e.path(),ec);
+ }
+ std::sort(c.files.begin(),c.files.end());
+ c.running=running_source(canon(dir),disk);
+ if(c.running)c.warnings.push_back("VM appears to be running; stop it before importing.");
+ if(!valid_name(c.name)&&c.error.empty())c.error="VM name in vm.toml is not a valid LSM VM name: "+c.name;
+ return c;
+}
+bool copy_one(const fs::path&src,const fs::path&dst,std::string&error){
+ std::error_code ec;fs::create_directories(dst.parent_path(),ec);
+ fs::copy_file(src,dst,fs::copy_options::overwrite_existing,ec);
+ if(ec){error="copy failed: "+src.string()+" -> "+dst.string()+": "+ec.message();return false;}
+ fs::permissions(dst,fs::status(src,ec).permissions(),ec);return true;
+}
+std::string toml_quote(const std::string&s){return "\""+esc(s)+"\"";}
+bool rewrite_toml(const fs::path&p,const std::map<std::string,std::string>&set,std::string&error){
+ std::istringstream is(read_file(p));std::string l,out;std::set<std::string>done;
+ while(std::getline(is,l)){auto e=l.find('=');std::string k=e==std::string::npos?"":trim(l.substr(0,e));
+   auto it=set.find(k);if(it!=set.end()){out+=k+" = "+it->second+"\n";done.insert(k);}else out+=l+"\n";}
+ for(auto&kv:set)if(!done.count(kv.first))out+=kv.first+" = "+kv.second+"\n";
+ std::ofstream f(p,std::ios::trunc);f<<out;if(!f){error="could not rewrite vm.toml";return false;}return true;
+}
+} // namespace
+bool vm_import_inspect(const std::string&path,std::vector<VmImportCandidate>&out,std::string&error){
+ out.clear();fs::path p=canon(expand(path));std::error_code ec;
+ if(!fs::is_directory(p,ec)){error="Not a folder: "+path;return false;}
+ std::vector<fs::path>dirs;
+ if(fs::is_regular_file(p/"vm.toml",ec))dirs.push_back(p);
+ else{
+   for(auto base:{p/"runtime"/"reims-ctl"/"vms",p/"reims-ctl"/"vms",p/"vms",p}){
+     if(!fs::is_directory(base,ec))continue;
+     for(auto&e:fs::directory_iterator(base,ec))if(e.is_directory(ec)&&fs::is_regular_file(e.path()/"vm.toml",ec))dirs.push_back(e.path());
+     if(!dirs.empty())break;
+   }
+ }
+ if(dirs.empty()){error="No LSM/reims-ctl VM found there (expected a VM folder with vm.toml, or an LSM root containing runtime/reims-ctl/vms).";return false;}
+ std::sort(dirs.begin(),dirs.end());dirs.erase(std::unique(dirs.begin(),dirs.end()),dirs.end());
+ for(auto&d:dirs)out.push_back(inspect_one(d));
+ return true;
+}
+std::string vm_import_candidates_json(const std::vector<VmImportCandidate>&cs){
+ std::ostringstream o;o<<"[";
+ for(size_t i=0;i<cs.size();++i){auto&c=cs[i];if(i)o<<",";
+  o<<"{\"name\":\""<<esc(c.name)<<"\",\"path\":\""<<esc(c.path)<<"\",\"profile\":\""<<esc(c.profile)
+   <<"\",\"cpus\":"<<c.cpus<<",\"memory_mib\":"<<c.memory_mib<<",\"ssh_port\":"<<c.ssh_port
+   <<",\"display_mode\":\""<<esc(c.display_mode)<<"\",\"disk_path\":\""<<esc(c.disk_path)
+   <<"\",\"disk_format\":\""<<esc(c.disk_format)<<"\",\"disk_file_bytes\":"<<c.disk_file_bytes
+   <<",\"disk_virtual_bytes\":"<<c.disk_virtual_bytes<<",\"has_opencore\":"<<(c.has_opencore?"true":"false")
+   <<",\"has_firmware_code\":"<<(c.has_firmware_code?"true":"false")<<",\"has_firmware_vars\":"<<(c.has_firmware_vars?"true":"false")
+   <<",\"agent_iso_mounted\":"<<(c.agent_iso_mounted?"true":"false")<<",\"running\":"<<(c.running?"true":"false")
+   <<",\"total_bytes\":"<<c.total_bytes<<",\"error\":\""<<esc(c.error)<<"\",\"files\":[";
+  for(size_t j=0;j<c.files.size();++j){if(j)o<<",";o<<"\""<<esc(c.files[j])<<"\"";}
+  o<<"],\"warnings\":[";
+  for(size_t j=0;j<c.warnings.size();++j){if(j)o<<",";o<<"\""<<esc(c.warnings[j])<<"\"";}
+  o<<"]}";
+ }
+ o<<"]";return o.str();
+}
+bool vm_write_metadata(const std::string&vm_dir,const std::string&origin,std::string&error){
+ fs::path dir=vm_dir;auto t=toml(dir/"vm.toml");
+ std::ofstream f(dir/"lsm-vm.json",std::ios::trunc);
+ f<<"{\"format\":\"lsm-vm\",\"version\":1,\"name\":\""<<esc(get(t,"name",dir.filename().string()))
+  <<"\",\"origin\":\""<<esc(origin)<<"\",\"written_epoch\":"<<(long long)std::time(nullptr)
+  <<",\"files\":{\"disk\":\"disk.qcow2\",\"opencore\":\"opencore.qcow2\",\"firmware_code\":\"OVMF_CODE.fd\",\"firmware_vars\":\"OVMF_VARS.fd\",\"config\":\"vm.toml\"}}\n";
+ if(!f){error="could not write lsm-vm.json";return false;}return true;
+}
+bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_root,const VmImportOptions&opt,VmImportResult&out,std::string&error){
+ out={};out.source=candidate;
+ if(!candidate.error.empty()){error=candidate.error;return false;}
+ if(candidate.running){error="Source VM appears to be running; stop it before importing.";return false;}
+ if(!valid_name(opt.dest_name)){error="Invalid destination VM name: "+opt.dest_name;return false;}
+ fs::path src=canon(candidate.path);
+ fs::path vms=canon(fs::path(dest_root)/"runtime"/"reims-ctl"/"vms");
+ fs::path dest=vms/opt.dest_name;
+ if(inside(dest,src)||inside(src,dest)){error="Source and destination VM folders overlap; choose another storage location or VM name.";return false;}
+ std::error_code ec;fs::create_directories(vms,ec);
+ if(fs::exists(dest,ec)){error="VM '"+opt.dest_name+"' already exists; it was not modified. Choose another VM name.";return false;}
+ if(!disk_check_free_space(vms.string(),candidate.total_bytes+(64ull<<20),error))return false;
+ fs::path tmp=vms/("."+opt.dest_name+".importing."+std::to_string(getpid()));
+ fs::remove_all(tmp,ec);fs::create_directories(tmp,ec);
+ auto fail=[&](const std::string&e){error=e;std::error_code x;fs::remove_all(tmp,x);return false;};
+ auto t=toml(src/"vm.toml");
+ auto disk=resolve_ref(src,get(t,"disk","disk.qcow2"));
+ auto oc=resolve_ref(src,get(t,"opencore","opencore.qcow2"));
+ auto code=resolve_ref(src,get(t,"firmware_code","OVMF_CODE.fd"));
+ auto vars=resolve_ref(src,get(t,"firmware_vars","OVMF_VARS.fd"));
+ auto installer=resolve_ref(src,get(t,"installer"));
+ // Copy VM-folder files (configs, licenses, metadata, small extras).
+ for(auto&rel:candidate.files){
+   fs::path from=src/rel;
+   if(canon(from)==disk||canon(from)==oc||canon(from)==code||canon(from)==vars)continue;
+   if(!copy_one(from,tmp/rel,error))return fail(error);
+ }
+ if(!copy_one(oc,tmp/"opencore.qcow2",error))return fail(error);
+ if(!copy_one(code,tmp/"OVMF_CODE.fd",error))return fail(error);
+ if(!copy_one(vars,tmp/"OVMF_VARS.fd",error))return fail(error);
+ // System disk: copy qcow2 as-is; convert anything else to qcow2.
+ if(candidate.disk_format=="qcow2"){
+   if(!copy_one(disk,tmp/"disk.qcow2",error))return fail(error);
+ }else{
+   DiskImportResult r;std::string e;
+   if(!disk_import(disk.string(),tmp.string(),"disk",DiskImportMode::System,r,e))
+     return fail("could not convert the VM system disk to qcow2: "+e);
+   if(r.output_path!=(tmp/"disk.qcow2").string()){
+     fs::rename(r.output_path,tmp/"disk.qcow2",ec);
+     if(ec)return fail("could not place converted disk: "+ec.message());
+   }
+ }
+ std::string installer_value;
+ if(!installer.empty()&&installer.filename()!="lsm-guest-agent.iso"&&fs::is_regular_file(installer,ec)){
+   std::string fn="installer"+installer.extension().string();
+   if(!copy_one(installer,tmp/fn,error))return fail(error);
+   installer_value=(dest/fn).string();
+ }
+ std::map<std::string,std::string>set;
+ set["name"]=toml_quote(opt.dest_name);
+ set["disk"]=toml_quote((dest/"disk.qcow2").string());
+ set["disk_format"]=toml_quote("qcow2");
+ set["opencore"]=toml_quote("opencore.qcow2");
+ set["opencore_format"]=toml_quote("qcow2");
+ set["firmware_code"]=toml_quote("OVMF_CODE.fd");
+ set["firmware_vars"]=toml_quote("OVMF_VARS.fd");
+ set["installer"]=toml_quote(installer_value);
+ if(opt.cpus>0)set["cpus"]=std::to_string(opt.cpus);
+ if(opt.memory_mib>0)set["memory_mib"]=std::to_string(opt.memory_mib);
+ if(opt.ssh_port>0)set["ssh_port"]=std::to_string(opt.ssh_port);
+ if(!rewrite_toml(tmp/"vm.toml",set,error))return fail(error);
+ std::string display=!opt.display_mode.empty()?opt.display_mode:candidate.display_mode;
+ if(display=="window"||display=="desktop"){
+   std::ofstream f(tmp/"lsm-settings.conf",std::ios::trunc);f<<"display_mode="<<display<<"\n";
+ }
+ if(!vm_write_metadata(tmp.string(),"vm-import",error))return fail(error);
+ // Verify the copy before publishing it.
+ DiskImageInfo di;std::string e;
+ if(!disk_inspect((tmp/"disk.qcow2").string(),di,e))return fail("copied disk failed verification: "+e);
+ if(!disk_inspect((tmp/"opencore.qcow2").string(),di,e))return fail("copied OpenCore image failed verification: "+e);
+ auto nt=toml(tmp/"vm.toml");
+ if(get(nt,"name")!=opt.dest_name)return fail("copied vm.toml verification failed");
+ if(fs::exists(dest,ec))return fail("VM '"+opt.dest_name+"' appeared during import; destination was not overwritten.");
+ fs::rename(tmp,dest,ec);
+ if(ec)return fail("could not publish imported VM: "+ec.message());
+ out.dest_dir=dest.string();
+ out.note="Copied the complete LSM VM (disk, OpenCore/SMBIOS, OVMF/NVRAM, vm.toml settings"
+          +std::string(display.empty()?"":", display mode")+
+          (candidate.agent_iso_mounted?", agent-ISO mount state":"")+
+          "). The source VM was not modified.";
+ return true;
+}
+} // namespace lsm::runtime

@@ -1,0 +1,77 @@
+#pragma once
+// Import a complete VM created by LSM / reims-ctl: either one VM folder
+// (containing vm.toml) or an LSM root containing several VMs. The source
+// is only read; the VM is copied into the current LSM root and registered
+// under a chosen name. Absolute paths inside vm.toml (system disk,
+// installer) are followed during inspection and rewritten to the copy.
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lsm::runtime {
+
+struct VmImportCandidate {
+  std::string name;          // name recorded in vm.toml / folder name
+  std::string path;          // VM folder
+  std::string profile;
+  int cpus = 0;
+  int memory_mib = 0;
+  int ssh_port = 0;
+  std::string display_mode;  // window|desktop|"" when not recorded
+  std::string disk_path;     // resolved system disk (may be outside path)
+  std::string disk_format;
+  uint64_t disk_file_bytes = 0;
+  uint64_t disk_virtual_bytes = 0;
+  bool has_opencore = false;
+  bool has_firmware_code = false;
+  bool has_firmware_vars = false;
+  bool agent_iso_mounted = false;
+  bool running = false;
+  uint64_t total_bytes = 0;  // bytes the copy will need (unique files)
+  std::vector<std::string> files;     // VM-folder files carried over
+  std::vector<std::string> warnings;  // external refs, skipped links, ...
+  std::string error;                  // non-empty: not importable
+};
+
+// Inspect a VM folder or an LSM root. A root may yield several
+// candidates; a folder with vm.toml yields exactly one. Returns false
+// only when the path is neither. Individual broken VMs are returned as
+// candidates with error set so the UI can show why they cannot be used.
+bool vm_import_inspect(const std::string& path,
+                       std::vector<VmImportCandidate>& out,
+                       std::string& error);
+std::string vm_import_candidates_json(
+    const std::vector<VmImportCandidate>& candidates);
+
+struct VmImportOptions {
+  std::string dest_name;     // required, valid VM name, must not exist
+  int cpus = 0;              // 0 = keep the source value
+  int memory_mib = 0;        // 0 = keep
+  int ssh_port = 0;          // 0 = keep; callers pass the current port
+  std::string display_mode;  // "" = keep
+};
+
+struct VmImportResult {
+  VmImportCandidate source;
+  std::string dest_dir;
+  std::string note;
+};
+
+// Copy candidate into <dest_root>/runtime/reims-ctl/vms/<dest_name>.
+// Refuses a running source, an existing destination, insufficient free
+// space, and source/destination overlap. The copy is built in a
+// temporary sibling directory and renamed into place only after the
+// copied disk/OpenCore/firmware and rewritten vm.toml verify; failures
+// remove the temporary copy. The source VM is never modified.
+bool vm_import_copy(const VmImportCandidate& candidate,
+                    const std::string& dest_root,
+                    const VmImportOptions& options, VmImportResult& out,
+                    std::string& error);
+
+// Write lsm-vm.json metadata into a VM folder so future LSM versions
+// (and the import inspect above) can recognise it without guessing.
+// Existing vm.toml-based folders keep working unchanged.
+bool vm_write_metadata(const std::string& vm_dir, const std::string& origin,
+                       std::string& error);
+
+}  // namespace lsm::runtime

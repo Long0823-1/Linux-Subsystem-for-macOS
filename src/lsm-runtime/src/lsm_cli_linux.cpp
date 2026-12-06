@@ -7,6 +7,7 @@
 #include "lsm/services.hpp"
 #include "lsm/shell_integration.hpp"
 #include "lsm/disk_import.hpp"
+#include "lsm/vm_import.hpp"
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
@@ -164,6 +165,10 @@ void usage(){
   <<"  lsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR] [--no-agent-iso]\n"
   <<"                          After a system-disk import the guest-agent ISO is built (if stale) and mounted automatically\n"
   <<"  lsm disk resize <image> <size-gib> [--allow-shrink]\n"
+  <<"  lsm vm inspect <vm-folder-or-lsm-root>  List LSM/reims-ctl VMs that can be imported\n"
+  <<"  lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]\n"
+  <<"                          [--cpus N] [--memory-mib N] [--display-mode window|desktop] [--no-agent-iso]\n"
+  <<"                          Copy a complete LSM VM (disk/OpenCore/firmware/settings); source is never modified\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
   <<"  lsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
@@ -569,6 +574,52 @@ int main(int argc,char** argv){
      std::cout<<"Resized to "<<gib<<" GiB. "<<note<<"\n";return 0;
    }
    std::cerr<<"usage: lsm disk inspect|import|resize <image> ...\n";return 2;
+ }
+
+
+ if(cmd=="vm"){
+   using namespace lsm::runtime;
+   std::string sub=argc>=3?argv[2]:"";
+   if((sub=="inspect"||sub=="import")&&argc>=4){
+     std::vector<VmImportCandidate> candidates;std::string err;
+     if(!vm_import_inspect(argv[3],candidates,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     if(sub=="inspect"){std::cout<<vm_import_candidates_json(candidates)<<"\n";return 0;}
+     auto opt=[&](const char* n)->std::string{
+       for(int i=4;i+1<argc;++i)if(std::string(argv[i])==n)return argv[i+1];
+       return {};};
+     std::string source_name=opt("--source-vm");
+     const VmImportCandidate* chosen=nullptr;
+     for(auto&c:candidates)if(source_name.empty()||c.name==source_name){chosen=&c;break;}
+     if(!chosen){std::cerr<<"Error: no VM named "<<source_name<<" there\n";return 1;}
+     if(candidates.size()>1&&source_name.empty()){
+       std::cerr<<"Error: that LSM root contains "<<candidates.size()
+                <<" VMs; choose one with --source-vm NAME:\n";
+       for(auto&c:candidates)std::cerr<<"  "<<c.name<<"\n";
+       return 2;}
+     VmImportOptions o;
+     o.dest_name=opt("--name");if(o.dest_name.empty())o.dest_name=chosen->name;
+     o.display_mode=opt("--display-mode");
+     o.ssh_port=lsm::core::resolve_ssh_port();
+     try{
+       if(!opt("--cpus").empty())o.cpus=std::stoi(opt("--cpus"));
+       if(!opt("--memory-mib").empty())o.memory_mib=std::stoi(opt("--memory-mib"));
+     }catch(...){std::cerr<<"Error: --cpus/--memory-mib must be numbers\n";return 2;}
+     bool no_agent_iso=false;
+     for(int i=4;i<argc;++i)if(std::string(argv[i])=="--no-agent-iso")no_agent_iso=true;
+     std::string root=lsm::core::resolve_lsm_root();
+     VmImportResult res;
+     if(!vm_import_copy(*chosen,root,o,res,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::string mark_err;mark_imported_install(root,mark_err);
+     std::cout<<"Imported LSM VM '"<<o.dest_name<<"' to "<<res.dest_dir<<"\n"<<res.note<<"\n";
+     if(no_agent_iso){
+       std::cout<<"Guest-agent ISO: skipped (--no-agent-iso).\n";return 0;}
+     ::setenv("LSM_VM_NAME",o.dest_name.c_str(),1);
+     int iso_rc=run_agent_iso("mount",root);
+     if(iso_rc!=0)std::cout<<"Warning: VM import succeeded, but the guest-agent ISO "
+                            "could not be mounted (rc="<<iso_rc<<"). Retry with: lsm agent-iso mount\n";
+     return 0;
+   }
+   std::cerr<<"usage: lsm vm inspect|import <vm-folder-or-lsm-root> ...\n";return 2;
  }
 
  if(cmd=="guest-session"){

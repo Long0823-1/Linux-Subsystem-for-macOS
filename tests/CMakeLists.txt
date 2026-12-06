@@ -22,6 +22,9 @@ if(NOT WIN32)
         add_test(NAME lsm_agent_iso_tests COMMAND "${LSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-agent-iso-tests.sh"
             "${PROJECT_SOURCE_DIR}/packaging/linux/agent-iso.sh")
+        add_test(NAME lsm_installer_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-installer-tests.sh"
+            "${PROJECT_SOURCE_DIR}/install.sh")
     endif()
     find_program(LSM_TEST_NODE NAMES node nodejs)
     if(LSM_TEST_NODE)

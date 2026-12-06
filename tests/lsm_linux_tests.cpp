@@ -5,6 +5,7 @@
 #include "lsm/services.hpp"
 #include "lsm/shell_integration.hpp"
 #include "lsm/disk_import.hpp"
+#include "lsm/vm_import.hpp"
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
@@ -410,6 +411,90 @@ int main(){
      CHECK(e.find("no gzip magic")!=std::string::npos);
    }
    setenv("PATH",saved_path.c_str(),1);
+ }
+
+
+ // LSM VM folder / LSM root import (source never modified)
+ {
+   using namespace lsm::runtime;
+   std::string e;
+   auto write_qcow2=[&](const fs::path& path){
+     std::ofstream f(path,std::ios::binary);
+     std::vector<char> b(1024*1024,0);
+     std::memcpy(b.data(),"QFI\xfb",4);
+     b[7]=3; // version 3
+     uint64_t vs=8ull<<30;
+     for(int i=0;i<8;++i)b[24+i]=static_cast<char>(vs>>(56-8*i));
+     f.write(b.data(),b.size());
+   };
+   auto make_vm=[&](const fs::path& dir,const std::string& name,bool external_disk){
+     fs::create_directories(dir);
+     fs::path disk=external_disk?dir.parent_path()/(name+"-external.qcow2"):dir/"disk.qcow2";
+     write_qcow2(disk);write_qcow2(dir/"opencore.qcow2");
+     {std::ofstream(dir/"OVMF_CODE.fd")<<"code";}
+     {std::ofstream(dir/"OVMF_VARS.fd")<<"vars";}
+     {std::ofstream(dir/"lsm-settings.conf")<<"display_mode=desktop\n";}
+     {std::ofstream(dir/"vm.toml")
+       <<"name = \""<<name<<"\"\nprofile = \"q35-x86_64\"\ncpus = 4\nmemory_mib = 8192\n"
+       <<"disk = \""<<disk.string()<<"\"\ndisk_format = \"qcow2\"\n"
+       <<"[network]\nssh_port = 12229\n[q35]\nopencore = \"opencore.qcow2\"\n"
+       <<"firmware_code = \"OVMF_CODE.fd\"\nfirmware_vars = \"OVMF_VARS.fd\"\n"
+       <<"installer = \"/old/root/agent/lsm-guest-agent.iso\"\n";}
+     return disk;
+   };
+   fs::path src_root=root/"old-lsm";
+   fs::path vm1=src_root/"runtime"/"reims-ctl"/"vms"/"alpha";
+   fs::path ext_disk=make_vm(vm1,"alpha",true);
+   make_vm(src_root/"runtime"/"reims-ctl"/"vms"/"beta","beta",false);
+   uint64_t ext_size=fs::file_size(ext_disk);
+   std::vector<VmImportCandidate> cands;
+   CHECK(vm_import_inspect(src_root.string(),cands,e));
+   CHECK(cands.size()==2);
+   CHECK(cands[0].name=="alpha");CHECK(cands[0].cpus==4);
+   CHECK(cands[0].memory_mib==8192);CHECK(cands[0].display_mode=="desktop");
+   CHECK(cands[0].agent_iso_mounted);CHECK(cands[0].error.empty());
+   CHECK(!cands[0].warnings.empty()); // external disk reference reported
+   CHECK(vm_import_candidates_json(cands).find("\"alpha\"")!=std::string::npos);
+   // Single VM folder inspect.
+   std::vector<VmImportCandidate> one;
+   CHECK(vm_import_inspect(vm1.string(),one,e));CHECK(one.size()==1);
+   // Import alpha under a new name into a fresh root.
+   fs::path dest_root=root/"new-lsm";
+   VmImportOptions opt;opt.dest_name="alpha-copy";opt.ssh_port=2222;
+   VmImportResult res;
+   CHECK(vm_import_copy(cands[0],dest_root.string(),opt,res,e));
+   fs::path dest=dest_root/"runtime"/"reims-ctl"/"vms"/"alpha-copy";
+   CHECK(res.dest_dir==dest.string());
+   CHECK(fs::exists(dest/"disk.qcow2"));CHECK(fs::exists(dest/"opencore.qcow2"));
+   CHECK(fs::exists(dest/"OVMF_CODE.fd"));CHECK(fs::exists(dest/"OVMF_VARS.fd"));
+   CHECK(fs::exists(dest/"lsm-vm.json"));
+   {std::ifstream f(dest/"vm.toml");std::string toml((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+    CHECK(toml.find("name = \"alpha-copy\"")!=std::string::npos);
+    CHECK(toml.find((dest/"disk.qcow2").string())!=std::string::npos);
+    CHECK(toml.find(ext_disk.string())==std::string::npos);
+    CHECK(toml.find("ssh_port = 2222")!=std::string::npos);
+    CHECK(toml.find("installer = \"\"")!=std::string::npos);}
+   {std::ifstream f(dest/"lsm-settings.conf");std::string v((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+    CHECK(v.find("display_mode=desktop")!=std::string::npos);}
+   // Source untouched; name conflict refused without modification.
+   CHECK(fs::file_size(ext_disk)==ext_size);
+   VmImportResult again;
+   CHECK(!vm_import_copy(cands[0],dest_root.string(),opt,again,e));
+   CHECK(e.find("already exists")!=std::string::npos);
+   // Broken VM (missing firmware) is reported, not imported.
+   fs::path broken=root/"broken-vm";make_vm(broken,"broken",false);
+   fs::remove(broken/"OVMF_VARS.fd");
+   std::vector<VmImportCandidate> bc;
+   CHECK(vm_import_inspect(broken.string(),bc,e));
+   CHECK(bc.size()==1);CHECK(!bc[0].error.empty());
+   VmImportOptions bopt;bopt.dest_name="broken-copy";
+   VmImportResult bres;
+   CHECK(!vm_import_copy(bc[0],dest_root.string(),bopt,bres,e));
+   CHECK(!fs::exists(dest_root/"runtime"/"reims-ctl"/"vms"/"broken-copy"));
+   // Not a VM at all.
+   std::vector<VmImportCandidate> none;
+   fs::create_directories(root/"empty-dir");
+   CHECK(!vm_import_inspect((root/"empty-dir").string(),none,e));
  }
 
  // Guest session policy host integration (no guest contact, no password path)

@@ -40,6 +40,7 @@ else
     $SRC_DIR/src/lsm-runtime/src/smbios.cpp \
     $SRC_DIR/src/lsm-runtime/src/tcc_grant_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/disk_import.cpp \
+    $SRC_DIR/src/lsm-runtime/src/vm_import_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/guest_session_policy_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/guest_app_sync_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/webdav_server_linux.cpp \
