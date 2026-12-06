@@ -29,27 +29,54 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) =>
 const CHECK = `<svg viewBox="0 0 12 12"><path d="M2.5 6.5l2.2 2.2 4.8-5"/></svg>`;
 
 // ---------- native file/folder picker (Qt shell) ----------
-// The shell intercepts lsm-dialog://pick and answers with a 'lsm-dialog-result'
-// CustomEvent. There is no timeout: while the dialog is open the answer is
-// legitimately late, and without the shell it never comes — so the manual path
-// field is always shown, and clicking the busy button again stops waiting.
+// The shell intercepts lsm-dialog://pick, immediately acknowledges with
+// 'lsm-dialog-ack', then answers with 'lsm-dialog-result'. If no ack arrives
+// the request never reached the shell, so fail visibly instead of waiting
+// forever.
 let dialogSeq = 0;
 const dialogWaiters = new Map();
+function sendDialogRequest(url) {
+  // Hidden iframe to the registered lsm-dialog scheme; the Qt shell's
+  // scheme handler opens the native picker and replies with an empty page.
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.src = url;
+  document.body.appendChild(frame);
+  setTimeout(() => frame.remove(), 1000);
+}
+window.addEventListener("lsm-dialog-ack", (ev) => {
+  const waiter = dialogWaiters.get((ev.detail || {}).token);
+  if (waiter) { clearTimeout(waiter.ackTimer); waiter.ackTimer = null; }
+});
 window.addEventListener("lsm-dialog-result", (ev) => {
   const d = ev.detail || {};
-  const resolve = dialogWaiters.get(d.token);
-  if (resolve) { dialogWaiters.delete(d.token); resolve(d); }
+  const waiter = dialogWaiters.get(d.token);
+  if (waiter) {
+    dialogWaiters.delete(d.token);
+    clearTimeout(waiter.ackTimer);
+    waiter.resolve(d);
+  }
 });
 function pickNative({ kind, title, filter, start }) {
   const token = `dlg-${Date.now()}-${++dialogSeq}`;
-  const promise = new Promise((resolve) => {
-    dialogWaiters.set(token, resolve);
-    promise.cancel = () => {
-      if (dialogWaiters.delete(token)) resolve({ token, kind, path: "", cancelled: true, local: true });
-    };
-    const q = new URLSearchParams({ kind, token, title: title || "", filter: filter || "", start: start || "" });
-    location.href = `lsm-dialog://pick?${q}`;
-  });
+  let resolvePick;
+  const promise = new Promise((resolve) => { resolvePick = resolve; });
+  const waiter = { resolve: resolvePick, ackTimer: null };
+  waiter.ackTimer = setTimeout(() => {
+    if (dialogWaiters.delete(token))
+      resolvePick({ token, kind, path: "", cancelled: false,
+                    error: "the system picker did not open." });
+  }, 4000);
+  dialogWaiters.set(token, waiter);
+  promise.cancel = () => {
+    sendDialogRequest(`lsm-dialog://cancel?token=${encodeURIComponent(token)}`);
+    if (dialogWaiters.delete(token)) {
+      clearTimeout(waiter.ackTimer);
+      resolvePick({ token, kind, path: "", cancelled: true, local: true });
+    }
+  };
+  const q = new URLSearchParams({ kind, token, title: title || "", filter: filter || "", start: start || "" });
+  sendDialogRequest(`lsm-dialog://pick?${q}`);
   return promise;
 }
 // Drives a picker button: busy label while waiting, a second click stops
@@ -990,7 +1017,7 @@ const VIEWS = {
       c.kind === "vm"
         ? { kind: "directory", title: "Choose LSM VM folder or LSM root", start: pathInput.value.trim() }
         : { kind: "file", title: "Choose disk image",
-            filter: "*.raw *.img *.img.gz *.vmdk *.vdi *.qcow2 *.vhd *.vhdx",
+            filter: "Disk images (*.raw *.img *.img.gz *.vmdk *.vdi *.qcow2 *.vhd *.vhdx);;All files (*)",
             start: pathInput.value.trim() },
       async (path) => { pathInput.value = path; c.path = path; await inspectImport(); });
     document.getElementById("import-vm-name").addEventListener("input", (ev) => { c.vm_name = ev.target.value; });

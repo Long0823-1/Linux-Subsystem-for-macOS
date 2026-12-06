@@ -22,6 +22,12 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QWebEnginePage>
+#include <QWebEngineUrlScheme>
+#include <QWebEngineProfile>
+#include <QWebEngineUrlRequestJob>
+#include <QWebEngineUrlSchemeHandler>
+#include <QBuffer>
+#include <functional>
 #include <QWebEngineView>
 #include <cstdio>
 #include <memory>
@@ -81,31 +87,66 @@ public:
                             QString("unsupported kind: ") + kind);
             return;
         }
-        if (dialog_open_) {
+        if (dialog_) {
             dispatch_result(token, kind, QString(), false,
                             "a file dialog is already open");
             return;
         }
-        QString start_dir;
+        QString start_dir = QDir::homePath();
         if (!start.isEmpty()) {
             QFileInfo info(start);
             if (info.isDir()) start_dir = info.absoluteFilePath();
+            else if (info.exists()) start_dir = info.absolutePath();
+            else {
+                QDir dir = info.absoluteDir();
+                while (!dir.exists() && dir.cdUp()) {}
+                if (dir.exists()) start_dir = dir.absolutePath();
+            }
         }
         auto* host = qobject_cast<QWidget*>(parent());
         QWidget* parent = host ? host->window() : nullptr;
-        dialog_open_ = true;
-        QString path;
-        if (kind == "directory") {
-            path = QFileDialog::getExistingDirectory(
-                parent, title.isEmpty() ? QString("Choose folder") : title,
-                start_dir);
-        } else {
-            path = QFileDialog::getOpenFileName(
-                parent, title.isEmpty() ? QString("Choose file") : title,
-                start_dir, filter);
+        if (parent) {
+            parent->show();
+            parent->raise();
+            parent->activateWindow();
         }
-        dialog_open_ = false;
+        dispatch_ack(token);
+        auto* dialog = new QFileDialog(
+            parent, title.isEmpty()
+                        ? (kind == "directory" ? QString("Choose folder")
+                                               : QString("Choose file"))
+                        : title,
+            start_dir, filter);
+        dialog_ = dialog;
+        dialog_token_ = token;
+        dialog_kind_ = kind;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->resize(1000, 700);
+        dialog->setWindowModality(Qt::WindowModal);
+        dialog->setFileMode(kind == "directory" ? QFileDialog::Directory
+                                                 : QFileDialog::ExistingFile);
+        if (kind == "directory")
+            dialog->setOption(QFileDialog::ShowDirsOnly, true);
+        // A non-blocking show() of the native KDE/Wayland file dialog can
+        // silently never map when triggered from a WebEngine navigation;
+        // exec() is the path the platform dialog is designed for. The ack
+        // above is queued before the nested event loop starts.
+        dialog->show();
+        dialog->raise();
+        dialog->activateWindow();
+        int result = dialog->exec();
+        QString path;
+        if (result == QDialog::Accepted && !dialog->selectedFiles().isEmpty())
+            path = dialog->selectedFiles().first();
+        dialog_ = nullptr;
+        dialog_token_.clear();
+        dialog_kind_.clear();
         dispatch_result(token, kind, path, path.isEmpty(), QString());
+        dialog->deleteLater();
+    }
+
+    void cancel_pick(const QString& token) {
+        if (dialog_ && dialog_token_ == token) dialog_->reject();
     }
 
 protected:
@@ -117,6 +158,10 @@ protected:
         QUrlQuery query(url);
         QString kind = query_value(query, "kind");
         QString token = query_value(query, "token");
+        if (url.host() == "cancel") {
+            QTimer::singleShot(0, this, [this, token] { cancel_pick(token); });
+            return false;
+        }
         if (url.host() != "pick") {
             dispatch_result(token, kind, QString(), false,
                             "unsupported lsm-dialog request");
@@ -159,14 +204,58 @@ private:
                               "'lsm-dialog-result',{detail:") +
                       json + "}));");
     }
-    bool dialog_open_ = false;
+    void dispatch_ack(const QString& token) {
+        QJsonObject detail{{"token", token}};
+        QString json = QString::fromUtf8(
+            QJsonDocument(detail).toJson(QJsonDocument::Compact));
+        runJavaScript(QString("window.dispatchEvent(new CustomEvent("
+                              "'lsm-dialog-ack',{detail:") +
+                      json + "}));");
+    }
+    QFileDialog* dialog_ = nullptr;
+    QString dialog_token_;
+    QString dialog_kind_;
+};
+
+class LsmDialogSchemeHandler : public QWebEngineUrlSchemeHandler {
+public:
+    explicit LsmDialogSchemeHandler(LsmWebEnginePage* page, QObject* parent = nullptr)
+        : QWebEngineUrlSchemeHandler(parent), page_(page) {}
+    void requestStarted(QWebEngineUrlRequestJob* job) override {
+        QUrl url = job->requestUrl();
+        QUrlQuery query(url);
+        auto value = [&query](const QString& key) {
+            for (const auto& item : query.queryItems(QUrl::FullyEncoded)) {
+                if (item.first == key)
+                    return QUrl::fromPercentEncoding(
+                        item.second.toUtf8().replace('+', ' '));
+            }
+            return QString();
+        };
+        QString token = value("token");
+        if (url.host() == "pick") {
+            QString kind = value("kind"), title = value("title");
+            QString filter = value("filter"), start = value("start");
+            QTimer::singleShot(0, page_, [this, kind, token, title, filter, start] {
+                page_->pick_path(kind, token, title, filter, start);
+            });
+        } else if (url.host() == "cancel") {
+            QTimer::singleShot(0, page_, [this, token] { page_->cancel_pick(token); });
+        }
+        auto* body = new QBuffer(job);
+        body->setData("<!doctype html><title>picker</title>");
+        body->open(QIODevice::ReadOnly);
+        job->reply("text/html", body);
+    }
+private:
+    LsmWebEnginePage* page_;
 };
 }  // namespace
 
 int main(int argc, char** argv) {
     bool smoke = false, setup = false, setup_account = false, vm_settings = false;
     bool setup_review = false, setup_import = false;
-    QString screenshot_path, dialog_test;
+    QString screenshot_path, dialog_test, picker_test;
     for (int i = 1; i < argc; ++i) {
         QString a = argv[i];
         if (a == "--smoke") smoke = true;
@@ -177,12 +266,28 @@ int main(int argc, char** argv) {
         else if (a == "--vm-settings") vm_settings = true;
         else if (a.startsWith("--screenshot=")) screenshot_path = a.mid(13);
         else if (a.startsWith("--dialog-test=")) dialog_test = a.mid(14);
+        else if (a.startsWith("--picker-test=")) picker_test = a.mid(14);
     }
     if (!dialog_test.isEmpty() && dialog_test != "directory" &&
         dialog_test != "file") {
         std::fprintf(stderr, "--dialog-test must be directory or file\n");
         return 2;
     }
+    if (!picker_test.isEmpty() && picker_test != "directory" &&
+        picker_test != "file" && picker_test != "storage") {
+        std::fprintf(stderr, "--picker-test must be directory, file or storage\n");
+        return 2;
+    }
+    // QtWebEngine only routes custom-scheme navigations to
+    // acceptNavigationRequest when the scheme is registered before the
+    // application object exists. Without this the page's picker request
+    // is silently dropped and the button waits forever.
+    QWebEngineUrlScheme dialog_scheme("lsm-dialog");
+    dialog_scheme.setSyntax(QWebEngineUrlScheme::Syntax::HostAndPort);
+    dialog_scheme.setFlags(QWebEngineUrlScheme::LocalAccessAllowed |
+                           QWebEngineUrlScheme::SecureScheme |
+                           QWebEngineUrlScheme::ContentSecurityPolicyIgnored);
+    QWebEngineUrlScheme::registerScheme(dialog_scheme);
     QCoreApplication::setOrganizationName("Linux Subsystem for macOS");
     QCoreApplication::setApplicationName("LsmManager");
     int port = manager_port();
@@ -215,10 +320,12 @@ int main(int argc, char** argv) {
     auto* view = new QWebEngineView(&window);
     auto* page = new LsmWebEnginePage(view);
     view->setPage(page);
+    page->profile()->installUrlSchemeHandler(
+        "lsm-dialog", new LsmDialogSchemeHandler(page, &window));
     window.setCentralWidget(view);
     QString path = setup_account ? "/setup#account"
                    : setup_review ? "/setup#review"
-                   : setup_import ? "/setup#import"
+                   : (setup_import || !picker_test.isEmpty()) ? "/setup#import"
                    : setup ? "/setup"
                    : (vm_settings ? "/#vm-settings" : "/");
     // If setup is running or no VM exists, the setup page resumes progress.
@@ -226,14 +333,14 @@ int main(int argc, char** argv) {
     window.show();
     if (!screenshot_path.isEmpty()) {
         QObject::connect(view, &QWebEngineView::loadFinished, &window,
-                         [&window, screenshot_path, dialog_test](bool ok) {
-            QTimer::singleShot(2500, &window,
-                               [&window, screenshot_path, dialog_test, ok] {
+                         [&window, screenshot_path, dialog_test, picker_test](bool ok) {
+            QTimer::singleShot(picker_test.isEmpty() ? 2500 : 5000, &window,
+                               [&window, screenshot_path, dialog_test, picker_test, ok] {
                 QPixmap shot;
                 // The picker is a separate top-level window, so a plain
                 // window grab would miss it; capture the screen instead
                 // (falling back to the window where that is unavailable).
-                if (!dialog_test.isEmpty() && QGuiApplication::primaryScreen())
+                if ((!dialog_test.isEmpty() || !picker_test.isEmpty()) && QGuiApplication::primaryScreen())
                     shot = QGuiApplication::primaryScreen()->grabWindow(0);
                 if (shot.isNull()) shot = window.grab();
                 bool saved = ok && shot.save(screenshot_path, "PNG");
@@ -241,6 +348,26 @@ int main(int argc, char** argv) {
                             saved ? "saved" : "failed",
                             qPrintable(screenshot_path));
                 QCoreApplication::exit(saved ? 0 : 1);
+            });
+        });
+    }
+    if (!picker_test.isEmpty()) {
+        // Verification only: drive the real page button so the whole
+        // JS -> custom-scheme -> native-dialog bridge is exercised.
+        auto fired = std::make_shared<bool>(false);
+        QObject::connect(view, &QWebEngineView::loadFinished, &window,
+                         [page, picker_test, fired](bool ok) {
+            if (!ok || *fired) return;
+            *fired = true;
+            QString script =
+                picker_test == "directory"
+                    ? "document.querySelector('[data-kind=vm]').click();"
+                      "setTimeout(()=>document.getElementById('choose-image').click(),300);"
+                : picker_test == "file"
+                    ? "setTimeout(()=>document.getElementById('choose-image').click(),300);"
+                    : "setTimeout(()=>document.getElementById('choose-storage').click(),300);";
+            QTimer::singleShot(700, page, [page, script] {
+                page->runJavaScript(script);
             });
         });
     }
