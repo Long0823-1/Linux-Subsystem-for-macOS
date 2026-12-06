@@ -509,6 +509,29 @@ int main(){
      CHECK(moved.size()==1);CHECK(moved[0].error.empty());
      CHECK(moved[0].disk_path==(new_root/"runtime"/"reims-ctl"/"vms"/"gamma-disk"/"imported.qcow2").string());
    }
+   // Import intermediates / unreferenced disk images are not copied,
+   // and the estimate uses allocated (sparse) size, not apparent size.
+   {
+     fs::path vm=root/"delta-vm";make_vm(vm,"delta",false);
+     fs::create_directories(vm/"imported");
+     {std::ofstream f(vm/"imported"/"wrapped.raw",std::ios::binary);}
+     fs::resize_file(vm/"imported"/"wrapped.raw",300ull<<20);
+     write_qcow2(vm/"extra.qcow2");
+     std::vector<VmImportCandidate> dc;
+     CHECK(vm_import_inspect(vm.string(),dc,e));
+     CHECK(dc.size()==1);CHECK(dc[0].error.empty());
+     CHECK(dc[0].excluded_files>=2);
+     CHECK(dc[0].excluded_bytes>=(300ull<<20));
+     CHECK(dc[0].total_bytes<(100ull<<20));
+     VmImportOptions dopt;dopt.dest_name="delta-copy";
+     VmImportResult dres;
+     CHECK(vm_import_copy(dc[0],dest_root.string(),dopt,dres,e));
+     fs::path ddest=dest_root/"runtime"/"reims-ctl"/"vms"/"delta-copy";
+     CHECK(fs::exists(ddest/"disk.qcow2"));
+     CHECK(!fs::exists(ddest/"imported"));
+     CHECK(!fs::exists(ddest/"extra.qcow2"));
+     CHECK(fs::file_size(ddest/"disk.qcow2")==fs::file_size(vm/"disk.qcow2"));
+   }
    // Not a VM at all.
    std::vector<VmImportCandidate> none;
    fs::create_directories(root/"empty-dir");
@@ -694,6 +717,10 @@ int main(){
    CHECK(!inspect_storage_path(a_file.string(),info,e));
    CHECK(info.exists&&!info.writable);
    CHECK(storage_info_json(info).find("\"has_vm\":false")!=std::string::npos);
+   CHECK(storage_info_json(info).find("\"is_tmpfs\"")!=std::string::npos);
+   CHECK(storage_info_json(info).find("\"filesystem_type\"")!=std::string::npos);
+   if(inspect_storage_path("/tmp",info,e)&&info.is_tmpfs)
+     CHECK(info.warning.find("RAM-backed")!=std::string::npos);
 
    // Prepare: selected folder gains LSM-Runtime, layout created, reims
    // assets symlinked from the current root, existing entries kept.

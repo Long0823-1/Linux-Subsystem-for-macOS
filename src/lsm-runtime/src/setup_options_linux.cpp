@@ -16,6 +16,7 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <vector>
 
@@ -508,6 +509,39 @@ std::string csr_options_json(const CsrOptions& options) {
   return out + "]}";
 }
 
+namespace {
+// Filesystem type name from statfs magic; tmpfs/ramfs are RAM-backed and
+// must be warned about as VM storage (small, volatile, reboot-wiped).
+void fill_filesystem_info(const fs::path& probe, StorageInfo& out) {
+  struct statfs sfs {};
+  if (::statfs(probe.c_str(), &sfs) != 0) return;
+  switch (static_cast<unsigned long>(sfs.f_type)) {
+    case 0x01021994UL: out.filesystem_type = "tmpfs"; break;
+    case 0x858458f6UL: out.filesystem_type = "ramfs"; break;
+    case 0xEF53UL: out.filesystem_type = "ext2/3/4"; break;
+    case 0x9123683EUL: out.filesystem_type = "btrfs"; break;
+    case 0x58465342UL: out.filesystem_type = "xfs"; break;
+    case 0x2fc12fc1UL: out.filesystem_type = "zfs"; break;
+    case 0xF2F52010UL: out.filesystem_type = "f2fs"; break;
+    case 0x794c7630UL: out.filesystem_type = "overlayfs"; break;
+    default: {
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "0x%lx",
+                    static_cast<unsigned long>(sfs.f_type));
+      out.filesystem_type = buf;
+    }
+  }
+  out.is_tmpfs = out.filesystem_type == "tmpfs" ||
+                 out.filesystem_type == "ramfs";
+  if (out.is_tmpfs)
+    out.warning =
+        "This storage location is on " + out.filesystem_type +
+        " (RAM-backed, e.g. /tmp): it is usually far too small for a "
+        "macOS VM and its contents vanish on reboot. Choose a folder on "
+        "a real disk instead.";
+}
+}  // namespace
+
 bool inspect_storage_path(const std::string& path, StorageInfo& out,
                           std::string& error) {
   out = StorageInfo{};
@@ -566,6 +600,7 @@ bool inspect_storage_path(const std::string& path, StorageInfo& out,
     out.error = std::string("could not stat filesystem: ") +
                 std::strerror(errno);
   }
+  fill_filesystem_info(probe, out);
   out.has_vm = has_vm_under(candidate) ||
                has_vm_under(candidate / "LSM-Runtime");
   out.has_existing_data = has_lsm_data(candidate) ||
@@ -671,6 +706,9 @@ std::string storage_info_json(const StorageInfo& info) {
          ",\"has_vm\":" + json_bool(info.has_vm) +
          ",\"free_bytes\":" + std::to_string(info.free_bytes) +
          ",\"total_bytes\":" + std::to_string(info.total_bytes) +
+         ",\"filesystem_type\":" + json_str(info.filesystem_type) +
+         ",\"is_tmpfs\":" + json_bool(info.is_tmpfs) +
+         ",\"warning\":" + json_str(info.warning) +
          ",\"error\":" + json_str(info.error) + "}";
 }
 

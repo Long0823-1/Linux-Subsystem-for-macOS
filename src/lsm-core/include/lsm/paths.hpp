@@ -103,6 +103,7 @@ inline void compute_recommended_guest_resources(uint32_t& out_vcpus, uint32_t& o
 #include <thread>
 #include <unistd.h>
 #include <limits.h>
+#include <sys/vfs.h>
 
 namespace lsm::core {
 inline std::string linux_home_dir() {
@@ -182,6 +183,25 @@ inline std::string resolve_lsm_root() {
         }
     }
     fs::path data = fs::path(linux_xdg_dir("XDG_DATA_HOME", ".local/share"));
+    // The default root must never land on tmpfs/ramfs (e.g. an
+    // XDG_DATA_HOME under /tmp): too small for a VM and wiped on reboot.
+    // An explicitly chosen root (env / root.txt above) is honoured and
+    // warned about in the Manager instead of silently overridden.
+    auto on_tmpfs = [](const fs::path& path) {
+        fs::path probe = path; std::error_code ec;
+        while (!fs::is_directory(probe, ec)) {
+            if (!probe.has_parent_path() || probe.parent_path() == probe) return false;
+            probe = probe.parent_path();
+        }
+        struct statfs sfs {};
+        if (::statfs(probe.c_str(), &sfs) != 0) return false;
+        unsigned long t = static_cast<unsigned long>(sfs.f_type);
+        return t == 0x01021994UL || t == 0x858458f6UL;  // tmpfs / ramfs
+    };
+    if (on_tmpfs(data)) {
+        fs::path home_data = fs::path(linux_home_dir()) / ".local" / "share";
+        if (!on_tmpfs(home_data)) data = home_data;
+    }
     std::error_code ec;
     if (fs::exists(data / "lsm", ec)) return (data / "lsm").string();
     if (fs::exists(data / "wsm", ec)) return (data / "wsm").string();

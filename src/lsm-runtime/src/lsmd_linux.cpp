@@ -131,7 +131,7 @@ struct InstallJob{
 struct ImportJob{
  std::mutex mu;bool active=false,running=false,failed=false,ready=false,resumable=false;
  int stage_index=1;int64_t started=0,stage_started=0;
- std::string state="idle",stage="preflight",title,detail,error,vm_name,dest_dir;
+ std::string state="idle",stage="preflight",title,detail,error,vm_name,dest_dir,source_kind;
 };
 struct Daemon{
  std::string root,ui_dir;
@@ -608,6 +608,23 @@ struct Daemon{
    import_job.title=title;import_job.detail=detail;
  }
 
+ // Preflight: refuse before any stage/job state when the destination
+ // storage cannot hold the import. Returns required/free via error text.
+ bool import_capacity_ok(uint64_t required,std::string&error){
+   lsm::runtime::StorageInfo info;std::string e;
+   if(!lsm::runtime::inspect_storage_path(root,info,e)){
+     error="Storage location cannot be used: "+e;return false;}
+   uint64_t need=required+(64ull<<20);
+   if(info.free_bytes<need){
+     auto gb=[](uint64_t b){char buf[64];snprintf(buf,sizeof buf,"%.1f GB",b/1e9);return std::string(buf);};
+     error="Not enough free space for this import: needs about "+gb(need)+
+       " but only "+gb(info.free_bytes)+" is free at "+root+
+       (info.is_tmpfs?" ("+info.filesystem_type+", RAM-backed)":"")+
+       ". Change the storage location to a folder on a disk with enough space, then try again. The import was not started.";
+     return false;
+   }
+   return true;
+ }
  bool start_vm_import(const std::string& body,std::string& error){
    std::string path=json_string(body,"path");
    std::string source_name=json_string(body,"source_vm_name");
@@ -639,12 +656,13 @@ struct Daemon{
    if(fs::exists(vm_dir_for(name)/"vm.toml")){
      error="VM '"+name+"' already exists and was not modified; choose another VM name.";return false;}
    if(show_running(vm_show(name))){error="Stop VM '"+name+"' before importing into it.";return false;}
+   if(!import_capacity_ok(cand.total_bytes,error))return false;
    if(import_thread.joinable())import_thread.join();
    {
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.active=true;import_job.failed=false;import_job.ready=false;
      import_job.resumable=false;import_job.stage_index=1;import_job.state="preparing";
-     import_job.stage="preflight";import_job.error.clear();import_job.running=true;
+     import_job.stage="preflight";import_job.error.clear();import_job.running=true;import_job.source_kind="vm";
      import_job.vm_name=name;import_job.dest_dir=vm_dir_for(name).string();
      import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
      import_job.title="Checking the LSM VM";
@@ -741,13 +759,18 @@ struct Daemon{
      return false;
    }
    if(show_running(vm_show(name))){error="Stop VM '"+name+"' before importing into it.";return false;}
+   if(!resume){
+     uint64_t required=std::max(info.virtual_bytes,info.file_bytes);
+     if(info.gzip_compressed)required=std::max(required,info.uncompressed_bytes);
+     if(!import_capacity_ok(required,error))return false;
+   }
    if(import_thread.joinable())import_thread.join();
    {
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.active=true;import_job.failed=false;import_job.ready=false;
      import_job.resumable=false;import_job.stage_index=1;import_job.state="preparing";
      import_job.stage="preflight";import_job.title.clear();import_job.detail.clear();
-     import_job.error.clear();import_job.running=true;import_job.state="preparing";
+     import_job.error.clear();import_job.running=true;import_job.state="preparing";import_job.source_kind="disk";
      import_job.vm_name=name;
      import_job.dest_dir=(vm_dir/"imported").string();
      import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
@@ -944,12 +967,23 @@ struct Daemon{
      if(fs::is_directory(fs::path(img),iec)){
        std::vector<lsm::runtime::VmImportCandidate> candidates;std::string err;
        if(!lsm::runtime::vm_import_inspect(img,candidates,err)){code=400;return err_json(err);}
+       lsm::runtime::StorageInfo sinfo;std::string serr;
+       lsm::runtime::inspect_storage_path(root,sinfo,serr);
        return ok_json(true,",\"kind\":\"vm-folder\",\"candidates\":"+
-         lsm::runtime::vm_import_candidates_json(candidates));
+         lsm::runtime::vm_import_candidates_json(candidates)+
+         ",\"storage\":"+lsm::runtime::storage_info_json(sinfo)+
+         ",\"storage_path\":\""+esc(root)+"\"");
      }
      lsm::runtime::DiskImageInfo info;std::string err;
      if(!lsm::runtime::disk_inspect(img,info,err)){code=400;return err_json(err);}
-     return ok_json(true,",\"kind\":\"disk-image\",\"info\":"+lsm::runtime::disk_info_json(info));
+     lsm::runtime::StorageInfo sinfo;std::string serr;
+     lsm::runtime::inspect_storage_path(root,sinfo,serr);
+     uint64_t required=std::max(info.virtual_bytes,info.file_bytes);
+     if(info.gzip_compressed)required=std::max(required,info.uncompressed_bytes);
+     return ok_json(true,",\"kind\":\"disk-image\",\"info\":"+lsm::runtime::disk_info_json(info)+
+       ",\"required_bytes\":"+std::to_string(required)+
+       ",\"storage\":"+lsm::runtime::storage_info_json(sinfo)+
+       ",\"storage_path\":\""+esc(root)+"\"");
    }
    if(method=="POST"&&(path=="/api/setup/import"||path=="/api/vm/import")){
      build_cfg();std::string err;

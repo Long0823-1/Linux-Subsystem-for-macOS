@@ -10,6 +10,12 @@
 #include <set>
 #include <sstream>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#ifndef FICLONE
+#define FICLONE 0x40049409
+#endif
 namespace fs=std::filesystem;
 namespace lsm::runtime {
 namespace {
@@ -59,6 +65,20 @@ bool skip_file(const fs::path&rel){
  auto ends=[&](const char*s){return n.size()>=strlen(s)&&n.substr(n.size()-strlen(s))==s;};
  return ends(".sock")||ends(".pid")||ends(".log")||n.rfind(".lsm-import-",0)==0;
 }
+uint64_t allocated_bytes(const fs::path&p){
+ struct stat st{};std::error_code ec;
+ if(::stat(p.c_str(),&st)==0&&st.st_blocks>0)
+   return static_cast<uint64_t>(st.st_blocks)*512;
+ return fs::file_size(p,ec);
+}
+bool disk_like(const fs::path&rel){
+ std::string n=rel.filename().string();
+ for(auto&ch:n)ch=static_cast<char>(tolower((unsigned char)ch));
+ auto ends=[&](const char*x){return n.size()>=strlen(x)&&n.substr(n.size()-strlen(x))==x;};
+ return ends(".raw")||ends(".img")||ends(".img.gz")||ends(".qcow2")||
+        ends(".vmdk")||ends(".vdi")||ends(".vhd")||ends(".vhdx")||
+        ends(".iso")||ends(".dmg");
+}
 VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
  VmImportCandidate c;c.path=canon(dir).string();auto t=toml(dir/"vm.toml");
  c.name=get(t,"name",dir.filename().string());c.profile=get(t,"profile");c.cpus=toint(t,"cpus");c.memory_mib=toint(t,"memory_mib");c.ssh_port=toint(t,"ssh_port");
@@ -71,7 +91,7 @@ VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
  c.agent_iso_mounted=!installer.empty()&&installer.filename()=="lsm-guest-agent.iso";
  std::set<std::string> counted;auto add=[&](const fs::path&p,const char*what,bool required){
    std::error_code ec;if(p.empty()||!fs::is_regular_file(p,ec)){if(required&&c.error.empty())c.error=std::string("missing ")+what+": "+p.string();return false;}
-   auto key=canon(p).string();if(counted.insert(key).second)c.total_bytes+=fs::file_size(p,ec);
+   auto key=canon(p).string();if(counted.insert(key).second)c.total_bytes+=allocated_bytes(p);
    if(!inside(p,dir))c.warnings.push_back(std::string(what)+" is outside the VM folder and will be copied in: "+p.string());
    if(fs::is_symlink(p,ec))c.warnings.push_back(std::string(what)+" is a symlink; its target will be copied.");
    return true;};
@@ -89,10 +109,24 @@ VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
      if(!inside(target,dir)){c.warnings.push_back("external symlink will not be copied: "+rel.string());continue;}
    }
    if(!e.is_regular_file(ec)||skip_file(rel))continue;
+   auto key=canon(e.path()).string();
+   bool referenced=counted.count(key)!=0;
+   // Only what the VM needs is copied: disk/OpenCore/NVRAM/settings.
+   // Import intermediates (imported/*.raw etc.), unreferenced disk
+   // images and other large unreferenced files stay behind.
+   bool in_imported=rel.begin()!=rel.end()&&rel.begin()->string()=="imported";
+   if(!referenced&&(in_imported||disk_like(rel)||
+                    fs::file_size(e.path(),ec)>(64ull<<20))){
+     c.excluded_files++;c.excluded_bytes+=fs::file_size(e.path(),ec);
+     continue;
+   }
    c.files.push_back(rel.string());
-   auto key=canon(e.path()).string();if(counted.insert(key).second)c.total_bytes+=fs::file_size(e.path(),ec);
+   if(counted.insert(key).second)c.total_bytes+=allocated_bytes(e.path());
  }
  std::sort(c.files.begin(),c.files.end());
+ if(c.excluded_files>0)
+   c.warnings.push_back(std::to_string(c.excluded_files)+
+     " unreferenced file(s) (import intermediates / extra disk images) will not be copied.");
  c.running=running_source(canon(dir),disk);
  if(c.running)c.warnings.push_back("VM appears to be running; stop it before importing.");
  if(!valid_name(c.name)&&c.error.empty())c.error="VM name in vm.toml is not a valid LSM VM name: "+c.name;
@@ -100,9 +134,42 @@ VmImportCandidate inspect_one(const fs::path&dir,const fs::path&root){
 }
 bool copy_one(const fs::path&src,const fs::path&dst,std::string&error){
  std::error_code ec;fs::create_directories(dst.parent_path(),ec);
- fs::copy_file(src,dst,fs::copy_options::overwrite_existing,ec);
- if(ec){error="copy failed: "+src.string()+" -> "+dst.string()+": "+ec.message();return false;}
- fs::permissions(dst,fs::status(src,ec).permissions(),ec);return true;
+ int in=::open(src.c_str(),O_RDONLY|O_CLOEXEC);
+ if(in<0){error="copy failed: cannot open "+src.string()+": "+std::strerror(errno);return false;}
+ struct stat st{};::fstat(in,&st);
+ int out=::open(dst.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+ if(out<0){error="copy failed: cannot create "+dst.string()+": "+std::strerror(errno);::close(in);return false;}
+ auto fail=[&](const std::string&why){error="copy failed: "+src.string()+" -> "+dst.string()+": "+why;::close(in);::close(out);std::error_code x;fs::remove(dst,x);return false;};
+ // Same filesystem: copy-on-write reflink when supported (no hardlink:
+ // the copy never shares writable storage with the source VM).
+ bool cloned=::ioctl(out,FICLONE,in)==0;
+ if(!cloned){
+   // Sparse-aware copy: only allocated extents are written.
+   off_t size=st.st_size,pos=0;
+   std::vector<char> buf(1<<20);
+   while(pos<size){
+     off_t data=::lseek(in,pos,SEEK_DATA);
+     if(data<0){if(errno==ENXIO)break;data=pos;}
+     off_t hole=::lseek(in,data,SEEK_HOLE);
+     if(hole<0)hole=size;
+     off_t cur=data;
+     while(cur<hole){
+       ssize_t want=static_cast<ssize_t>(std::min<off_t>(hole-cur,buf.size()));
+       ssize_t got=::pread(in,buf.data(),want,cur);
+       if(got<=0)return fail(std::strerror(errno));
+       ssize_t done=0;
+       while(done<got){ssize_t w=::pwrite(out,buf.data()+done,got-done,cur+done);
+         if(w<=0)return fail(std::strerror(errno));done+=w;}
+       cur+=got;
+     }
+     pos=hole;
+   }
+   if(::ftruncate(out,size)!=0)return fail(std::strerror(errno));
+ }
+ ::fchmod(out,st.st_mode&07777);
+ struct timespec ts[2]={st.st_atim,st.st_mtim};::futimens(out,ts);
+ if(::close(out)!=0){::close(in);error="copy failed: "+dst.string()+": "+std::strerror(errno);return false;}
+ ::close(in);return true;
 }
 std::string toml_quote(const std::string&s){return "\""+esc(s)+"\"";}
 bool rewrite_toml(const fs::path&p,const std::map<std::string,std::string>&set,std::string&error){
@@ -140,7 +207,7 @@ std::string vm_import_candidates_json(const std::vector<VmImportCandidate>&cs){
    <<",\"disk_virtual_bytes\":"<<c.disk_virtual_bytes<<",\"has_opencore\":"<<(c.has_opencore?"true":"false")
    <<",\"has_firmware_code\":"<<(c.has_firmware_code?"true":"false")<<",\"has_firmware_vars\":"<<(c.has_firmware_vars?"true":"false")
    <<",\"agent_iso_mounted\":"<<(c.agent_iso_mounted?"true":"false")<<",\"running\":"<<(c.running?"true":"false")
-   <<",\"total_bytes\":"<<c.total_bytes<<",\"error\":\""<<esc(c.error)<<"\",\"files\":[";
+   <<",\"total_bytes\":"<<c.total_bytes<<",\"copy_bytes\":"<<c.total_bytes<<",\"excluded_bytes\":"<<c.excluded_bytes<<",\"excluded_files\":"<<c.excluded_files<<",\"error\":\""<<esc(c.error)<<"\",\"files\":[";
   for(size_t j=0;j<c.files.size();++j){if(j)o<<",";o<<"\""<<esc(c.files[j])<<"\"";}
   o<<"],\"warnings\":[";
   for(size_t j=0;j<c.warnings.size();++j){if(j)o<<",";o<<"\""<<esc(c.warnings[j])<<"\"";}
@@ -153,7 +220,7 @@ bool vm_write_metadata(const std::string&vm_dir,const std::string&origin,std::st
  std::ofstream f(dir/"lsm-vm.json",std::ios::trunc);
  f<<"{\"format\":\"lsm-vm\",\"version\":1,\"name\":\""<<esc(get(t,"name",dir.filename().string()))
   <<"\",\"origin\":\""<<esc(origin)<<"\",\"written_epoch\":"<<(long long)std::time(nullptr)
-  <<",\"files\":{\"disk\":\"disk.qcow2\",\"opencore\":\"opencore.qcow2\",\"firmware_code\":\"OVMF_CODE.fd\",\"firmware_vars\":\"OVMF_VARS.fd\",\"config\":\"vm.toml\"}}\n";
+  <<",\"files\":{\"disk\":\""<<esc(fs::path(get(t,"disk","disk.qcow2")).filename().string())<<"\",\"opencore\":\"opencore.qcow2\",\"firmware_code\":\"OVMF_CODE.fd\",\"firmware_vars\":\"OVMF_VARS.fd\",\"config\":\"vm.toml\"}}\n";
  if(!f){error="could not write lsm-vm.json";return false;}return true;
 }
 bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_root,const VmImportOptions&opt,VmImportResult&out,std::string&error){
@@ -189,18 +256,11 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  if(!copy_one(oc,tmp/"opencore.qcow2",error))return fail(error);
  if(!copy_one(code,tmp/"OVMF_CODE.fd",error))return fail(error);
  if(!copy_one(vars,tmp/"OVMF_VARS.fd",error))return fail(error);
- // System disk: copy qcow2 as-is; convert anything else to qcow2.
- if(candidate.disk_format=="qcow2"){
-   if(!copy_one(disk,tmp/"disk.qcow2",error))return fail(error);
- }else{
-   DiskImportResult r;std::string e;
-   if(!disk_import(disk.string(),tmp.string(),"disk",DiskImportMode::System,r,e))
-     return fail("could not convert the VM system disk to qcow2: "+e);
-   if(r.output_path!=(tmp/"disk.qcow2").string()){
-     fs::rename(r.output_path,tmp/"disk.qcow2",ec);
-     if(ec)return fail("could not place converted disk: "+ec.message());
-   }
- }
+ // System disk: an LSM VM disk is copied as-is, never converted.
+ std::string disk_ext=disk.extension().string();
+ if(disk_ext.empty())disk_ext=".qcow2";
+ std::string disk_name="disk"+disk_ext;
+ if(!copy_one(disk,tmp/disk_name,error))return fail(error);
  std::string installer_value;
  if(!installer.empty()&&installer.filename()!="lsm-guest-agent.iso"&&fs::is_regular_file(installer,ec)){
    std::string fn="installer"+installer.extension().string();
@@ -209,8 +269,8 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  }
  std::map<std::string,std::string>set;
  set["name"]=toml_quote(opt.dest_name);
- set["disk"]=toml_quote((dest/"disk.qcow2").string());
- set["disk_format"]=toml_quote("qcow2");
+ set["disk"]=toml_quote((dest/disk_name).string());
+ set["disk_format"]=toml_quote(candidate.disk_format.empty()?"qcow2":candidate.disk_format);
  set["opencore"]=toml_quote("opencore.qcow2");
  set["opencore_format"]=toml_quote("qcow2");
  set["firmware_code"]=toml_quote("OVMF_CODE.fd");
@@ -227,7 +287,7 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  if(!vm_write_metadata(tmp.string(),"vm-import",error))return fail(error);
  // Verify the copy before publishing it.
  DiskImageInfo di;std::string e;
- if(!disk_inspect((tmp/"disk.qcow2").string(),di,e))return fail("copied disk failed verification: "+e);
+ if(!disk_inspect((tmp/disk_name).string(),di,e))return fail("copied disk failed verification: "+e);
  if(!disk_inspect((tmp/"opencore.qcow2").string(),di,e))return fail("copied OpenCore image failed verification: "+e);
  auto nt=toml(tmp/"vm.toml");
  if(get(nt,"name")!=opt.dest_name)return fail("copied vm.toml verification failed");
@@ -235,7 +295,7 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  fs::rename(tmp,dest,ec);
  if(ec)return fail("could not publish imported VM: "+ec.message());
  out.dest_dir=dest.string();
- out.note="Copied the complete LSM VM (disk, OpenCore/SMBIOS, OVMF/NVRAM, vm.toml settings"
+ out.note="Copied the LSM VM as-is without disk conversion (disk, OpenCore/SMBIOS, OVMF/NVRAM, vm.toml settings"
           +std::string(display.empty()?"":", display mode")+
           (candidate.agent_iso_mounted?", agent-ISO mount state":"")+
           "). The source VM was not modified.";

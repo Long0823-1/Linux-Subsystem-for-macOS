@@ -27,7 +27,9 @@ struct VmImportCandidate {
   bool has_firmware_vars = false;
   bool agent_iso_mounted = false;
   bool running = false;
-  uint64_t total_bytes = 0;  // bytes the copy will need (unique files)
+  uint64_t total_bytes = 0;  // allocated bytes of files actually copied
+  uint64_t excluded_bytes = 0;  // apparent bytes of intermediates not copied
+  int excluded_files = 0;
   std::vector<std::string> files;     // VM-folder files carried over
   std::vector<std::string> warnings;  // external refs, skipped links, ...
   std::string error;                  // non-empty: not importable

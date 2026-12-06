@@ -51,6 +51,9 @@ struct StorageInfo {
   bool has_vm = false;             // a VM disk is present
   uint64_t free_bytes = 0;
   uint64_t total_bytes = 0;
+  std::string filesystem_type;  // e.g. "tmpfs", "ext4", "btrfs"
+  bool is_tmpfs = false;        // RAM-backed: unsuitable for VM storage
+  std::string warning;          // non-fatal warning (e.g. tmpfs)
   std::string error;  // soft problem (e.g. not writable), may be set on success
 };
 

@@ -180,10 +180,14 @@ function storageInfoHtml(info) {
       : info.has_existing_data ? '<span class="badge warn">Existing data found</span>'
       : '<span class="badge ok">Empty / new</span>'}</dd></div>`,
   ].join("");
-  const warn = info.has_vm
+  const tmpfsWarn = info.is_tmpfs
+    ? `<div class="warn"><b>Warning: this storage is on ${esc(info.filesystem_type || "tmpfs")} (RAM-backed, e.g. /tmp).</b>
+       It is usually far too small for a macOS VM and its contents vanish on reboot.
+       Choose a folder on a real disk instead.</div>` : "";
+  const warn = tmpfsWarn + (info.has_vm
     ? `<div class="warn">This location already contains a VM. Continuing may reuse or overwrite that VM's data — pick an empty folder unless that is what you intend.</div>`
     : info.has_existing_data
-    ? `<div class="warn">This folder already contains data. Setup will add its files alongside it.</div>` : "";
+    ? `<div class="warn">This folder already contains data. Setup will add its files alongside it.</div>` : "");
   return `<dl class="facts facts-compact">${rows}</dl>${warn}`;
 }
 
@@ -382,6 +386,20 @@ function seedFromPlan(e) {
     { c.display_mode = e.display_mode; c.displaySeeded = true; }
 }
 
+function importRequiredBytes() {
+  const c = S.importCfg;
+  if (c.kind === "vm") return selectedCandidate()?.total_bytes || 0;
+  return c.required_bytes || 0;
+}
+function capacityHtml(required) {
+  const info = S.storage.info;
+  if (!required || !info || typeof info.free_bytes !== "number") return "";
+  const need = required + 64 * 1048576;
+  const ok = info.free_bytes >= need;
+  return `<div class="${ok ? "notice" : "warn"}">${ok ? "" : "<b>Not enough free space — import will not start.</b> "}
+    Needs about ${gb(need)}; ${gb(info.free_bytes)} free at ${esc(S.storage.appliedPath || info.path || "")}${info.is_tmpfs ? ` (${esc(info.filesystem_type || "tmpfs")}, RAM-backed)` : ""}.
+    ${ok ? "" : "Change the storage location below to a folder on a disk with enough space."}</div>`;
+}
 function importInfoHtml(info) {
   if (!info) return "";
   const rows = [
@@ -394,6 +412,7 @@ function importInfoHtml(info) {
     info.filesystem ? `<div class="fact"><dt>Filesystem</dt><dd>${esc(info.filesystem)}</dd></div>` : "",
   ].join("");
   return `<dl class="facts facts-compact">${rows}</dl>` +
+    capacityHtml(S.importCfg.required_bytes || 0) +
     (info.note ? `<div class="warn">${esc(info.note)}</div>` : "");
 }
 
@@ -405,10 +424,12 @@ function vmCandidateHtml(c) {
     c.memory_mib ? `<div class="fact"><dt>Memory</dt><dd>${gb(c.memory_mib * 1048576)}</dd></div>` : "",
     c.display_mode ? `<div class="fact"><dt>Display</dt><dd>${esc(c.display_mode)}</dd></div>` : "",
     c.disk_format ? `<div class="fact"><dt>Disk</dt><dd>${esc(c.disk_format)} · ${gb(c.disk_virtual_bytes || c.disk_file_bytes || 0)}</dd></div>` : "",
-    `<div class="fact"><dt>Copy size</dt><dd>${gb(c.total_bytes || 0)}</dd></div>`,
+    `<div class="fact"><dt>Copy size</dt><dd>${gb(c.total_bytes || 0)} (allocated, copied as-is — no disk conversion)</dd></div>`,
+    c.excluded_files ? `<div class="fact"><dt>Not copied</dt><dd>${esc(c.excluded_files)} unreferenced file(s), ${gb(c.excluded_bytes || 0)} (import intermediates)</dd></div>` : "",
     `<div class="fact"><dt>Carried over</dt><dd>disk, OpenCore/SMBIOS, OVMF/NVRAM, settings${c.agent_iso_mounted ? ", agent-ISO mount" : ""}</dd></div>`,
   ].join("");
   return `<dl class="facts facts-compact">${rows}</dl>` +
+    capacityHtml(c.total_bytes || 0) +
     (c.error ? `<div class="warn">${esc(c.error)}</div>` : "") +
     (c.warnings || []).map((w) => `<div class="warn">${esc(w)}</div>`).join("");
 }
@@ -432,6 +453,10 @@ async function inspectImport() {
     return false;
   }
   c.inspectedPath = path;
+  if (r.storage) { S.storage.info = r.storage;
+    const sb = document.getElementById("storage-info");
+    if (sb) sb.innerHTML = storageInfoHtml(r.storage); }
+  c.required_bytes = r.required_bytes || 0;
   const box = document.getElementById("import-info");
   if (r.kind === "vm-folder") {
     c.kind = "vm"; c.candidates = r.candidates || [];
@@ -970,7 +995,10 @@ const VIEWS = {
         The source is opened read-only and left exactly as it is.</p>
       <div id="import-error" aria-live="assertive"></div>`;
     bindCsr();
-    bindStorage();
+    bindStorage(() => {
+      const box = document.getElementById("import-info");
+      if (box) box.innerHTML = c.kind === "vm" ? vmCandidateHtml(selectedCandidate()) : importInfoHtml(c.info);
+    });
     const pathInput = document.getElementById("import-path");
     const msg = document.getElementById("import-msg");
     pathInput.addEventListener("input", () => {
@@ -1107,7 +1135,7 @@ const PHASES = [
 ];
 const IMPORT_PHASES = [
   { id: "preflight", name: "Checking" },
-  { id: "inspect", name: "Inspecting image" },
+  { id: "inspect", name: "Inspecting source" },
   { id: "vm-create", name: "Creating VM" },
   { id: "convert", name: "Converting disk" },
   { id: "opencore", name: "Applying OpenCore options" },
@@ -1117,7 +1145,11 @@ const IMPORT_PHASES = [
   { id: "guest-sync", name: "Guest integration" },
   { id: "done", name: "Done" },
 ];
-const phasesFor = (mode) => (mode === "import" ? IMPORT_PHASES : PHASES);
+const VM_IMPORT_PHASES = IMPORT_PHASES.map((p) =>
+  p.id === "convert" ? { id: "copy", name: "Copying VM" }
+  : p.id === "inspect" ? { id: "inspect", name: "Inspecting VM" } : p);
+const phasesFor = (mode, kind) => mode !== "import" ? PHASES
+  : (kind || S.importCfg.kind) === "vm" ? VM_IMPORT_PHASES : IMPORT_PHASES;
 
 function showSetupError(boxId, text) {
   const host = document.getElementById(boxId) || pane;
@@ -1173,6 +1205,18 @@ async function startImport() {
     showSetupError("import-error", "Fix the storage location above before importing.");
     return;
   }
+  {
+    const required = importRequiredBytes();
+    const free = S.storage.info?.free_bytes;
+    if (required && typeof free === "number" && free < required + 64 * 1048576) {
+      const box = document.getElementById("import-info");
+      if (box) box.innerHTML = c.kind === "vm" ? vmCandidateHtml(selectedCandidate()) : importInfoHtml(c.info);
+      showSetupError("import-error",
+        `Not enough free space: this import needs about ${gb(required + 64 * 1048576)} but only ${gb(free)} is free at ${S.storage.appliedPath}. ` +
+        `Change the storage location to a folder on a disk with enough space. The import was not started.`);
+      return;
+    }
+  }
   const r = await post("/api/setup/import", {
     source_kind: c.kind, source_vm_name: c.source_vm_name || "",
     path: c.path, vm_name: c.vm_name, cpus, memory_mib: memory,
@@ -1209,7 +1253,7 @@ async function poll() {
   // window reopen): swap the checklist/title to match it.
   if ((s.mode === "import" || s.mode === "fresh") && s.mode !== S.installMode) {
     S.mode = s.mode; S.installMode = s.mode;
-    const phases = phasesFor(s.mode);
+    const phases = phasesFor(s.mode, s.source_kind);
     document.getElementById("install-title").textContent =
       s.mode === "import" ? "Importing your macOS" : "Installing the macOS runtime";
     document.getElementById("phases").innerHTML =
@@ -1217,7 +1261,7 @@ async function poll() {
     document.getElementById("bar").innerHTML = phases.map(() => `<span class="seg"></span>`).join("");
     syncRail("install");
   }
-  const phases = phasesFor(S.installMode || S.mode);
+  const phases = phasesFor(S.installMode || S.mode, s.source_kind);
   const idx = Math.max(1, Math.min(10, s.stage_index || 1));
   const indeterminate = s.indeterminate !== false && s.state !== "ready";
   ring.classList.toggle("indeterminate", indeterminate);
