@@ -116,6 +116,7 @@ already-built reims-vgpu runtime assets read-only via symlinks:
 ```sh
 packaging/linux/installer.sh --isolated NAME           # default: user-verify
 packaging/linux/installer.sh --isolated NAME --smoke   # verify only; no install
+~/.local/bin/lsm-NAME          # reopen this instance's Manager (setup)
 source ~/lsm-NAME.env   # LSM_ROOT / VM name / ports for this instance
 lsm setup-progress --watch
 ```

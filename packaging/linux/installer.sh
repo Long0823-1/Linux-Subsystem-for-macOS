@@ -80,6 +80,22 @@ echo "    root: $ROOT"
 echo "    VM:   $VM (SSH $SSH_PORT, agent $AGENT_PORT, Manager $MANAGER_PORT)"
 echo "    env:  $ENV_FILE"
 
+# Single user entry point for this isolated instance. The wrapper sources
+# the env file generated above instead of duplicating root/VM/ports, so
+# the entry point can never drift from the installer configuration.
+WRAPPER="$HOME/.local/bin/lsm-$NAME"
+mkdir -p "$(dirname -- "$WRAPPER")"
+cat > "$WRAPPER" <<EOF
+#!/bin/sh
+# Linux Subsystem for macOS isolated instance '$NAME': own root/VM/ports,
+# existing VMs untouched. Environment is defined by the installer env file.
+set -eu
+. "$ENV_FILE"
+exec "\$HOME/.local/bin/LsmManager" --setup "\$@"
+EOF
+chmod +x "$WRAPPER"
+echo "    entry: $WRAPPER"
+
 # Session environment for the rootless compositor/clipboard.
 if command -v systemctl >/dev/null 2>&1; then
   eval "$(systemctl --user show-environment 2>/dev/null | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)=' || true)"

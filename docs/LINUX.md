@@ -35,6 +35,7 @@ VM `lsm-NAME` and ports, carried by `~/lsm-NAME.env`):
 ```sh
 packaging/linux/installer.sh --isolated NAME           # default: user-verify
 packaging/linux/installer.sh --isolated NAME --smoke   # verify only; no install
+~/.local/bin/lsm-NAME          # reopen this instance's Manager (setup)
 source ~/lsm-NAME.env
 lsm setup-progress --watch
 ```
