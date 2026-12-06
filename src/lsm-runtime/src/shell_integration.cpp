@@ -284,4 +284,6 @@ bool create_manager_desktop_shortcut(std::string&, std::string& err) {
     return false;
 }
 
+int remove_generated_app_shortcuts() { return 0; }
+
 } // namespace lsm::runtime

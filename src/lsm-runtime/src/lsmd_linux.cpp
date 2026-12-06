@@ -514,6 +514,14 @@ struct Daemon{
    }
    imported+="]";
    int perm=current?bridge.screen_recording():-1;
+   lsm::runtime::VmDeleteInfo del_info;std::string del_err;
+   bool del_ok=lsm::runtime::vm_delete_inspect(root,name,del_info,del_err);
+   std::string del_warnings="[";
+   if(del_ok)for(size_t i=0;i<del_info.warnings.size();++i){
+     if(i)del_warnings+=",";
+     del_warnings+="\""+esc(del_info.warnings[i])+"\"";
+   }
+   del_warnings+="]";
    std::ostringstream o;
    o<<"{\"ok\":true,\"name\":\""<<esc(name)<<"\",\"current\":"<<(current?"true":"false")
     <<",\"state\":\""<<(running?(headless?"running_headless":"running"):"stopped")<<"\""
@@ -532,8 +540,120 @@ struct Daemon{
     <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
     <<",\"session_status\":\""<<(current&&bridge.is_connected()?"logged-in session connected":"unknown")<<"\"}"
     <<",\"import\":{\"origin\":\""<<esc(origin)<<"\",\"phase\":\""<<esc(phase)<<"\",\"files\":"<<imported<<"}"
+    <<",\"delete\":{\"bytes\":"<<(del_ok?del_info.total_bytes:0)
+    <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
+    <<",\"warnings\":"<<del_warnings
+    <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
     <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"agent_iso\":\"next-start\"}"
     <<"}";
+   return o.str();
+ }
+
+ std::vector<std::string> vm_names(){
+   std::vector<std::string> names;std::error_code ec;
+   fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
+   for(auto& e:fs::directory_iterator(vms,ec)){
+     if(!e.is_directory(ec)||e.is_symlink(ec))continue;
+     std::string name=e.path().filename().string();
+     if(valid_vm_name(name))names.push_back(name);
+   }
+   std::sort(names.begin(),names.end());
+   return names;
+ }
+ std::string delete_vm(const std::string& name,const std::string& confirm_name,
+                       bool stop_if_running,int& code){
+   build_cfg();
+   if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+   if(confirm_name!=name){
+     code=400;
+     return err_json("Deletion was not confirmed: type the VM name exactly ('"+name+"') to delete it.");
+   }
+   {std::lock_guard<std::mutex> lk(import_job.mu);
+    if(import_job.running&&import_job.vm_name==name){
+      code=409;return err_json("VM '"+name+"' is being imported; wait for the import to finish before deleting it.");
+    }}
+   if(provisioner.busy()){
+     code=409;return err_json("Setup is in progress; wait for it to finish before deleting a VM.");
+   }
+   lsm::runtime::VmDeleteInfo info;std::string err;
+   if(!lsm::runtime::vm_delete_inspect(root,name,info,err)){
+     code=err.rfind("VM not found",0)==0?404:409;
+     return err_json(err);
+   }
+   bool was_current=name==cfg.name;
+   bool running=info.running||show_running(vm_show(name));
+   if(running&&!stop_if_running){
+     code=409;
+     return "{\"ok\":false,\"needs_stop\":true,\"error\":\"VM '"+esc(name)+
+            "' is running. Stop it before deleting, or confirm stopping it as part of deletion.\"}";
+   }
+   if(running){
+     bool stopped=false;
+     if(was_current)stopped=stop_current_vm(100);
+     else{
+       std::string out;
+       int rc=provisioner.reims("stop "+name,&out);
+       stopped=rc==0&&wait_vm_stopped(name,100);
+       if(!stopped){
+         provisioner.reims("stop "+name+" --force",&out);
+         stopped=wait_vm_stopped(name,30);
+       }
+       if(!stopped&&rc!=0){
+         code=409;
+         return err_json("Could not stop VM '"+name+"' before deletion: "+
+                         failure_detail(out,rc,"reims-ctl stop"));
+       }
+     }
+     if(!stopped){
+       code=409;
+       return err_json("VM '"+name+"' did not stop in time; it was not deleted.");
+     }
+   }
+   if(!lsm::runtime::vm_delete(root,name,confirm_name,info,err)){
+     code=409;return err_json(err);
+   }
+   std::vector<std::string> remaining=vm_names();
+   std::string current=cfg.name;
+   if(was_current){
+     compositor.clear_windows();
+     current=remaining.empty()?"":remaining.front();
+     settings.current_vm=current;
+     if(!current.empty())
+       settings.display_mode=vm_display_mode(current,false,false);
+     save_settings();
+     update_env_file("LSM_VM_NAME",current);
+     std::error_code ec;
+     fs::remove(config_dir()/"fresh-install.state",ec);
+     if(remaining.empty()){
+       // No VM remains: Mac Apps entries and their generated shortcuts
+       // would point at a deleted guest, so clear them. The Manager
+       // shortcut itself is kept.
+       std::lock_guard<std::mutex> lk(mu);
+       apps.load();
+       for(auto& app:apps.list())
+         lsm::runtime::remove_app_shortcuts(app.name,app.id);
+       lsm::runtime::remove_generated_app_shortcuts();
+       fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
+       apps.load();
+     }
+     build_cfg();
+     current=cfg.name;
+     if(remaining.empty())current="";
+   }
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"deleted\":\""<<esc(name)<<"\",\"bytes\":"<<info.total_bytes
+    <<",\"was_current\":"<<(was_current?"true":"false")
+    <<",\"current\":\""<<esc(current)<<"\",\"remaining\":[";
+   for(size_t i=0;i<remaining.size();++i){
+     if(i)o<<",";
+     o<<"\""<<esc(remaining[i])<<"\"";
+   }
+   o<<"],\"warnings\":[";
+   for(size_t i=0;i<info.warnings.size();++i){
+     if(i)o<<",";
+     o<<"\""<<esc(info.warnings[i])<<"\"";
+   }
+   o<<"]}";
    return o.str();
  }
  void update_env_file(const std::string& key,const std::string& value){
@@ -1151,6 +1271,31 @@ struct Daemon{
        else {compositor.clear_windows();ensure_hostfwds(20);}
      }
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
+   }
+
+   if(method=="GET"&&path=="/api/vm/delete-info"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     lsm::runtime::VmDeleteInfo info;std::string err;
+     if(!lsm::runtime::vm_delete_inspect(root,name,info,err)){
+       code=err.rfind("VM not found",0)==0?404:409;return err_json(err);
+     }
+     std::ostringstream o;
+     o<<"{\"ok\":true,\"name\":\""<<esc(info.name)<<"\",\"path\":\""<<esc(info.path)
+      <<"\",\"bytes\":"<<info.total_bytes
+      <<",\"running\":"<<((info.running||show_running(vm_show(name)))?"true":"false")
+      <<",\"current\":"<<(name==cfg.name?"true":"false")<<",\"warnings\":[";
+     for(size_t i=0;i<info.warnings.size();++i){
+       if(i)o<<",";
+       o<<"\""<<esc(info.warnings[i])<<"\"";
+     }
+     o<<"]}";
+     return o.str();
+   }
+   if(method=="POST"&&path=="/api/vm/delete"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     auto kv=parse_kv(body);
+     return delete_vm(name,kv["confirm_name"],
+                      kv["stop_if_running"]=="true",code);
    }
    if(method=="POST"&&path=="/api/vm/agent-iso"){
      build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;

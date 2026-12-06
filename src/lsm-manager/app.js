@@ -576,6 +576,13 @@ function renderVmSettings(r) {
       : origin === "imported"
         ? "Imported disk: apply through the agent ISO or guest-session enable once; fresh-install automation does not overwrite the existing account."
         : `Origin unknown · ${guest.session_status || "session state unknown"}.`;
+  const del = r.delete || {};
+  $("vm-delete").disabled = false;
+  $("vm-delete-note").textContent =
+    `Permanently deletes ${r.name} (${gib(del.bytes)} on host). This cannot be undone.` +
+    (r.running ? " The VM is running; deletion will ask to stop it first." : "") +
+    (del.warnings?.length ? ` Preserved outside the VM folder: ${del.warnings.join(" ")}` : "") +
+    (del.error ? ` ${del.error}` : "");
   const files = r.import?.files || [];
   $("vm-import-note").textContent =
     `Origin: ${origin}${r.import?.phase ? ` · phase: ${r.import.phase}` : ""}` +
@@ -595,7 +602,11 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
       select.appendChild(option);
     }
     if (!list.vms.length) {
+      vmSettingsState = null;
       $("vm-state").textContent = "No VM has been created yet.";
+      $("vm-delete").disabled = true;
+      $("vm-delete-note").textContent = "No VM is selected.";
+      for (const button of document.querySelectorAll("[data-vm-action]")) button.disabled = true;
       return;
     }
     const name = list.vms.some((vm) => vm.name === selectedName) ? selectedName : list.current;
@@ -756,6 +767,50 @@ $("vm-smbios-apply").onclick = async () => {
     toast("Couldn't apply SMBIOS values.", "bad");
   } finally {
     button.disabled = false;
+  }
+};
+
+$("vm-delete").onclick = async () => {
+  if (!vmSettingsState) return;
+  const name = $("vm-select").value;
+  const del = vmSettingsState.delete || {};
+  const typed = prompt(
+    `Delete VM "${name}" permanently?\n\n` +
+    `This deletes ${gib(del.bytes)} in the VM folder and cannot be undone.\n` +
+    (vmSettingsState.running ? "The VM is running and will be stopped first.\n" : "") +
+    (del.warnings?.length ? `Preserved: ${del.warnings.join(" ")}\n` : "") +
+    `\nType the VM name exactly to confirm:`, "");
+  if (typed === null) return;
+  if (typed !== name) {
+    toast(`Deletion cancelled: the typed name did not match "${name}".`, "bad");
+    return;
+  }
+  if (!confirm(`Really delete VM "${name}"? This cannot be undone.`)) return;
+  const button = $("vm-delete");
+  button.disabled = true;
+  button.textContent = vmSettingsState.running ? "Stopping and deleting…" : "Deleting…";
+  try {
+    const r = await api(`/api/vm/delete?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      body: `confirm_name=${name}\nstop_if_running=${vmSettingsState.running ? "true" : "false"}\n`,
+    });
+    if (!r.ok) {
+      toast(r.error || `Couldn't delete VM "${name}".`, "bad");
+      await refreshVmSettings(name);
+      return;
+    }
+    toast(r.remaining?.length
+      ? `Deleted VM "${name}". Current VM is now "${r.current}".`
+      : `Deleted VM "${name}". No VM remains.`, "ok");
+    await refreshApps();
+    refreshRuntime();
+    await refreshVmSettings(r.current || "");
+  } catch (e) {
+    toast(e.message || `Couldn't delete VM "${name}".`, "bad");
+    await refreshVmSettings(name);
+  } finally {
+    button.textContent = "Delete VM…";
+    if (vmSettingsState) renderVmSettings(vmSettingsState);
   }
 };
 $("rt-toggle").onclick = async () => {

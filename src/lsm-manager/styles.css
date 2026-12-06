@@ -122,6 +122,12 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .btn.primary:hover { box-shadow: 0 1px 0 rgba(255,255,255,.25) inset, 0 12px 30px color-mix(in srgb, var(--brand-1) 50%, transparent); transform: translateY(-1px); }
 .btn.primary:active { transform: scale(.95); }
 @keyframes sweep { 0% { transform: translateX(-120%); } 30%, 100% { transform: translateX(120%); } }
+.btn.danger {
+  border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+  color: var(--bad);
+}
+.btn.danger:hover { background: color-mix(in srgb, var(--bad) 14%, var(--glass-strong)); }
+.danger-card { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); }
 .btn.quiet { background: transparent; border-color: transparent; color: var(--ink-2); }
 .btn.quiet:hover { background: var(--hover); color: var(--ink); }
 .btn[disabled] { opacity: .45; pointer-events: none; }

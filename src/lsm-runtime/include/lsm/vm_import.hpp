@@ -71,6 +71,29 @@ bool vm_import_copy(const VmImportCandidate& candidate,
                     const VmImportOptions& options, VmImportResult& out,
                     std::string& error);
 
+struct VmDeleteInfo {
+  std::string name;
+  std::string path;
+  uint64_t total_bytes = 0;  // allocated bytes inside the VM folder
+  bool running = false;
+  std::vector<std::string> warnings;  // external files that are preserved
+  std::string error;
+};
+
+// Inspect one VM in <root>/runtime/reims-ctl/vms for deletion. Only the
+// VM folder itself is ever removed: symlink targets and files referenced
+// from outside the folder (for example an external system disk) are
+// preserved and reported as warnings.
+bool vm_delete_inspect(const std::string& root, const std::string& name,
+                       VmDeleteInfo& out, std::string& error);
+
+// Delete one stopped VM. confirm_name must exactly match name. The folder
+// is first renamed to a hidden sibling, then removed without following
+// symlinks; on failure it is renamed back when possible.
+bool vm_delete(const std::string& root, const std::string& name,
+               const std::string& confirm_name, VmDeleteInfo& out,
+               std::string& error);
+
 // Write lsm-vm.json metadata into a VM folder so future LSM versions
 // (and the import inspect above) can recognise it without guessing.
 // Existing vm.toml-based folders keep working unchanged.

@@ -98,6 +98,22 @@ void remove_app_shortcuts(const std::string&,const std::string& bundle_id){
  std::string file=shortcut_file(bundle_id);std::error_code ec;
  fs::remove(applications_dir()/file,ec);fs::remove(desktop_dir()/file,ec);
 }
+int remove_generated_app_shortcuts(){
+ int removed=0;std::error_code ec;
+ for(auto dir:{applications_dir(),desktop_dir()}){
+   if(!fs::is_directory(dir,ec))continue;
+   for(auto&e:fs::directory_iterator(dir,ec)){
+     if(e.path().extension()!=".desktop")continue;
+     std::ifstream in(e.path());
+     std::string content((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+     if(content.find("X-LSM-Bundle-ID=")==std::string::npos)continue;
+     // remove() unlinks a symlink itself, never its target.
+     if(fs::remove(e.path(),ec))removed++;
+   }
+ }
+ return removed;
+}
 bool register_windows_shell_associations(const std::string& lsm_exe_path,std::string& err){
  // Linux equivalent: XDG desktop entry + MIME defaults for dmg/pkg/app bundles.
  fs::path file=applications_dir()/"lsm-open.desktop";

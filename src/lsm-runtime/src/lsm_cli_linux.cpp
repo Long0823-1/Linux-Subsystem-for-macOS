@@ -15,6 +15,7 @@
 #include "lsm/tcc_grant.hpp"
 #include "lsm/version.hpp"
 #include "lsm/vm_manager.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -169,6 +171,7 @@ void usage(){
   <<"  lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]\n"
   <<"                          [--cpus N] [--memory-mib N] [--display-mode window|desktop] [--no-agent-iso]\n"
   <<"                          Copy a complete LSM VM (disk/OpenCore/firmware/settings); source is never modified\n"
+  <<"  lsm vm delete <name> --confirm <name> [--stop]  Permanently delete a VM folder (cannot be undone)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
   <<"  lsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
@@ -580,6 +583,116 @@ int main(int argc,char** argv){
  if(cmd=="vm"){
    using namespace lsm::runtime;
    std::string sub=argc>=3?argv[2]:"";
+
+   if(sub=="delete"&&argc>=4){
+     std::string name=argv[3],confirm;bool stop=false;
+     for(int i=4;i<argc;++i){
+       std::string a=argv[i];
+       if(a=="--confirm"&&i+1<argc)confirm=argv[++i];
+       else if(a=="--stop")stop=true;
+       else{std::cerr<<"Error: unknown vm delete argument: "<<a<<"\n";return 2;}
+     }
+     std::string root=lsm::core::resolve_lsm_root();
+     VmDeleteInfo info;std::string err;
+     if(!vm_delete_inspect(root,name,info,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<"VM: "<<name<<"\nFolder: "<<info.path<<"\nSize on host: "
+              <<(info.total_bytes/1073741824.0)<<" GiB\n";
+     for(auto&w:info.warnings)std::cout<<"Preserved: "<<w<<"\n";
+     if(confirm.empty()){
+       if(!::isatty(STDIN_FILENO)){
+         std::cerr<<"Error: deletion requires --confirm "<<name<<"\n";return 2;
+       }
+       std::cerr<<"Type the VM name exactly to permanently delete it: ";
+       std::getline(std::cin,confirm);
+     }
+     if(confirm!=name){
+       std::cerr<<"Error: deletion was not confirmed; nothing was deleted.\n";return 2;
+     }
+     if(daemon_up()){
+       std::string body="confirm_name="+name+"\nstop_if_running="+(stop?"true":"false")+"\n";
+       std::string resp=http_request("POST","/api/vm/delete?name="+name,body);
+       std::cout<<resp<<"\n";
+       return resp.find("\"ok\":true")!=std::string::npos?0:1;
+     }
+     if(info.running&&!stop){
+       std::cerr<<"Error: VM '"<<name<<"' is running; stop it first or pass --stop.\n";return 1;
+     }
+     if(info.running){
+       std::string out;
+       int rc=run_reims(root,{"stop",name},&out);
+       bool stopped=false;
+       for(int i=0;i<100&&!stopped;++i){
+         std::string show;run_reims(root,{"show",name},&show);
+         stopped=show.find("state         running")==std::string::npos&&
+                 show.find("state running")==std::string::npos;
+         if(!stopped)std::this_thread::sleep_for(std::chrono::seconds(1));
+       }
+       if(!stopped){
+         run_reims(root,{"stop",name,"--force"},&out);
+         for(int i=0;i<30&&!stopped;++i){
+           std::string show;run_reims(root,{"show",name},&show);
+           stopped=show.find("state         running")==std::string::npos&&
+                   show.find("state running")==std::string::npos;
+           if(!stopped)std::this_thread::sleep_for(std::chrono::seconds(1));
+         }
+       }
+       if(!stopped){
+         std::cerr<<"Error: VM '"<<name<<"' did not stop in time; it was not deleted."
+                  <<(rc&&!out.empty()?" "+out:"")<<"\n";return 1;
+       }
+     }
+     if(!vm_delete(root,name,confirm,info,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;
+     }
+     // Keep current-VM references consistent when deleting offline.
+     fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
+     std::vector<std::string> remaining;std::error_code ec;
+     for(auto&e:fs::directory_iterator(vms,ec)){
+       if(e.is_directory(ec)&&!e.is_symlink(ec))remaining.push_back(e.path().filename().string());
+     }
+     std::sort(remaining.begin(),remaining.end());
+     fs::path settings_file=fs::path(root)/"runtime"/"config"/"linux-settings.txt";
+     std::string settings_text,line,rewritten,current;
+     {std::ifstream f(settings_file);std::ostringstream ss;ss<<f.rdbuf();settings_text=ss.str();}
+     {std::istringstream is(settings_text);
+      while(std::getline(is,line))
+        if(line.rfind("current_vm=",0)==0)current=line.substr(11);}
+     bool was_current=current==name||(current.empty()&&lsm::core::resolve_vm_name()==name);
+     if(was_current){
+       std::string next=remaining.empty()?"":remaining.front();
+       bool done=false;std::istringstream is(settings_text);
+       while(std::getline(is,line)){
+         if(line.rfind("current_vm=",0)==0){rewritten+="current_vm="+next+"\n";done=true;}
+         else rewritten+=line+"\n";
+       }
+       if(!done)rewritten+="current_vm="+next+"\n";
+       fs::create_directories(settings_file.parent_path(),ec);
+       {std::ofstream f(settings_file,std::ios::trunc);f<<rewritten;}
+       if(const char* env_file=std::getenv("LSM_ENV_FILE");env_file&&*env_file){
+         std::string text,eline,out;bool edone=false;
+         {std::ifstream f(env_file);std::ostringstream ss;ss<<f.rdbuf();text=ss.str();}
+         std::istringstream eis(text);
+         while(std::getline(eis,eline)){
+           if(eline.rfind("export LSM_VM_NAME=",0)==0){out+="export LSM_VM_NAME="+next+"\n";edone=true;}
+           else out+=eline+"\n";
+         }
+         if(!edone)out+="export LSM_VM_NAME="+next+"\n";
+         std::ofstream f(env_file,std::ios::trunc);f<<out;
+       }
+       fs::remove(fs::path(root)/"runtime"/"config"/"fresh-install.state",ec);
+       if(remaining.empty()){
+         AppRegistry reg(root+"/runtime/config/apps.json");reg.load();
+         for(auto&app:reg.list())
+           remove_app_shortcuts(app.name,app.id);
+         remove_generated_app_shortcuts();
+         fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
+       }
+       std::cout<<"Current VM: "<<(next.empty()?"(none)":next)<<"\n";
+     }
+     std::cout<<"Deleted VM '"<<name<<"' ("<<(info.total_bytes/1073741824.0)
+              <<" GiB). This cannot be undone.\n";
+     return 0;
+   }
    if((sub=="inspect"||sub=="import")&&argc>=4){
      std::vector<VmImportCandidate> candidates;std::string err;
      if(!vm_import_inspect(argv[3],candidates,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
@@ -619,7 +732,7 @@ int main(int argc,char** argv){
                             "could not be mounted (rc="<<iso_rc<<"). Retry with: lsm agent-iso mount\n";
      return 0;
    }
-   std::cerr<<"usage: lsm vm inspect|import <vm-folder-or-lsm-root> ...\n";return 2;
+   std::cerr<<"usage: lsm vm inspect|import|delete ...\n";return 2;
  }
 
  if(cmd=="guest-session"){

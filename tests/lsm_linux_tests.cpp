@@ -550,6 +550,39 @@ int main(){
    std::vector<VmImportCandidate> none;
    fs::create_directories(root/"empty-dir");
    CHECK(!vm_import_inspect((root/"empty-dir").string(),none,e));
+
+   // VM deletion: exact confirmation, only the target folder, symlink
+   // targets / external disks / other VMs / shared runtime preserved.
+   {
+     fs::path other=dest_root/"runtime"/"reims-ctl"/"vms"/"other-vm";
+     make_vm(other,"other-vm",false);
+     fs::path outside=root/"outside-keep.txt";
+     {std::ofstream(outside)<<"keep";}
+     std::error_code ec;
+     fs::create_symlink(outside,dest/"outside-link",ec);
+     CHECK(!ec);
+     VmDeleteInfo dinfo;
+     CHECK(vm_delete_inspect(dest_root.string(),"alpha-copy",dinfo,e));
+     CHECK(dinfo.total_bytes>0);CHECK(!dinfo.running);
+     CHECK(!dinfo.warnings.empty());
+     CHECK(!vm_delete(dest_root.string(),"alpha-copy","wrong-name",dinfo,e));
+     CHECK(fs::exists(dest/"disk.qcow2"));
+     CHECK(vm_delete(dest_root.string(),"alpha-copy","alpha-copy",dinfo,e));
+     CHECK(!fs::exists(dest));
+     CHECK(fs::exists(other/"disk.qcow2"));
+     CHECK(fs::exists(outside));
+     CHECK(fs::exists(ext_disk));
+     CHECK(fs::is_symlink(dest_root/"cache/cargo/bin/reims-ctl"));
+     CHECK(fs::exists(dest_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"));
+     // A VM folder that is itself a symlink is refused, target intact.
+     fs::path link_vm=dest_root/"runtime"/"reims-ctl"/"vms"/"linked-vm";
+     fs::create_directory_symlink(other,link_vm,ec);
+     CHECK(!ec);
+     CHECK(!vm_delete_inspect(dest_root.string(),"linked-vm",dinfo,e));
+     CHECK(e.find("symlink")!=std::string::npos);
+     CHECK(fs::exists(other/"disk.qcow2"));
+     CHECK(!vm_delete(dest_root.string(),"../escape","../escape",dinfo,e));
+   }
  }
 
  // Guest session policy host integration (no guest contact, no password path)

@@ -19,6 +19,11 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
 // Removes the Start menu and Desktop shortcuts of an app.
 void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id);
 
+// Removes generated Mac-app .desktop shortcuts (identified by
+// X-LSM-Bundle-ID) from the applications and Desktop folders. The LSM
+// Manager shortcut is preserved. Returns how many files were removed.
+int remove_generated_app_shortcuts();
+
 bool register_windows_shell_associations(const std::string& lsm_exe_path, std::string& err);
 
 // Creates (idempotently) the "Linux Subsystem for macOS" shortcut on the

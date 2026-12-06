@@ -322,4 +322,110 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
           "). The source VM was not modified.";
  return true;
 }
+
+bool vm_delete_inspect(const std::string&root,const std::string&name,
+                       VmDeleteInfo&out,std::string&error){
+ out={};out.name=name;error.clear();
+ if(!valid_name(name)){error="Invalid VM name: "+name;out.error=error;return false;}
+ fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
+ fs::path dir=vms/name;
+ out.path=dir.string();
+ std::error_code ec;
+ auto st=fs::symlink_status(dir,ec);
+ if(ec||!fs::exists(st)){error="VM not found: "+name;out.error=error;return false;}
+ if(fs::is_symlink(st)){
+   error="Refusing to delete VM '"+name+"': its folder is a symlink ("+
+         dir.string()+"); remove the link manually if that is intended.";
+   out.error=error;return false;
+ }
+ if(!fs::is_directory(st)){error="VM path is not a folder: "+dir.string();out.error=error;return false;}
+ // The VM folder must be a direct child of the canonical VMs directory.
+ fs::path canon_vms=fs::canonical(vms,ec);
+ if(ec){error="Could not resolve the VMs folder: "+vms.string();out.error=error;return false;}
+ fs::path canon_dir=fs::canonical(dir,ec);
+ if(ec||canon_dir.parent_path()!=canon_vms||canon_dir.filename()!=name){
+   error="Refusing to delete VM '"+name+"': it is not a direct child of "+canon_vms.string()+".";
+   out.error=error;return false;
+ }
+ out.path=canon_dir.string();
+ auto t=toml(dir/"vm.toml");
+ auto disk=resolve_ref(dir,fs::path(root),get(t,"disk","disk.qcow2"));
+ auto check_ref=[&](const fs::path&ref,const char*what){
+   if(!ref.empty()&&fs::exists(ref,ec)&&!inside(ref,canon_dir))
+     out.warnings.push_back(std::string(what)+" is outside the VM folder and will be preserved: "+ref.string());
+ };
+ check_ref(disk,"System disk");
+ check_ref(resolve_ref(dir,fs::path(root),get(t,"opencore","opencore.qcow2")),"OpenCore image");
+ check_ref(resolve_ref(dir,fs::path(root),get(t,"firmware_code","OVMF_CODE.fd")),"OVMF_CODE firmware");
+ check_ref(resolve_ref(dir,fs::path(root),get(t,"firmware_vars","OVMF_VARS.fd")),"OVMF_VARS NVRAM");
+ check_ref(resolve_ref(dir,fs::path(root),get(t,"installer")),"Installer image");
+ // Allocated size inside the folder only. Directory symlinks are not
+ // followed (recursive_directory_iterator does not descend into them
+ // without follow_directory_symlink), and symlink entries count only
+ // their own lstat size, never their target's.
+ auto add_allocated=[&](const fs::path&path){
+   struct stat lst{};
+   if(::lstat(path.c_str(),&lst)!=0)return;
+   if(lst.st_blocks>0)out.total_bytes+=static_cast<uint64_t>(lst.st_blocks)*512;
+   else if(S_ISREG(lst.st_mode)||S_ISLNK(lst.st_mode))
+     out.total_bytes+=static_cast<uint64_t>(lst.st_size);
+ };
+ add_allocated(canon_dir);
+ for(auto&e:fs::recursive_directory_iterator(canon_dir,ec)){
+   add_allocated(e.path());
+   if(e.is_symlink(ec)){
+     auto target=canon(e.path());
+     if(!inside(target,canon_dir))
+       out.warnings.push_back("Symlink will be removed without touching its target: "+
+                              fs::relative(e.path(),canon_dir,ec).string()+" -> "+target.string());
+   }
+ }
+ out.running=running_source(canon_dir,disk);
+ return true;
+}
+bool vm_delete(const std::string&root,const std::string&name,
+               const std::string&confirm_name,VmDeleteInfo&out,
+               std::string&error){
+ if(confirm_name!=name){
+   error="Deletion was not confirmed: type the VM name exactly ('"+name+"') to delete it.";
+   return false;
+ }
+ if(!vm_delete_inspect(root,name,out,error))return false;
+ if(out.running){
+   error="VM '"+name+"' is running; stop it before deleting.";
+   return false;
+ }
+ fs::path dir=out.path;
+ fs::path trash=dir.parent_path()/("."+name+".deleting."+
+   std::to_string(static_cast<long long>(std::time(nullptr)))+"."+
+   std::to_string(getpid()));
+ std::error_code ec;
+ if(fs::exists(fs::symlink_status(trash,ec))){
+   error="Could not delete VM '"+name+"': temporary path already exists: "+trash.string();
+   return false;
+ }
+ fs::rename(dir,trash,ec);
+ if(ec){
+   error="Could not delete VM '"+name+"': could not move its folder aside: "+ec.message();
+   return false;
+ }
+ // remove_all removes symlink entries themselves; it does not follow
+ // them into their targets.
+ fs::remove_all(trash,ec);
+ if(ec||fs::exists(fs::symlink_status(trash,ec))){
+   std::error_code back_ec;
+   if(!fs::exists(fs::symlink_status(dir,back_ec))){
+     fs::rename(trash,dir,back_ec);
+     if(!back_ec){
+       error="Could not delete VM '"+name+"': "+ec.message()+
+             ". The VM folder was restored unchanged.";
+       return false;
+     }
+   }
+   error="Could not fully delete VM '"+name+"': "+ec.message()+
+         ". Remaining files are at "+trash.string()+"; remove that folder manually.";
+   return false;
+ }
+ return true;
+}
 } // namespace lsm::runtime
