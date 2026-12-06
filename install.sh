@@ -251,6 +251,76 @@ dep_install_command() {
   fi
 }
 
+# ---------------------------------------------------------------- source
+# $SRC_DIR is an installer-managed checkout. When it cannot be updated in
+# place (local changes, local commits, a diverged/shallow history, a
+# different remote, or a non-git tree), move it aside untouched to a
+# timestamped backup and clone fresh, instead of failing on every retry.
+BACKUP_PATH=""
+backup_source() { # $1 = reason; sets BACKUP_PATH
+  local stamp n=1
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  BACKUP_PATH="$SRC_DIR.backup-$stamp"
+  while [ -e "$BACKUP_PATH" ]; do BACKUP_PATH="$SRC_DIR.backup-$stamp-$n"; n=$((n + 1)); done
+  progress 30 "Existing source cannot be updated in place ($1)."
+  progress 30 "Moving it aside untouched to: $BACKUP_PATH"
+  mv "$SRC_DIR" "$BACKUP_PATH"
+}
+clone_source() { # clone into a temp sibling, then move into place
+  local tmp="$SRC_DIR.clone-$$"
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$SRC_DIR")"
+  if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$tmp"; then
+    mv "$tmp" "$SRC_DIR"
+  else
+    rm -rf "$tmp"
+    return 1
+  fi
+}
+fetch_source() {
+  if [ -d "$SRC_DIR/.git" ]; then
+    local remote dirty reason=""
+    remote="$(git -C "$SRC_DIR" remote get-url origin 2>/dev/null || echo "")"
+    if [ "$remote" != "$REPO_URL" ]; then
+      reason="different origin remote"
+    elif ! git -C "$SRC_DIR" fetch -q origin "$BRANCH"; then
+      reason="fetch failed"
+    else
+      dirty="$(git -C "$SRC_DIR" status --porcelain 2>/dev/null)"
+      if [ -n "$dirty" ]; then
+        reason="local changes"
+      elif git -C "$SRC_DIR" checkout -q "$BRANCH" 2>/dev/null \
+        && git -C "$SRC_DIR" merge --ff-only -q FETCH_HEAD 2>/dev/null; then
+        return 0
+      else
+        reason="local commits or diverged history"
+      fi
+    fi
+    backup_source "$reason" || return 1
+    if clone_source; then
+      progress 35 "Updated source fetched. Previous source preserved at: $BACKUP_PATH"
+      return 0
+    fi
+    log "Fresh clone failed; restoring previous source from: $BACKUP_PATH"
+    rm -rf "$SRC_DIR"
+    mv "$BACKUP_PATH" "$SRC_DIR" || log "Restore failed; previous source remains at: $BACKUP_PATH"
+    return 1
+  elif [ -e "$SRC_DIR" ]; then
+    # Non-git tree in the managed location: preserve and replace it.
+    backup_source "not a git checkout" || return 1
+    if clone_source; then
+      progress 35 "Updated source fetched. Previous source preserved at: $BACKUP_PATH"
+      return 0
+    fi
+    log "Fresh clone failed; restoring previous source from: $BACKUP_PATH"
+    rm -rf "$SRC_DIR"
+    mv "$BACKUP_PATH" "$SRC_DIR" || log "Restore failed; previous source remains at: $BACKUP_PATH"
+    return 1
+  else
+    clone_source
+  fi
+}
+
 # ---------------------------------------------------------------- steps
 run_install() {
   local missing; missing="$(missing_deps)"
@@ -280,19 +350,7 @@ run_install() {
     return 0
   fi
   progress 25 "Fetching Linux Subsystem for macOS…"
-  if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" fetch --depth 1 origin "$BRANCH" || return 1
-    git -C "$SRC_DIR" checkout -q "$BRANCH" || return 1
-    git -C "$SRC_DIR" pull --ff-only -q origin "$BRANCH" || {
-      log "Existing source at $SRC_DIR has local changes; not overwriting it."
-      log "Move it aside or set LSM_INSTALL_SRC to another folder, then re-run."
-      return 1; }
-  elif [ -f "$SRC_DIR/packaging/linux/build-user.sh" ]; then
-    log "Using existing source tree at $SRC_DIR"
-  else
-    mkdir -p "$(dirname "$SRC_DIR")"
-    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" || return 1
-  fi
+  fetch_source || return 1
   progress 45 "Building and installing into $PREFIX…"
   LSM_INSTALL_PREFIX="$PREFIX" sh "$SRC_DIR/packaging/linux/build-user.sh" || return 1
   progress 90 "Desktop entry and LSM shortcut created"
@@ -326,7 +384,9 @@ if [ "$ASSUME_YES" != 1 ] && [ "$DRY_RUN" != 1 ]; then
 fi
 log "Installing Linux Subsystem for macOS into $PREFIX"
 
+ATTEMPT=0
 while :; do
+  ATTEMPT=$((ATTEMPT + 1))
   if [ "$USE_GUI" = 1 ] && [ "$DIALOG_KIND" = qt ] && [ "$DRY_RUN" != 1 ]; then
     # Progress dialog fed through a pipe; fd 3 carries progress lines.
     rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
@@ -345,14 +405,15 @@ while :; do
       while [ ! -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc" ]; do sleep 1; done
       RC="$(cat "${TMPDIR:-/tmp}/lsm-install-dialog.rc" 2>/dev/null || echo 1)"
       rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
-      if [ "$RC" = 3 ]; then log "Retrying…"; continue; fi
+      if [ "$RC" = 3 ] && [ "$ATTEMPT" -lt 3 ]; then log "Retrying…"; continue; fi
+      if [ "$RC" = 3 ]; then log "Giving up after $ATTEMPT attempts; not retrying the same failure."; fi
       log "Installation failed. Re-run with:"
       log "  $ONE_LINER"
       exit 1
     fi
   else
     if run_install; then break; fi
-    if [ "$USE_GUI" = 1 ] && dialog_message "Installation failed. See the terminal output for the reason.
+    if [ "$ATTEMPT" -lt 3 ] && [ "$USE_GUI" = 1 ] && dialog_message "Installation failed. See the terminal output for the reason.
 
 Fix it, then choose Retry — or re-run:
 $ONE_LINER" "Retry"; then
