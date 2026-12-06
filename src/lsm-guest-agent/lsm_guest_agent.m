@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 
 #include <arpa/inet.h>
@@ -95,6 +96,8 @@ typedef struct {
 #pragma pack(pop)
 
 static NSMutableDictionary<NSNumber *, NSValue *> *g_window_bounds = nil;
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_window_pids = nil;
+static NSMutableSet<NSNumber *> *g_known_windows = nil;
 
 static uint32_t g_seq = 1;
 
@@ -179,6 +182,40 @@ static void inject_scroll(const LsmInputScrollEvent *ev) {
     CFRelease(scroll);
 }
 
+// Press a window's traffic-light button through Accessibility. Clicking
+// guessed coordinates misses on apps whose title bar insets the buttons
+// differently (measured: TextEdit +15,+15 vs Calculator +25,+25).
+static BOOL ax_press_window_button(uint64_t wid, NSRect r, CFStringRef attr) {
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    if (!pidNum) return NO;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
+    if (!app) return NO;
+    CFTypeRef winsRef = NULL;
+    BOOL done = NO;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        NSArray *wins = (__bridge NSArray *)winsRef;
+        for (id wObj in wins) {
+            AXUIElementRef win = (__bridge AXUIElementRef)wObj;
+            CFTypeRef posRef = NULL;
+            CGPoint pos = CGPointZero;
+            if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
+                AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pos);
+                CFRelease(posRef);
+            }
+            if (fabs(pos.x - r.origin.x) > 4 || fabs(pos.y - r.origin.y) > 4) continue;
+            CFTypeRef btnRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, attr, &btnRef) == kAXErrorSuccess && btnRef) {
+                done = AXUIElementPerformAction((AXUIElementRef)btnRef, kAXPressAction) == kAXErrorSuccess;
+                CFRelease(btnRef);
+            }
+            break;
+        }
+        CFRelease(winsRef);
+    }
+    CFRelease(app);
+    return done;
+}
+
 static void inject_window_action(const LsmWindowActionEvent *ev) {
     NSValue *value = g_window_bounds[@(ev->window_id)];
     if (!value) return;
@@ -187,10 +224,36 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
         CGPoint pt = CGPointMake(NSMidX(r), r.origin.y + 12);
         post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
         post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-    } else if (ev->action == 7) { // close: click the red traffic-light button
-        CGPoint pt = CGPointMake(r.origin.x + 14, r.origin.y + 14);
-        post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-        post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    } else if (ev->action == 7) { // close
+        if (!ax_press_window_button(ev->window_id, r, kAXCloseButtonAttribute)) {
+            CGPoint pt = CGPointMake(r.origin.x + 16, r.origin.y + 16);
+            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+        }
+    } else if (ev->action == 4) { // minimize
+        if (!ax_press_window_button(ev->window_id, r, kAXMinimizeButtonAttribute)) {
+            CGPoint pt = CGPointMake(r.origin.x + 36, r.origin.y + 16);
+            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+        }
+    } else if (ev->action == 5 || ev->action == 6) { // maximize/restore
+        if (!ax_press_window_button(ev->window_id, r, kAXZoomButtonAttribute)) {
+            CGPoint pt = CGPointMake(r.origin.x + 56, r.origin.y + 16);
+            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+        }
+    } else if (ev->action == 1) { // move: drag the title bar to (arg1, arg2)
+        CGPoint from = CGPointMake(NSMidX(r), r.origin.y + 12);
+        CGPoint to = CGPointMake(from.x + (ev->arg1 - r.origin.x),
+                                 from.y + (ev->arg2 - r.origin.y));
+        post_mouse(kCGEventLeftMouseDown, from, kCGMouseButtonLeft);
+        for (int i = 1; i <= 8; i++) {
+            CGPoint pt = CGPointMake(from.x + (to.x - from.x) * i / 8.0,
+                                     from.y + (to.y - from.y) * i / 8.0);
+            post_mouse(kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft);
+            usleep(12000);
+        }
+        post_mouse(kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
     } else if (ev->action == 2 && ev->arg1 >= 120 && ev->arg2 >= 80) { // resize
         CGPoint from = CGPointMake(NSMaxX(r) - 2, NSMaxY(r) - 2);
         CGPoint to = CGPointMake(r.origin.x + ev->arg1 - 2, r.origin.y + ev->arg2 - 2);
@@ -211,6 +274,12 @@ static void sync_visible_windows(int fd) {
         kCGNullWindowID
     );
     if (!list) return;
+    if (!g_known_windows) g_known_windows = [NSMutableSet set];
+    NSMutableSet<NSNumber *> *current = [NSMutableSet set];
+    // CGWindowList is front-to-back; its first normal window is the
+    // focused one. (NSWorkspace frontmostApplication is stale in this
+    // agent: it has no NSApplication run loop to track activations.)
+    BOOL focusAssigned = NO;
 
     CFIndex count = CFArrayGetCount(list);
     for (CFIndex i = 0; i < count; i++) {
@@ -230,7 +299,10 @@ static void sync_visible_windows(int fd) {
         if (rect.size.width < 16 || rect.size.height < 16) continue;
 
         if (!g_window_bounds) g_window_bounds = [NSMutableDictionary dictionary];
+        if (!g_window_pids) g_window_pids = [NSMutableDictionary dictionary];
         g_window_bounds[@(wid)] = [NSValue valueWithRect:NSRectFromCGRect(rect)];
+        g_window_pids[@(wid)] = @(pid);
+        [current addObject:@(wid)];
 
         const char *titleUtf8 = name.UTF8String ?: "";
         uint16_t titleLen = (uint16_t)strnlen(titleUtf8, 512);
@@ -245,6 +317,10 @@ static void sync_visible_windows(int fd) {
         desc.height = (int32_t)rect.size.height;
         desc.scale_factor = 1.0f;
         desc.visible = 1;
+        if (!focusAssigned) {
+            desc.focused = 1;
+            focusAssigned = YES;
+        }
         desc.title_len = titleLen;
 
         NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
@@ -300,6 +376,19 @@ static void sync_visible_windows(int fd) {
             CGImageRelease(img);
         }
     }
+    // Windows that vanished since the last sync (closed, minimized to
+    // the Dock, app quit) must be destroyed on the host, otherwise the
+    // Linux window and /api/windows entry linger forever.
+    for (NSNumber *known in [g_known_windows copy]) {
+        if (![current containsObject:known]) {
+            uint64_t wid = known.unsignedLongLongValue;
+            send_frame(fd, 2 /* Window */, 0x0101 /* WindowDestroyed */,
+                       &wid, sizeof(wid));
+            [g_window_bounds removeObjectForKey:known];
+            [g_window_pids removeObjectForKey:known];
+        }
+    }
+    [g_known_windows setSet:current];
     CFRelease(list);
 }
 

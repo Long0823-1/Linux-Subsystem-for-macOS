@@ -34,9 +34,9 @@ else
   echo "==> Building lsm-guest-agent..."
   clang -O2 -Wall -fobjc-arc "$SCRIPT_DIR/lsm_guest_agent.m" \
     -o "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent" \
-    -framework Foundation -framework AppKit -framework CoreGraphics
+    -framework Foundation -framework AppKit -framework ApplicationServices -framework CoreGraphics
 fi
-chmod +x "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+chmod 755 "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
 
 if [ -f "$SCRIPT_DIR/Info.plist" ]; then
   cp "$SCRIPT_DIR/Info.plist" "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
@@ -61,6 +61,13 @@ if [ -f "$SCRIPT_DIR/lsm.png" ]; then
   cp "$SCRIPT_DIR/lsm.png" \
     "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"
 fi
+# Payload files can arrive mode 600 (offline provisioning payload). The
+# bundle must stay world-readable after the root-owned copy, or the
+# user-run TCC grant script cannot verify the signature
+# (bundle-signature-invalid) and Screen Recording is never granted.
+chmod 644 "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
+[ -f "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png" ] && \
+  chmod 644 "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"
 
 # Signing policy: ad-hoc, but with an identifier-only designated
 # requirement when codesign accepts it. The default ad-hoc requirement is
@@ -70,11 +77,12 @@ fi
 # refuses it, fall back to the default requirement; the host then re-grants
 # automatically after an update (temporary csr-active-config=0x02 boot).
 SIGNING=adhoc-cdhash
+# NB: codesign -r takes a file path; the inline form needs -r=...
 if "$CODESIGN" --force --deep --sign - --identifier "$IDENTIFIER" \
-     -r "designated => identifier \"$IDENTIFIER\"" \
+     "-r=designated => identifier \"$IDENTIFIER\"" \
      "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1; then
   REQ=$("$CODESIGN" -d -r- "$STAGE/lsm-guest-agent.app" 2>/dev/null \
-        | sed -n 's/^designated => //p' | head -1)
+        | sed -n 's/^#* *designated => //p' | head -1)
   case "$REQ" in
     *"identifier \"$IDENTIFIER\""*)
       case "$REQ" in *cdhash*) ;; *) SIGNING=stable-identifier ;; esac ;;
@@ -84,7 +92,7 @@ if [ "$SIGNING" != stable-identifier ]; then
   "$CODESIGN" --force --deep --sign - --identifier "$IDENTIFIER" \
     "$STAGE/lsm-guest-agent.app"
   REQ=$("$CODESIGN" -d -r- "$STAGE/lsm-guest-agent.app" 2>/dev/null \
-        | sed -n 's/^designated => //p' | head -1)
+        | sed -n 's/^#* *designated => //p' | head -1)
 fi
 "$CODESIGN" --verify --deep --strict "$STAGE/lsm-guest-agent.app"
 echo "==> Agent identity: $IDENTIFIER signing=$SIGNING requirement=$REQ"
@@ -93,6 +101,7 @@ echo "==> Installing $BUNDLE (sudo prompt follows)..."
 run_root mkdir -p "$(dirname "$BUNDLE")" "$(dirname "$BIN_LINK")"
 run_root rm -rf "$BUNDLE"
 run_root cp -R "$STAGE/lsm-guest-agent.app" "$BUNDLE"
+run_root chmod -R a+rX "$BUNDLE"
 run_root chmod 755 "$BUNDLE/Contents/MacOS/lsm-guest-agent"
 # Replace any bare binary from an older install with a symlink into the
 # bundle, so every launch path resolves to the same TCC identity.

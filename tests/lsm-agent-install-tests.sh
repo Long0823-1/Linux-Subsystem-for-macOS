@@ -26,8 +26,8 @@ last=""
 for a in "$@"; do last=$a; done
 case "$*" in
   *--verify*) exit 0 ;;
-  *"-d -r-"*) echo "designated => $(cat "$last/.mock-req")" ;;
-  *"-r designated"*)
+  *"-d -r-"*) echo "# designated => $(cat "$last/.mock-req")" ;;
+  *"-r=designated"*)
     [ "${MOCK_STABLE:-1}" = 1 ] || exit 1
     printf 'identifier "com.lsm.guestagent"' > "$last/.mock-req" ;;
   *--sign*) printf 'identifier "com.lsm.guestagent" and cdhash H"beef"' > "$last/.mock-req" ;;

@@ -192,6 +192,22 @@ existing outputs are never overwritten. Daemon:
 `GET /api/disk/inspect?path=...`, `POST /api/disk/import` (key=value
 lines: `path`, `name`, `mode`, `dest`).
 
+A root-patched Hackintosh system (e.g. OCLP legacy Wi-Fi) may panic on
+first boot in LSM's OpenCore: `kernelmanagerd` with "System KC UUID ...
+linked against ..., but ... is loaded" (`validateKCUUIDFromPrelinkInfo`),
+then, once that is bypassed, `applekeystored` exiting over a
+code-signature-invalid `IO80211` framework. Verified on Arch hardware
+with a 302 GB APFS partition image: the imported copy reached the macOS
+login window after setting, in the import VM's `opencore.qcow2` only,
+`csr-active-config=0xFFF` and boot-arg `amfi=0x80` (the source image and
+existing VMs were not modified). Deleting
+`/Library/KernelCollections/AuxiliaryKernelExtensions.kc` alone did not
+fix it; it regenerated identically. These settings weaken SIP/AMFI, so
+apply them only to imported systems that need them. Reaching the login
+window does not install the guest agent: that still needs one logged-in
+session (ISO `install.command` or SSH), auto-login needs the account
+password, and neither is bypassed.
+
 ## Display modes
 
 Like Parallels' Coherence vs full-screen desktop:

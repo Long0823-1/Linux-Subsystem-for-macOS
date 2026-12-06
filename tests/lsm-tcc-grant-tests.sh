@@ -16,9 +16,9 @@ case "$*" in
   *--verify*) exit 0 ;;
   *"-d -r-"*)
     if [ "${MOCK_IDENTITY:-ok}" = mismatch ]; then
-      echo 'designated => identifier "com.example.other" and cdhash H"00"'
+      echo '# designated => identifier "com.example.other" and cdhash H"00"'
     else
-      echo 'designated => identifier "com.lsm.guestagent" and cdhash H"abcd"'
+      echo '# designated => identifier "com.lsm.guestagent" and cdhash H"abcd"'
     fi ;;
   *) exit 1 ;;
 esac
@@ -47,8 +47,10 @@ DB="$TMP/TCC.db"
 sqlite3 "$DB" "CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER,
   auth_value INTEGER, auth_reason INTEGER, auth_version INTEGER, csreq BLOB,
   flags INTEGER, last_modified INTEGER,
-  UNIQUE(service, client, client_type));
-  INSERT INTO access VALUES ('kTCCServiceScreenCapture','com.lsm.guestagent',0,0,4,1,X'FF',0,1);"
+  indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED',
+  PRIMARY KEY (service, client, client_type, indirect_object_identifier));
+  INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
+  VALUES ('kTCCServiceScreenCapture','com.lsm.guestagent',0,0,4,1,X'FF',0,1);"
 
 run_grant() {
   LSM_TCC_BUNDLE="$TMP/bundle.app" LSM_TCC_DB="$DB" LSM_TCC_SUDO= \
@@ -59,19 +61,21 @@ run_grant() {
 
 out=$(run_grant)
 echo "$out" | grep -q 'screen_recording_grant=granted' || fail "grant output: $out"
-[ "$(sqlite3 "$DB" "SELECT auth_value FROM access WHERE client='com.lsm.guestagent' AND client_type=0;")" = 2 ] \
+[ "$(sqlite3 "$DB" "SELECT auth_value FROM access WHERE service='kTCCServiceScreenCapture' AND client='com.lsm.guestagent' AND client_type=0;")" = 2 ] \
   || fail "bundle-id row not granted"
-[ "$(sqlite3 "$DB" "SELECT hex(csreq) FROM access WHERE client='com.lsm.guestagent' AND client_type=0;")" = 01020304 ] \
+[ "$(sqlite3 "$DB" "SELECT hex(csreq) FROM access WHERE service='kTCCServiceScreenCapture' AND client='com.lsm.guestagent' AND client_type=0;")" = 01020304 ] \
   || fail "csreq blob not stored"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2;")" = 3 ] \
   || fail "expected bundle-id + bundle-path + symlink-path rows"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM access WHERE service='kTCCServiceAccessibility' AND auth_value=2;")" = 3 ] \
+  || fail "expected accessibility rows for input injection"
 [ -f "$TMP/backup/TCC.db.pre-lsm-grant" ] || fail "pre-grant TCC backup missing"
 grep -q 'kickstart' "$MOCK_LOG" || fail "agent not restarted after grant"
 
 # Idempotent re-run (update path) keeps exactly the same rows.
 out=$(run_grant)
 echo "$out" | grep -q 'screen_recording_grant=granted' || fail "re-grant output: $out"
-[ "$(sqlite3 "$DB" "SELECT count(*) FROM access;")" = 3 ] || fail "re-grant duplicated rows"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM access;")" = 9 ] || fail "re-grant duplicated rows"
 
 # Missing TCC.db (offline stage): needs_user, exit 3, nothing created.
 DB="$TMP/missing/TCC.db"

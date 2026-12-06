@@ -66,7 +66,7 @@ if ! "$CODESIGN" --verify --deep --strict "$BUNDLE" >/dev/null 2>&1; then
   echo "screen_recording_grant=failed reason=bundle-signature-invalid"
   exit 4
 fi
-REQ=$("$CODESIGN" -d -r- "$BUNDLE" 2>/dev/null | sed -n 's/^designated => //p' | head -1)
+REQ=$("$CODESIGN" -d -r- "$BUNDLE" 2>/dev/null | sed -n 's/^#* *designated => //p' | head -1)
 [ -n "$REQ" ] || { echo "screen_recording_grant=failed reason=no-designated-requirement"; exit 4; }
 case "$REQ" in
   *"identifier \"$IDENTIFIER\""*) ;;
@@ -76,7 +76,8 @@ esac
 # Omitting csreq (the old offline path) makes the row not match the agent.
 CSREQ_FILE=$(mktemp "${TMPDIR:-/tmp}/lsm-csreq.XXXXXX") || exit 4
 trap 'rm -f "$CSREQ_FILE"' EXIT INT TERM
-if ! "$CSREQ" -r "$REQ" -b "$CSREQ_FILE" >/dev/null 2>&1 || [ ! -s "$CSREQ_FILE" ]; then
+# NB: csreq -r takes a file path; the inline form needs -r=...
+if ! "$CSREQ" "-r=$REQ" -b "$CSREQ_FILE" >/dev/null 2>&1 || [ ! -s "$CSREQ_FILE" ]; then
   echo "screen_recording_grant=failed reason=csreq-compile-failed requirement=$REQ"
   exit 4
 fi
@@ -111,14 +112,19 @@ NOW=$(date +%s)
 # launchd/symlink launches resolve to (client_type 1). All rows carry the
 # same csreq, so they only ever match this exact designated requirement.
 SQL="BEGIN IMMEDIATE;"
+# ScreenCapture for rootless frames; Accessibility for CGEvent input
+# injection (without it macOS shows an Accessibility prompt and host
+# keyboard/mouse never reach the guest app).
+for service in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServicePostEvent; do
 for client in "$IDENTIFIER|0" \
               "$BUNDLE/Contents/MacOS/lsm-guest-agent|1" \
               "/usr/local/bin/lsm-guest-agent|1"; do
   c=${client%|*}; t=${client#*|}
   SQL="$SQL INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
-    VALUES ('kTCCServiceScreenCapture','$c',$t,2,4,1,X'$CSREQ_HEX',0,$NOW)
-    ON CONFLICT(service,client,client_type) DO UPDATE SET
+    VALUES ('$service','$c',$t,2,4,1,X'$CSREQ_HEX',0,$NOW)
+    ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
       auth_value=2,auth_reason=4,auth_version=1,csreq=excluded.csreq,flags=0,last_modified=$NOW;"
+done
 done
 SQL="$SQL COMMIT;"
 if ! run_root "$SQLITE3" "$TCC_DB" "$SQL" >/dev/null 2>&1; then
