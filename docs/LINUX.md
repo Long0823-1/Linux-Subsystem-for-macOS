@@ -192,3 +192,53 @@ New installs are driven unattended up to the Setup Assistant
 (Japanese), Disk Utility erase of the new VM disk, and the
 installer. From that screen on, initial setup is done by the
 user; WSM does not automate it.
+
+## Guest integration after Setup Assistant
+
+Once the macOS desktop is reached, one interactive pass connects the guest.
+Passwords are prompted for inside macOS only; WSM never stores them in
+plaintext, argv, the daemon API, settings, or logs.
+
+1. In macOS: System Settings > General > Sharing > turn on **Remote Login**
+   for the account that should auto-login.
+2. On Linux, point WSM at the forwarded SSH port and run the three steps:
+
+```sh
+export WSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
+export WSM_GUEST_USER=<macos-user>
+wsm guest-agent install     # builds/registers wsm-guest-agent (sudo prompt in guest)
+wsm guest-session enable    # auto-login + no sleep/display-off/screen-lock
+wsm apps-sync               # discover /Applications, create Linux .desktop shortcuts
+wsm guest-session verify    # logged-in Finder session check
+```
+
+`guest-session enable` fails explicitly while FileVault is on (automatic
+login is impossible then), refuses to replace another account's auto-login
+without `--replace-existing`, captures prior non-secret settings, and
+`wsm guest-session disable` restores them. Rootless window capture may also
+need Screen Recording permission for `wsm-guest-agent` in
+System Settings > Privacy & Security.
+
+Linux shortcuts run `wsmlaunch <bundle-id>`: the daemon wakes the VM
+(QMP `cont`/`system_wakeup`, loopback SSH/agent host forwards), verifies a
+logged-in Finder session (guest bridge or `verify-session` over SSH), and
+only then launches the app. If macOS is still at Setup Assistant or the
+login window, launch fails with that reason instead of opening blindly.
+
+## SMBIOS in the OpenCore ESP
+
+`opencore.qcow2`'s ESP `EFI/OC/config.plist` can be read and edited
+directly (qemu-img + mtools on a converted copy):
+
+```sh
+wsm smbios esp-show   ~/.local/share/wsm/runtime/reims-ctl/vms/wsm-default/opencore.qcow2
+wsm smbios esp-apply  <opencore.qcow2> --model iMac20,1 [--seed N]
+wsm smbios esp-restore <opencore.qcow2> <backup.qcow2>
+```
+
+Identifiers are redacted by default (`--show-identifiers` opts in).
+Apply/restore take a whole-image timestamped backup, re-read-verify the new
+image before replacing the original, and refuse while the VM is running
+unless `--allow-running-replace` is given (then it applies at next start).
+Daemon: `GET /api/smbios/esp-show`, `POST /api/smbios/esp-apply`
+(requires `confirm=apply`).

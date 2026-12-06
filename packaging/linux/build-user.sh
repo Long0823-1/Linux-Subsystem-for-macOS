@@ -5,7 +5,7 @@ set -eu
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 PREFIX=${WSM_INSTALL_PREFIX:-"$HOME/.local"}
 BUILD_DIR=${1:-"$SRC_DIR/build-linux"}
-mkdir -p "$BUILD_DIR/bin" "$PREFIX/bin" "$PREFIX/share/wsm/manager"
+mkdir -p "$BUILD_DIR/bin" "$PREFIX/bin" "$PREFIX/share/wsm/manager" "$PREFIX/share/wsm/guest" "$PREFIX/share/wsm/guest-agent"
 
 if command -v cmake >/dev/null 2>&1; then
   if command -v ninja >/dev/null 2>&1; then GEN="-G Ninja"; else GEN=""; fi
@@ -30,6 +30,8 @@ else
     $SRC_DIR/src/wsm-runtime/src/provisioner_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/smbios.cpp \
     $SRC_DIR/src/wsm-runtime/src/disk_import.cpp \
+    $SRC_DIR/src/wsm-runtime/src/guest_session_policy_linux.cpp \
+    $SRC_DIR/src/wsm-runtime/src/guest_app_sync_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/webdav_server_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/updater_linux.cpp"
   # shellcheck disable=SC2086
@@ -44,6 +46,11 @@ else
   cp -R "$SRC_DIR/src/wsm-manager/." "$PREFIX/share/wsm/manager/"
   cp "$SRC_DIR/packaging/linux/wsm.desktop" "$SRC_DIR/packaging/linux/wsmd.service" "$PREFIX/share/wsm/"
   cp "$SRC_DIR/packaging/linux/install-user.sh" "$PREFIX/share/wsm/"
+  cp "$SRC_DIR/src/wsm-guest/agent/wsm-session-policy.sh" "$PREFIX/share/wsm/guest/"
+  chmod +x "$PREFIX/share/wsm/guest/wsm-session-policy.sh"
+  cp "$SRC_DIR/src/wsm-guest-agent/wsm_guest_agent.m" "$SRC_DIR/src/wsm-guest-agent/com.wsm.guestagent.plist" "$SRC_DIR/src/wsm-guest/agent/wsm-session-policy.sh" "$PREFIX/share/wsm/guest-agent/"
+  cp "$SRC_DIR/src/wsm-guest-agent/install-in-guest-linux.sh" "$PREFIX/share/wsm/guest-agent/"
+  chmod +x "$PREFIX/share/wsm/guest-agent/install-in-guest-linux.sh"
 fi
 
 mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps" "$HOME/.config/systemd/user"

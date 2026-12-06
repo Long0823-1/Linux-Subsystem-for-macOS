@@ -7,6 +7,8 @@
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/disk_import.hpp"
+#include "wsm/guest_session_policy.hpp"
+#include "wsm/guest_app_sync.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/version.hpp"
 #include "wsm/vm_manager.hpp"
@@ -64,6 +66,7 @@ void usage(){
   <<"  wsm vm-cmd              Print the configured QEMU/KVM command\n"
   <<"  wsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
   <<"  wsm apps                List registered macOS applications\n"
+  <<"  wsm apps-sync           Discover guest macOS apps over SSH and create Linux .desktop shortcuts\n"
   <<"  wsm import <path>       Import a macOS .app/.dmg/.pkg and create a .desktop entry\n"
   <<"  wsm open <path>         Handle a .dmg/.pkg/.app from the file manager\n"
   <<"  wsm launch <bundle_id>  Start WSM runtime and launch a registered macOS app\n"
@@ -82,10 +85,19 @@ void usage(){
   <<"  wsm smbios show <config.plist>\n"
   <<"  wsm smbios set <config.plist> [--product X] [--serial X] [--mlb X] [--uuid X] [--rom HEX] [--board-product X]\n"
   <<"  wsm smbios apply <config.plist> --model iMac20,1 [--seed N]  Generate + apply (backup kept)\n"
+  <<"  wsm smbios esp-show <opencore.qcow2> [--show-identifiers]  Read EFI/OC/config.plist in ESP (redacted by default)\n"
+  <<"  wsm smbios esp-apply <opencore.qcow2> --model iMac20,1 [--seed N] [--allow-running-replace]  Backup + verify + replace\n"
+  <<"  wsm smbios esp-restore <opencore.qcow2> <backup.qcow2> [--allow-running-replace]\n"
   <<"  wsm disk inspect <image>  Detect format/partition table/filesystem\n"
   <<"  wsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR]\n"
   <<"  wsm disk resize <image> <size-gib> [--allow-shrink]\n"
-  <<"  wsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n";
+  <<"  wsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
+  <<"  wsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
+  <<"  wsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
+  <<"  wsm guest-session enable [--user USER] [--replace-existing]  Interactive in macOS; password never leaves the guest prompt\n"
+  <<"  wsm guest-session disable [--user USER]  Restore settings captured before enable\n"
+  <<"  wsm guest-session verify [--user USER]  Check a logged-in Finder session over SSH\n"
+  <<"  wsm guest-agent install  Copy + build + register the macOS guest agent over SSH (interactive sudo in guest)\n";
 }
 int manager(bool setup){
  if(!ensure_daemon()){std::cerr<<"wsmd could not be started\n";return 1;}
@@ -129,6 +141,13 @@ int main(int argc,char** argv){
             <<"\nExecutable: "<<info.executable_path<<"\n";return 0;
  }
  if(cmd=="apps"){wsm::runtime::AppRegistry reg;reg.load();std::cout<<reg.to_json();return 0;}
+ if(cmd=="apps-sync"){
+   wsm::runtime::AppRegistry reg;int synced=0;std::string err;
+   if(!wsm::runtime::sync_guest_apps(reg,2222,synced,err)){
+     std::cerr<<"Error: "<<err<<"\n";return 1;}
+   std::cout<<"Synced "<<synced<<" macOS apps; Linux .desktop shortcuts created.\n";
+   std::cout<<reg.to_json();return 0;
+ }
  if((cmd=="import"||cmd=="open")&&argc>=3){
    wsm::runtime::AppRegistry reg;reg.load();wsm::runtime::AppBundleInfo info;std::string err;
    if(!reg.register_app(argv[2],info,err)){std::cerr<<"Import failed: "<<err<<"\n";return 1;}
@@ -254,7 +273,51 @@ int main(int argc,char** argv){
      smbios_read_config(argv[3],back,err);
      std::cout<<smbios_to_json(back)<<"\nBackup: "<<backup<<"\n";return 0;
    }
-   std::cerr<<"usage: wsm smbios models|generate|show|set|apply ...\n";return 2;
+   if(sub=="esp-show"&&argc>=4){
+     SmbiosIdentity id;std::string err;
+     if(!smbios_read_opencore_qcow2(argv[3],id,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;}
+     bool show=false;
+     for(int i=4;i<argc;++i)if(std::string(argv[i])=="--show-identifiers")show=true;
+     std::cout<<(show?smbios_to_json(id):smbios_redacted_json(id))<<"\n";return 0;
+   }
+   if(sub=="esp-apply"&&argc>=4){
+     SmbiosIdentity id;std::string err;
+     std::string model=opt("--model");
+     if(!model.empty()){
+       std::string seed_s=opt("--seed");
+       if(!smbios_generate(model,seed_s.empty()?0:std::stoull(seed_s),id,err)){
+         std::cerr<<"Error: "<<err<<"\n";return 1;}
+     }
+     auto over=[&](const char* name,std::string& dst){
+       std::string v=opt(name);if(!v.empty())dst=v;};
+     over("--product",id.system_product_name);
+     over("--serial",id.system_serial_number);
+     over("--mlb",id.mlb);
+     over("--uuid",id.system_uuid);
+     over("--rom",id.rom);
+     over("--board-product",id.board_product);
+     bool allow=false;
+     for(int i=4;i<argc;++i)if(std::string(argv[i])=="--allow-running-replace")allow=true;
+     std::string backup;
+     if(!smbios_apply_opencore_qcow2(argv[3],id,backup,err,allow)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;}
+     SmbiosIdentity back;
+     if(!smbios_read_opencore_qcow2(argv[3],back,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<smbios_redacted_json(back)<<"\nBackup: "<<backup
+              <<"\nRestore: wsm smbios esp-restore "<<argv[3]<<" "<<backup<<"\n";
+     return 0;
+   }
+   if(sub=="esp-restore"&&argc>=5){
+     bool allow=false;
+     for(int i=5;i<argc;++i)if(std::string(argv[i])=="--allow-running-replace")allow=true;
+     std::string pre,err;
+     if(!smbios_restore_opencore_qcow2(argv[3],argv[4],pre,err,allow)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;}
+     std::cout<<"Restored. Pre-restore backup: "<<pre<<"\n";return 0;
+   }
+   std::cerr<<"usage: wsm smbios models|generate|show|set|apply|esp-show|esp-apply|esp-restore ...\n";return 2;
  }
 
  if(cmd=="disk"){
@@ -296,6 +359,119 @@ int main(int argc,char** argv){
      std::cout<<"Resized to "<<gib<<" GiB. "<<note<<"\n";return 0;
    }
    std::cerr<<"usage: wsm disk inspect|import|resize <image> ...\n";return 2;
+ }
+
+ if(cmd=="guest-session"){
+   using namespace wsm::runtime;
+   std::string sub=argc>=3?argv[2]:"status";
+   std::string user;bool replace=false;
+   for(int i=3;i<argc;++i){
+     std::string a=argv[i];
+     if(a=="--user"&&i+1<argc)user=argv[++i];
+     else if(a=="--replace-existing")replace=true;
+     else {std::cerr<<"Error: unknown guest-session argument: "<<a<<"\n";return 2;}
+   }
+   if(!user.empty()&&!valid_guest_session_user(user)){
+     std::cerr<<"Error: invalid macOS user name: "<<user<<"\n";return 2;}
+   std::string root=wsm::core::resolve_wsm_root();
+   auto st=guest_session_host_status(root,2222);
+   if(sub=="script"){
+     if(!st.script_present){std::cerr<<"Error: wsm-session-policy.sh was not found; reinstall WSM.\n";return 1;}
+     std::cout<<st.script_path<<"\n";return 0;
+   }
+   if(sub=="status"){
+     std::cout<<guest_session_status_json(st,false,0,"host-only")<<"\n";
+     std::cout<<"Guest not contacted. After macOS setup, run: wsm guest-session enable"
+              <<(user.empty()?"":" --user "+user)<<"\n";
+     return st.script_present?0:1;
+   }
+   if(sub!="install-script"&&sub!="enable"&&sub!="disable"&&sub!="verify"&&sub!="remote-status"){
+     std::cerr<<"usage: wsm guest-session status|script|install-script|enable|disable|verify|remote-status [--user USER] [--replace-existing]\n";return 2;}
+   if(!st.script_present){std::cerr<<"Error: wsm-session-policy.sh was not found; reinstall WSM.\n";return 1;}
+   if(!st.ssh_target_configured){
+     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Finish macOS setup, enable SSH/Remote Login in the guest, "
+                "set WSM_GUEST_SSH_TARGET=user@127.0.0.1 (and WSM_GUEST_SSH_KEY if needed), then retry. "
+                "Alternatively copy "<<st.script_path<<" into macOS and run it there: "
+                "sh wsm-session-policy.sh enable. The password is prompted for inside macOS only.\n";
+     return 1;
+   }
+   {
+     // Add loopback SSH/agent forwards to an already-running reims VM.
+     wsm::core::QmpUnixClient qmp;std::string resp;
+     auto hostfwd=[&](int host_port,int guest_port){
+       qmp.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+         +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}",resp,1500);
+     };
+     hostfwd(2222,22);hostfwd(4445,4445);
+   }
+   auto install_script=[&]{
+     int rc=spawn_wait(guest_session_mkdir_argv(st));
+     if(rc!=0)return rc;
+     return spawn_wait(guest_session_scp_argv(st));
+   };
+   if(sub=="install-script"){
+     int rc=install_script();
+     if(rc==0)std::cout<<"Installed "<<st.remote_script_path<<" in macOS.\n";
+     return rc;
+   }
+   // Always refresh the guest copy first so enable/disable/verify use this build.
+   int rc=install_script();
+   if(rc!=0){std::cerr<<"Error: could not copy the session-policy script into macOS over SSH.\n";return rc;}
+   std::string remote_cmd=sub=="verify"?"verify-session":sub=="remote-status"?"status":sub;
+   bool interactive=(sub=="enable"||sub=="disable");
+   return spawn_wait(guest_session_ssh_argv(st,remote_cmd,user,replace,interactive));
+ }
+
+ if(cmd=="guest-agent"){
+   std::string sub=argc>=3?argv[2]:"";
+   if(sub!="install"){
+     std::cerr<<"usage: wsm guest-agent install\n";return 2;}
+   const char* target=std::getenv("WSM_GUEST_SSH_TARGET");
+   if(!target||!*target){
+     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Finish macOS setup, enable Remote Login, "
+                "set WSM_GUEST_SSH_TARGET=user@127.0.0.1, then retry.\n";return 1;}
+   std::string root=wsm::core::resolve_wsm_root();
+   std::vector<fs::path> cand={
+     exe_dir()/".."/"share"/"wsm"/"guest-agent",
+     fs::path(root)/"share"/"wsm"/"guest-agent",
+     fs::path(root)/"src"/"wsm-guest-agent",
+     exe_dir()/".."/".."/"src"/"wsm-guest-agent",
+     fs::current_path()/"src"/"wsm-guest-agent"};
+   if(const char*home=std::getenv("HOME");home&&*home)
+     cand.push_back(fs::path(home)/".local"/"share"/"wsm"/"guest-agent");
+   fs::path dir;
+   for(auto&c:cand){std::error_code ec;auto n=fs::weakly_canonical(c,ec);
+     if(fs::exists(n/"install-in-guest-linux.sh")){dir=n;break;}}
+   if(dir.empty()){std::cerr<<"Error: guest-agent files not found; reinstall WSM.\n";return 1;}
+   {
+     wsm::core::QmpUnixClient qmp;std::string resp;
+     auto hostfwd=[&](int hp,int gp){
+       qmp.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+         +std::to_string(hp)+"-:"+std::to_string(gp)+"\"}}",resp,1500);};
+     hostfwd(2222,22);hostfwd(4445,4445);
+   }
+   std::vector<std::string> ssh={"ssh","-o","BatchMode=yes","-o","ConnectTimeout=5","-p","2222"};
+   std::vector<std::string> scp={"scp","-r","-o","BatchMode=yes","-o","ConnectTimeout=5","-P","2222"};
+   if(const char*key=std::getenv("WSM_GUEST_SSH_KEY");key&&*key){
+     ssh.push_back("-i");ssh.push_back(key);scp.push_back("-i");scp.push_back(key);}
+   auto mkdir=ssh;mkdir.push_back(target);mkdir.push_back("mkdir -p ~/.local/share/wsm/guest-agent");
+   int rc=spawn_wait(mkdir);if(rc!=0)return rc;
+   // Copy individual files so the session-policy script rides along.
+   for(const char* f:{"wsm_guest_agent.m","com.wsm.guestagent.plist","install-in-guest-linux.sh","wsm-session-policy.sh"}){
+     fs::path src=dir/f;
+     if(!fs::exists(src)&&std::string(f)=="wsm-session-policy.sh")
+       src=dir/".."/"wsm-guest"/"agent"/f;
+     if(!fs::exists(src))continue;
+     auto cp=scp;cp.push_back(src.string());
+     cp.push_back(std::string(target)+":.local/share/wsm/guest-agent/");
+     rc=spawn_wait(cp);if(rc!=0)return rc;
+   }
+   std::vector<std::string> run={"ssh","-tt","-o","ConnectTimeout=5","-p","2222"};
+   if(const char*key=std::getenv("WSM_GUEST_SSH_KEY");key&&*key){
+     run.push_back("-i");run.push_back(key);}
+   run.push_back(target);
+   run.push_back("sh ~/.local/share/wsm/guest-agent/install-in-guest-linux.sh");
+   return spawn_wait(run);
  }
 
  if(cmd=="display-mode"){

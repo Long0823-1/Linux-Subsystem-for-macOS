@@ -32,4 +32,11 @@ if(UNIX AND NOT APPLE)
     install(FILES packaging/linux/wsm.desktop packaging/linux/wsmd.service
             DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm)
     install(PROGRAMS packaging/linux/install-user.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm)
+    install(PROGRAMS src/wsm-guest/agent/wsm-session-policy.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest)
+    install(FILES src/wsm-guest-agent/wsm_guest_agent.m
+                  src/wsm-guest-agent/com.wsm.guestagent.plist
+                  src/wsm-guest/agent/wsm-session-policy.sh
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest-agent)
+    install(PROGRAMS src/wsm-guest-agent/install-in-guest-linux.sh
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/wsm/guest-agent)
 endif()

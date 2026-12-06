@@ -8,6 +8,9 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <cstring>
+#include <unistd.h>
+#include <sys/wait.h>
 
 namespace fs = std::filesystem;
 namespace wsm::runtime {
@@ -482,8 +485,8 @@ bool smbios_apply_config(const std::string& config_path,
   auto check = [&](const std::string& want, const std::string& got,
                    const char* key) {
     if (!want.empty() && want != got) {
-      error = std::string("verify failed for ") + key + ": wrote " + want +
-              ", read " + got;
+      error = std::string("verify failed for ") + key +
+              " (values not printed)";
       return false;
     }
     return true;
@@ -497,5 +500,229 @@ bool smbios_apply_config(const std::string& config_path,
          check(norm.rom, back.rom, "ROM") &&
          check(norm.board_product, back.board_product, "BoardProduct");
 }
+
+std::string smbios_redacted_json(const SmbiosIdentity& id) {
+  auto present = [](const std::string& v) { return v.empty() ? "false" : "true"; };
+  return "{\"system_product_name\":\"" + id.system_product_name +
+         "\",\"system_serial_number_present\":" + present(id.system_serial_number) +
+         ",\"mlb_present\":" + present(id.mlb) +
+         ",\"system_uuid_present\":" + present(id.system_uuid) +
+         ",\"rom_present\":" + present(id.rom) +
+         ",\"board_product_present\":" + present(id.board_product) +
+         ",\"identifiers_redacted\":true}";
+}
+
+namespace {
+int run_tool(const std::vector<std::string>& argv, std::string* out = nullptr) {
+  int pipefd[2] = {-1, -1};
+  if (out && ::pipe(pipefd) != 0) return 127;
+  pid_t pid = ::fork();
+  if (pid < 0) return 127;
+  if (pid == 0) {
+    if (out) {
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::dup2(pipefd[1], STDERR_FILENO);
+      ::close(pipefd[0]); ::close(pipefd[1]);
+    }
+    std::vector<char*> a;
+    for (auto& v : argv) a.push_back(const_cast<char*>(v.c_str()));
+    a.push_back(nullptr);
+    ::execvp(a[0], a.data());
+    ::_exit(127);
+  }
+  if (out) {
+    ::close(pipefd[1]);
+    char buf[4096]; ssize_t n; out->clear();
+    while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
+      out->append(buf, static_cast<size_t>(n));
+    ::close(pipefd[0]);
+  }
+  int st = 0; ::waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+struct TempDir {
+  fs::path path;
+  TempDir() {
+    std::string tmpl = (fs::temp_directory_path() / "wsm-opencore-XXXXXX").string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back('\0');
+    if (char* made = ::mkdtemp(buf.data())) path = made;
+  }
+  ~TempDir() { std::error_code ec; if (!path.empty()) fs::remove_all(path, ec); }
+};
+uint64_t le64(const uint8_t* p) {
+  uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v;
+}
+uint32_t le32(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+// Byte offset of the EFI System Partition in a GPT raw image, or 0.
+uint64_t esp_offset(const fs::path& raw) {
+  std::ifstream f(raw, std::ios::binary);
+  std::vector<uint8_t> hdr(512);
+  f.seekg(512);
+  if (!f.read(reinterpret_cast<char*>(hdr.data()), 512)) return 0;
+  if (std::memcmp(hdr.data(), "EFI PART", 8) != 0) return 0;
+  uint64_t entries_lba = le64(hdr.data() + 72);
+  uint32_t count = le32(hdr.data() + 80);
+  uint32_t entry_size = le32(hdr.data() + 84);
+  if (!entries_lba || !count || entry_size < 56 || entry_size > 4096) return 0;
+  // ESP type GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B, stored mixed-endian.
+  static const uint8_t kEspGuid[16] = {0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,
+                                       0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B};
+  for (uint32_t i = 0; i < count; ++i) {
+    std::vector<uint8_t> entry(entry_size);
+    f.seekg(static_cast<std::streamoff>(entries_lba * 512 + i * entry_size));
+    if (!f.read(reinterpret_cast<char*>(entry.data()), entry_size)) return 0;
+    if (std::memcmp(entry.data(), kEspGuid, 16) == 0)
+      return le64(entry.data() + 32) * 512;
+  }
+  return 0;
+}
+bool extract_config(const std::string& qcow2, const TempDir& tmp,
+                    fs::path& raw_out, uint64_t& offset_out,
+                    fs::path& config_out, std::string& error) {
+  if (!fs::is_regular_file(qcow2)) { error = "OpenCore image not found: " + qcow2; return false; }
+  std::string out;
+  if (run_tool({"qemu-img", "info", "--force-share", "--output=json", qcow2}, &out) != 0 ||
+      out.find("\"format\": \"qcow2\"") == std::string::npos) {
+    error = "not a qcow2 image (or qemu-img unavailable): " + qcow2; return false;
+  }
+  raw_out = tmp.path / "opencore.raw";
+  if (run_tool({"qemu-img", "convert", "--force-share", "-O", "raw", qcow2, raw_out.string()}, &out) != 0) {
+    error = "qemu-img convert to raw failed: " + out; return false;
+  }
+  offset_out = esp_offset(raw_out);
+  if (!offset_out) { error = "no EFI System Partition found in " + qcow2; return false; }
+  config_out = tmp.path / "config.plist";
+  std::string image = raw_out.string() + "@@" + std::to_string(offset_out);
+  if (run_tool({"mcopy", "-n", "-i", image, "::/EFI/OC/config.plist",
+                config_out.string()}, &out) != 0) {
+    error = "could not read EFI/OC/config.plist from ESP (mtools required): " + out;
+    return false;
+  }
+  return true;
+}
+bool vm_running_beside(const std::string& qcow2) {
+  fs::path pidfile = fs::path(qcow2).parent_path() / "qemu.pid";
+  std::ifstream f(pidfile); long pid = 0;
+  if (!(f >> pid) || pid <= 0) return false;
+  return ::access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0;
+}
+std::string timestamped_backup(const std::string& path) {
+  auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  std::string backup = path + ".bak-" + std::to_string(secs);
+  for (int i = 1; fs::exists(backup); ++i)
+    backup = path + ".bak-" + std::to_string(secs) + "-" + std::to_string(i);
+  return backup;
+}
+bool identity_matches(const SmbiosIdentity& want, const SmbiosIdentity& got) {
+  auto eq = [](const std::string& a, const std::string& b) {
+    return a.empty() || upper(a) == upper(b);
+  };
+  std::string rom;
+  for (char c : want.rom) if (c != ':' && c != '-') rom += c;
+  return eq(want.system_product_name, got.system_product_name) &&
+         eq(want.system_serial_number, got.system_serial_number) &&
+         eq(want.mlb, got.mlb) && eq(want.system_uuid, got.system_uuid) &&
+         eq(rom, got.rom) && eq(want.board_product, got.board_product);
+}
+}  // namespace
+
+bool smbios_read_opencore_qcow2(const std::string& qcow2_path,
+                                SmbiosIdentity& out, std::string& error) {
+  TempDir tmp;
+  if (tmp.path.empty()) { error = "could not create a temporary directory"; return false; }
+  fs::path raw, config; uint64_t offset = 0;
+  if (!extract_config(qcow2_path, tmp, raw, offset, config, error)) return false;
+  return smbios_read_config(config.string(), out, error);
+}
+
+bool smbios_apply_opencore_qcow2(const std::string& qcow2_path,
+                                 const SmbiosIdentity& id,
+                                 std::string& backup_path, std::string& error,
+                                 bool allow_running_replace) {
+  if (!allow_running_replace && vm_running_beside(qcow2_path)) {
+    error = "VM is running beside this OpenCore image; stop it first or pass "
+            "--allow-running-replace (new image then applies at next start)";
+    return false;
+  }
+  TempDir tmp;
+  if (tmp.path.empty()) { error = "could not create a temporary directory"; return false; }
+  fs::path raw, config; uint64_t offset = 0;
+  if (!extract_config(qcow2_path, tmp, raw, offset, config, error)) return false;
+  std::string config_backup;
+  if (!smbios_apply_config(config.string(), id, config_backup, error)) return false;
+  std::string image = raw.string() + "@@" + std::to_string(offset);
+  std::string out;
+  if (run_tool({"mcopy", "-o", "-i", image, config.string(),
+                "::/EFI/OC/config.plist"}, &out) != 0) {
+    error = "could not write EFI/OC/config.plist into ESP copy: " + out; return false;
+  }
+  fs::path new_qcow2 = tmp.path / "opencore-new.qcow2";
+  if (run_tool({"qemu-img", "convert", "-O", "qcow2", raw.string(),
+                new_qcow2.string()}, &out) != 0) {
+    error = "qemu-img convert back to qcow2 failed: " + out; return false;
+  }
+  SmbiosIdentity back;
+  if (!smbios_read_opencore_qcow2(new_qcow2.string(), back, error)) return false;
+  if (!identity_matches(id, back)) {
+    error = "ESP re-read verification failed (values not printed); original untouched";
+    return false;
+  }
+  backup_path = timestamped_backup(qcow2_path);
+  std::error_code ec;
+  fs::copy_file(qcow2_path, backup_path, fs::copy_options::none, ec);
+  if (ec) { error = "whole-image backup failed: " + ec.message(); return false; }
+  fs::path staged = qcow2_path + ".wsm-tmp";
+  fs::copy_file(new_qcow2, staged, fs::copy_options::overwrite_existing, ec);
+  if (ec) { error = "staging new OpenCore image failed: " + ec.message(); return false; }
+  fs::rename(staged, qcow2_path, ec);
+  if (ec) {
+    std::error_code ec2; fs::remove(staged, ec2);
+    error = "replacing OpenCore image failed: " + ec.message() +
+            "; backup kept at " + backup_path;
+    return false;
+  }
+  return true;
+}
+
+bool smbios_restore_opencore_qcow2(const std::string& qcow2_path,
+                                   const std::string& backup_qcow2_path,
+                                   std::string& pre_restore_backup_path,
+                                   std::string& error,
+                                   bool allow_running_replace) {
+  if (!allow_running_replace && vm_running_beside(qcow2_path)) {
+    error = "VM is running beside this OpenCore image; stop it first or pass "
+            "--allow-running-replace (restored image then applies at next start)";
+    return false;
+  }
+  SmbiosIdentity check;
+  if (!smbios_read_opencore_qcow2(backup_qcow2_path, check, error)) {
+    error = "backup is not a readable OpenCore qcow2: " + error; return false;
+  }
+  pre_restore_backup_path = timestamped_backup(qcow2_path);
+  std::error_code ec;
+  fs::copy_file(qcow2_path, pre_restore_backup_path, fs::copy_options::none, ec);
+  if (ec) { error = "pre-restore backup failed: " + ec.message(); return false; }
+  fs::path staged = qcow2_path + ".wsm-tmp";
+  fs::copy_file(backup_qcow2_path, staged, fs::copy_options::overwrite_existing, ec);
+  if (ec) { error = "staging restored OpenCore image failed: " + ec.message(); return false; }
+  fs::rename(staged, qcow2_path, ec);
+  if (ec) {
+    std::error_code ec2; fs::remove(staged, ec2);
+    error = "restoring OpenCore image failed: " + ec.message();
+    return false;
+  }
+  SmbiosIdentity back;
+  if (!smbios_read_opencore_qcow2(qcow2_path, back, error) ||
+      !identity_matches(check, back)) {
+    error = "restored OpenCore image failed re-read verification (values not printed)";
+    return false;
+  }
+  return true;
+}
+
 
 }  // namespace wsm::runtime

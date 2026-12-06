@@ -9,6 +9,8 @@
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/disk_import.hpp"
+#include "wsm/guest_session_policy.hpp"
+#include "wsm/guest_app_sync.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/version.hpp"
@@ -157,12 +159,49 @@ struct Daemon{
    if(!fs::exists(out)&&!info.icon_path.empty())wsm::runtime::convert_icns_to_ico(info.icon_path,out.string());
    return read_file(out);
  }
+ void wake_vm_best_effort(){
+   build_cfg();
+   std::string resp;
+   vm.send_qmp_command("{\"execute\":\"cont\"}",resp);
+   vm.send_qmp_command("{\"execute\":\"system_wakeup\"}",resp);
+   // reims-ctl only forwards SSH when configured at create/set time and has
+   // no guest-agent forward option. Add both loopback forwards to the
+   // running user-netdev through QMP; duplicates are harmless errors.
+   auto hostfwd=[&](int host_port,int guest_port){
+     std::string cmd="{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+       +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}";
+     vm.send_qmp_command(cmd,resp);
+   };
+   hostfwd(cfg.ssh_forward_port,22);
+   hostfwd(cfg.agent_port,cfg.agent_port);
+ }
+ bool verify_guest_session(std::string& err){
+   // A connected guest agent runs inside the logged-in Aqua session.
+   if(bridge.is_connected())return true;
+   auto hs=wsm::runtime::guest_session_host_status(root,cfg.ssh_forward_port);
+   if(!hs.ssh_target_configured){
+     err="macOS guest agent is not connected and WSM_GUEST_SSH_TARGET is not set; cannot verify a logged-in session before launch.";
+     return false;
+   }
+   std::string user;
+   if(const char*u=std::getenv("WSM_GUEST_USER");u&&*u)user=u;
+   if(!user.empty()&&!wsm::runtime::valid_guest_session_user(user)){
+     err="WSM_GUEST_USER is not a valid macOS user name.";return false;
+   }
+   std::string out;
+   int rc=run_argv(wsm::runtime::guest_session_ssh_argv(hs,"verify-session",user,false,false),&out);
+   if(rc==0)return true;
+   err="macOS is not in a logged-in Finder session, so the app was not launched. "
+       "Finish Setup Assistant/login, then run 'wsm guest-session enable' once. Guest check: "+out;
+   return false;
+ }
  bool launch_app(const std::string& id,std::string& err,std::string& hint){
    wsm::runtime::AppBundleInfo info;bool found=false;
    {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
    if(!found){err="App is not registered: "+id;return false;}
+   wake_vm_best_effort();
    auto st=vm.status(bridge.is_connected());
-   if(st.pid==0){
+   if(st.pid==0&&!bridge.is_connected()&&!std::getenv("WSM_GUEST_SSH_TARGET")){
      build_cfg();std::string start_err;
      if(!vm.start(cfg,start_err)){err=start_err;return false;}
      hint="macOS is starting; open the app again when it is ready.";
@@ -174,6 +213,7 @@ struct Daemon{
    }
    const char* target=std::getenv("WSM_GUEST_SSH_TARGET");
    if(target&&*target){
+     if(!verify_guest_session(err))return false;
      std::vector<std::string> argv={"ssh","-o","BatchMode=yes","-o","ConnectTimeout=5","-p",std::to_string(cfg.ssh_forward_port)};
      if(const char*key=std::getenv("WSM_GUEST_SSH_KEY");key&&*key){argv.push_back("-i");argv.push_back(key);}
      argv.push_back(target);
@@ -315,6 +355,7 @@ struct Daemon{
      // window; window mode starts headless and apps appear rootless via
      // the guest bridge/compositor.
      if(fs::exists(cfg.system_disk)&&fs::exists(cfg.opencore_disk)){
+       std::string ignored;provisioner.reims("set wsm-default --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;std::string args="start wsm-default";
        if(settings.display_mode=="window")args+=" --headless";
        int rc=provisioner.reims(args,&out);
@@ -342,6 +383,25 @@ struct Daemon{
      fs::rename(tmp,disk,ec);if(ec){fs::rename(backup,disk,ec);code=500;return err_json("could not install compacted disk; original restored");}
      return ok_json(true,",\"backup\":\""+esc(backup.string())+"\"");
    }
+
+   if(method=="GET"&&path=="/api/guest-session/status"){
+     auto st=vm.status(bridge.is_connected());
+     auto hs=wsm::runtime::guest_session_host_status(root,cfg.ssh_forward_port);
+     return wsm::runtime::guest_session_status_json(hs,bridge.is_connected(),st.pid,vm_state_name(st.state));
+   }
+   if(method=="POST"&&(path=="/api/guest-session/enable"||path=="/api/guest-session/disable")){
+     // Deliberately no password/body handling here: enable/disable must run
+     // interactively so sudo/account prompts stay inside macOS.
+     code=409;
+     return err_json(path.find("enable")!=std::string::npos
+       ? "Run 'wsm guest-session enable' in a Linux terminal after macOS setup. It prompts inside macOS; passwords are not accepted by this API."
+       : "Run 'wsm guest-session disable' in a Linux terminal. It restores the settings captured before enable; passwords are not accepted by this API.");
+   }
+   if(method=="POST"&&path=="/api/guest-session/verify"){
+     std::string err;
+     if(verify_guest_session(err))return ok_json(true,",\"session_ready\":true");
+     code=409;return err_json(err);
+   }
    if(path=="/api/windows"||path=="/api/stream/windows"){
      std::ostringstream o;o<<"[";bool first=true;
      for(auto&w:compositor.list_windows()){if(!first)o<<',';first=false;
@@ -367,6 +427,13 @@ struct Daemon{
    if(method=="POST"&&path=="/api/apps/launch"){
      std::string err,hint;if(launch_app(body,err,hint))return ok_json(true,hint.empty()?"":",\"hint\":\""+esc(hint)+"\"");
      code=409;return err_json(err);
+   }
+
+   if(method=="POST"&&path=="/api/apps/sync-guest"){
+     int synced=0;std::string err;bool ok=false;
+     {std::lock_guard<std::mutex> lk(mu);ok=wsm::runtime::sync_guest_apps(apps,cfg.ssh_forward_port,synced,err);}
+     if(!ok){code=409;return err_json(err);}
+     return ok_json(true,",\"synced\":"+std::to_string(synced));
    }
    if(method=="POST"&&path=="/api/apps/remove"){
      bool ok=false;{std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.remove_app(body);}
@@ -518,6 +585,37 @@ struct Daemon{
      if(!wsm::runtime::smbios_apply_config(cfg,id,backup,err)){code=409;return err_json(err);}
      wsm::runtime::SmbiosIdentity back;wsm::runtime::smbios_read_config(cfg,back,err);
      return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+wsm::runtime::smbios_to_json(back)+"}";
+   }
+
+   if(path=="/api/smbios/esp-show"){
+     std::string img=query_get(query,"path");
+     if(img.empty())img=root+"/runtime/reims-ctl/vms/wsm-default/opencore.qcow2";
+     wsm::runtime::SmbiosIdentity id;std::string err;
+     if(!wsm::runtime::smbios_read_opencore_qcow2(img,id,err)){code=409;return err_json(err);}
+     return wsm::runtime::smbios_redacted_json(id);
+   }
+   if(method=="POST"&&path=="/api/smbios/esp-apply"){
+     std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
+     while(std::getline(is,line)){auto eq=line.find('=');if(eq!=std::string::npos)kv[line.substr(0,eq)]=line.substr(eq+1);}
+     if(kv["confirm"]!="apply"){code=400;return err_json("confirm=apply is required; this changes the SMBIOS identity at next boot");}
+     std::string img=kv.count("path")?kv["path"]:root+"/runtime/reims-ctl/vms/wsm-default/opencore.qcow2";
+     wsm::runtime::SmbiosIdentity id;std::string err;
+     if(kv.count("model")){
+       uint64_t seed=0;try{seed=kv.count("seed")?std::stoull(kv["seed"]):0;}catch(...){}
+       if(!wsm::runtime::smbios_generate(kv["model"],seed,id,err)){code=400;return err_json(err);}
+     }
+     if(kv.count("product"))id.system_product_name=kv["product"];
+     if(kv.count("serial"))id.system_serial_number=kv["serial"];
+     if(kv.count("mlb"))id.mlb=kv["mlb"];
+     if(kv.count("uuid"))id.system_uuid=kv["uuid"];
+     if(kv.count("rom"))id.rom=kv["rom"];
+     if(kv.count("board_product"))id.board_product=kv["board_product"];
+     std::string backup;
+     bool allow=kv["allow_running_replace"]=="true";
+     if(!wsm::runtime::smbios_apply_opencore_qcow2(img,id,backup,err,allow)){code=409;return err_json(err);}
+     wsm::runtime::SmbiosIdentity back;
+     if(!wsm::runtime::smbios_read_opencore_qcow2(img,back,err)){code=500;return err_json(err);}
+     return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+wsm::runtime::smbios_redacted_json(back)+"}";
    }
    if(path=="/api/reims/doctor"||path=="/api/reims/show"||path=="/api/reims/command"||path=="/api/reims/list"){
      std::string sub=path.substr(std::string("/api/reims/").size());

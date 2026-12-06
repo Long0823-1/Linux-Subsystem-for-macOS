@@ -293,10 +293,20 @@ int main(int argc, const char *argv[]) {
                                 inject_mouse_button((const WsmInputMouseButtonEvent *)payload);
                             } else if (hdr.type == 0x0010 && hdr.payload_size > 0) {
                                 // LaunchApp: open genuine macOS .app bundle via NSWorkspace / open
-                                NSString *appPath = [[NSString alloc] initWithBytes:payload length:hdr.payload_size encoding:NSUTF8StringEncoding];
-                                if (appPath.length > 0) {
+                                NSString *text = [[NSString alloc] initWithBytes:payload length:hdr.payload_size encoding:NSUTF8StringEncoding];
+                                // Host sends "<bundle-id>\n<bundle-path>"; older
+                                // hosts send only a path or only a bundle ID.
+                                NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+                                NSString *appPath = lines.count > 1 ? lines.lastObject : text;
+                                if ([appPath hasPrefix:@"/"]) {
                                     NSURL *url = [NSURL fileURLWithPath:appPath];
                                     [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
+                                                                          configuration:[NSWorkspaceOpenConfiguration configuration]
+                                                                      completionHandler:nil];
+                                } else if (lines.firstObject.length > 0) {
+                                    NSURL *url = [[NSWorkspace sharedWorkspace]
+                                        URLForApplicationWithBundleIdentifier:lines.firstObject];
+                                    if (url) [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
                                                                           configuration:[NSWorkspaceOpenConfiguration configuration]
                                                                       completionHandler:nil];
                                 }

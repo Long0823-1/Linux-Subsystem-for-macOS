@@ -46,4 +46,25 @@ bool smbios_apply_config(const std::string& config_path,
                          const SmbiosIdentity& id, std::string& backup_path,
                          std::string& error);
 
+
+// Direct OpenCore ESP access inside opencore.qcow2 (EFI/OC/config.plist).
+// Uses qemu-img + mtools on a converted copy; the original image is only
+// replaced after a whole-image backup and a re-read verification of the new
+// image. Apply/restore refuse while a sibling qemu.pid is alive unless
+// allow_running_replace is set (the running QEMU keeps the old inode; the
+// new image applies at next start). Identifiers are never printed by these
+// functions.
+bool smbios_read_opencore_qcow2(const std::string& qcow2_path,
+                                SmbiosIdentity& out, std::string& error);
+bool smbios_apply_opencore_qcow2(const std::string& qcow2_path,
+                                 const SmbiosIdentity& id,
+                                 std::string& backup_path, std::string& error,
+                                 bool allow_running_replace = false);
+bool smbios_restore_opencore_qcow2(const std::string& qcow2_path,
+                                   const std::string& backup_qcow2_path,
+                                   std::string& pre_restore_backup_path,
+                                   std::string& error,
+                                   bool allow_running_replace = false);
+std::string smbios_redacted_json(const SmbiosIdentity& id);
+
 }  // namespace wsm::runtime

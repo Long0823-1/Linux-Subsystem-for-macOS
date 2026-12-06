@@ -456,7 +456,7 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshUiScale(); }
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshUiScale(); refreshGuestSession(); }
   else {
     $("runtime-password").value = ""; $("runtime-password").type = "password";
     $("show-runtime-password").textContent = "Show";
@@ -609,6 +609,17 @@ $("idle-shutdown-toggle").onclick = async () => {
   refreshIdleShutdown();
 };
 
+
+async function refreshGuestSession() {
+  let r;
+  try { r = await api("/api/guest-session/status"); } catch { return; }
+  if (!r || !r.script_present) return;
+  $("guest-session-row").hidden = false;
+  $("guest-session-note").textContent =
+    "After macOS setup, run `wsm guest-session enable` in a Linux terminal. " +
+    "It prompts inside macOS for the account password, enables auto-login, and disables sleep/display-off/screen lock. " +
+    "Use `wsm guest-session disable` to restore the previous settings.";
+}
 async function refreshAutoStart() {
   try {
     const r = await api("/api/settings/auto-start");

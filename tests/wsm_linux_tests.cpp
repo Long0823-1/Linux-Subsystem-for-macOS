@@ -5,6 +5,8 @@
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/disk_import.hpp"
+#include "wsm/guest_session_policy.hpp"
+#include "wsm/guest_app_sync.hpp"
 #include "wsm/smbios.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/vm_manager.hpp"
@@ -171,6 +173,47 @@ int main(){
     std::memcpy(b.data(),"KDMV",4);f.write(b.data(),b.size());}
    CHECK(disk_inspect(vmdk.string(),info,e));
    CHECK(info.format=="vmdk"||info.format=="raw");
+ }
+
+ // Guest session policy host integration (no guest contact, no password path)
+ {
+   using namespace wsm::runtime;
+   CHECK(valid_guest_session_user("alice"));
+   CHECK(!valid_guest_session_user("root"));
+   CHECK(!valid_guest_session_user("alice;rm"));
+   fs::path script=root/"wsm-session-policy.sh";
+   {std::ofstream(script)<<"#!/bin/sh\n";}
+   setenv("WSM_GUEST_SESSION_SCRIPT",script.string().c_str(),1);
+   setenv("WSM_GUEST_SSH_TARGET","alice@127.0.0.1",1);
+   auto hs=guest_session_host_status(root.string(),2222);
+   CHECK(hs.script_present);CHECK(hs.ssh_target_configured);
+   std::string js=guest_session_status_json(hs,false,0,"stopped");
+   CHECK(js.find("\"guest_contacted\":false")!=std::string::npos);
+   CHECK(js.find("\"password_via_api\":false")!=std::string::npos);
+   auto enable=guest_session_ssh_argv(hs,"enable","alice",false,true);
+   std::string joined;for(auto&a:enable)joined+=a+" ";
+   CHECK(joined.find("ssh -tt")!=std::string::npos);
+   CHECK(joined.find("wsm-session-policy.sh enable --user alice")!=std::string::npos);
+   CHECK(joined.find("password")==std::string::npos);
+   auto scp=guest_session_scp_argv(hs);
+   CHECK(scp.size()>=3&&scp[0]=="scp");
+   unsetenv("WSM_GUEST_SESSION_SCRIPT");unsetenv("WSM_GUEST_SSH_TARGET");
+ }
+
+ {
+   auto apps=wsm::runtime::parse_guest_app_list(
+     "com.apple.Safari\tSafari\t26.0\t/Applications/Safari.app\n"
+     "bad;id\tBad\t1\t/Applications/Bad.app\n"
+     "com.example.App\tExample\t2\t/System/Applications/Example.app\n");
+   CHECK(apps.size()==2);
+   CHECK(apps[0].id=="com.apple.Safari");
+   CHECK(apps[1].bundle_path=="/System/Applications/Example.app");
+   wsm::runtime::SmbiosIdentity id;std::string e;
+   CHECK(wsm::runtime::smbios_generate("iMac20,1",7,id,e));
+   std::string red=wsm::runtime::smbios_redacted_json(id);
+   CHECK(red.find(id.system_serial_number)==std::string::npos);
+   CHECK(red.find(id.mlb)==std::string::npos);
+   CHECK(red.find("identifiers_redacted")!=std::string::npos);
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}
