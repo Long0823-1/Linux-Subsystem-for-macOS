@@ -186,22 +186,56 @@ Switching while the VM runs applies at the next VM start (reported as
   After growing, expand the APFS container inside macOS
   (Disk Utility, or `diskutil apfs resizeContainer disk0s2 0`).
 
-## Unattended first install
-New installs are driven unattended up to the Setup Assistant
-"国または地域を選択" (country or region) screen: language
-(Japanese), Disk Utility erase of the new VM disk, and the
-installer. From that screen on, initial setup is done by the
-user; WSM does not automate it.
+## Fresh install: pre-entered settings, desktop at the end
 
-## Guest integration after Setup Assistant
+A fresh install asks for your settings first — in WSM Manager's Account
+step or with `wsm setup` — and finishes on the macOS desktop. Every value
+is freely chosen by you; defaults are only input aids and never overwrite
+your choices:
 
-Once the macOS desktop is reached, one interactive pass connects the guest.
-Passwords are prompted for inside macOS only; WSM never stores them in
-plaintext, argv, the daemon API, settings, or logs.
+- account name, display name, password
+- language (e.g. `ja-JP`), region (e.g. `JP`)
+- keyboard input-source ID (e.g. `com.apple.keylayout.Japanese`)
+- time zone (IANA name, e.g. `Asia/Tokyo`)
 
-1. In macOS: System Settings > General > Sharing > turn on **Remote Login**
-   for the account that should auto-login.
-2. On Linux, point WSM at the forwarded SSH port and run the three steps:
+```sh
+wsm setup --username taro --display-name "Taro Yamada" \
+  --language ja-JP --region JP \
+  --keyboard com.apple.keylayout.Japanese --timezone Asia/Tokyo
+# password is prompted on the terminal; --password is refused
+```
+
+Invalid values are rejected before installation starts. WSM then drives
+the offline installer, creates the account with your settings, skips
+Setup Assistant, enables auto-login, disables sleep/display-off/screen
+lock (plus a caffeinate LaunchAgent), enables SSH with a WSM-generated
+key, stages the guest agent, syncs Linux app shortcuts, and verifies a
+logged-in Finder desktop over SSH. No Remote Login toggle or SSH
+post-setup is needed for a fresh install.
+
+The password is held only in memory and in a mode-0600 payload directory
+created immediately before the offline step; the payload is overwritten
+and removed after application, and the password never enters argv, logs,
+git, ordinary settings, or the persisted install state. `kcpassword`
+(root-only, mode 600) exists because macOS auto-login requires it. If
+the daemon restarts before the offline step, the password is gone by
+design and Manager/CLI ask you to re-enter the settings to resume; the
+disk is preserved. The guest-agent build needs `clang` in the guest; if
+Command Line Tools are absent it retries at the next login while SSH and
+app sync still work.
+
+> Status: this pre-input route is implemented and covered by unit/mock
+> tests, but a real end-to-end fresh install with it has not yet been
+> verified on hardware. The previously verified desktop was installed
+> interactively.
+
+## Imported disks: manual guest integration
+
+Only an imported existing disk image needs the manual pass, because its
+account already exists. Passwords are prompted for inside macOS only.
+
+1. In macOS: System Settings > General > Sharing > turn on **Remote Login**.
+2. On Linux:
 
 ```sh
 export WSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
@@ -212,18 +246,15 @@ wsm apps-sync               # discover /Applications, create Linux .desktop shor
 wsm guest-session verify    # logged-in Finder session check
 ```
 
-`guest-session enable` fails explicitly while FileVault is on (automatic
-login is impossible then), refuses to replace another account's auto-login
-without `--replace-existing`, captures prior non-secret settings, and
-`wsm guest-session disable` restores them. Rootless window capture may also
-need Screen Recording permission for `wsm-guest-agent` in
-System Settings > Privacy & Security.
+`guest-session enable` fails explicitly while FileVault is on, refuses to
+replace another account's auto-login without `--replace-existing`,
+captures prior non-secret settings, and `wsm guest-session disable`
+restores them. Rootless window capture may also need Screen Recording
+permission for `wsm-guest-agent` in System Settings > Privacy & Security.
 
 Linux shortcuts run `wsmlaunch <bundle-id>`: the daemon wakes the VM
 (QMP `cont`/`system_wakeup`, loopback SSH/agent host forwards), verifies a
-logged-in Finder session (guest bridge or `verify-session` over SSH), and
-only then launches the app. If macOS is still at Setup Assistant or the
-login window, launch fails with that reason instead of opening blindly.
+logged-in Finder session, and only then launches the app.
 
 ## SMBIOS in the OpenCore ESP
 

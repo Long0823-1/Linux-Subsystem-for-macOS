@@ -5,6 +5,7 @@
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/provisioner.hpp"
+#include "wsm/fresh_install.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
@@ -192,7 +193,7 @@ struct Daemon{
    int rc=run_argv(wsm::runtime::guest_session_ssh_argv(hs,"verify-session",user,false,false),&out);
    if(rc==0)return true;
    err="macOS is not in a logged-in Finder session, so the app was not launched. "
-       "Finish Setup Assistant/login, then run 'wsm guest-session enable' once. Guest check: "+out;
+       "Fresh installs configure this automatically; for an imported disk, finish login and run 'wsm guest-session enable' once. Guest check: "+out;
    return false;
  }
  bool launch_app(const std::string& id,std::string& err,std::string& hint){
@@ -287,7 +288,7 @@ struct Daemon{
     <<"\nqemu_log_tail:\n"<<vm.read_qemu_log_tail(50)<<"\n";
    return out.string();
  }
- std::string handle(const std::string& method,const std::string& path,const std::string& query,const std::string& body,int& code,std::string& type){
+ std::string handle(const std::string& method,const std::string& path,const std::string& query,std::string body,int& code,std::string& type){
    code=200;type="application/json; charset=utf-8";
    auto file_resp=[&](const std::string& name,const std::string& ct){
      std::string data=read_file(fs::path(ui_dir)/name);type=ct;
@@ -332,7 +333,12 @@ struct Daemon{
    }
    if(method=="POST"&&(path=="/api/setup/begin"||path=="/api/provision/start")){
      bool accepted=body.find("\"license_accepted\":true")!=std::string::npos||body.find("license_accepted=true")!=std::string::npos;
-     std::string err;if(provisioner.begin(accepted,err))return ok_json(true);code=400;return err_json(err);
+     wsm::runtime::FreshInstallSettings settings;std::string err;
+     if(!wsm::runtime::parse_fresh_install_settings_json(body,settings,err)){code=400;return err_json(err);}
+     bool ok=provisioner.begin(accepted,std::move(settings),err);
+     // body holds the transient password; do not retain/log it.
+     std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
+     if(ok)return ok_json(true);code=400;return err_json(err);
    }
    if(method=="POST"&&path=="/api/setup/repair"){
      std::istringstream in(body);std::string vm_name="wsm-default";int port=2222;std::string v;int p=0;if(in>>v)vm_name=v;if(in>>p&&p>0&&p<65536)port=p;
@@ -394,7 +400,7 @@ struct Daemon{
      // interactively so sudo/account prompts stay inside macOS.
      code=409;
      return err_json(path.find("enable")!=std::string::npos
-       ? "Run 'wsm guest-session enable' in a Linux terminal after macOS setup. It prompts inside macOS; passwords are not accepted by this API."
+       ? "Fresh installs configure auto-login automatically. For an imported disk, run 'wsm guest-session enable' in a Linux terminal; it prompts inside macOS and passwords are not accepted by this API."
        : "Run 'wsm guest-session disable' in a Linux terminal. It restores the settings captured before enable; passwords are not accepted by this API.");
    }
    if(method=="POST"&&path=="/api/guest-session/verify"){

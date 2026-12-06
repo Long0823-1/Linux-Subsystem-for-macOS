@@ -4,8 +4,10 @@
 // Every technical step (download, disks, installer, macOS first boot) happens out of sight.
 const API = location.origin;
 const pane = document.getElementById("pane");
-const steps = ["welcome", "runtime", "review", "install"];
-const S = { step: "welcome", runtime: "full", accepted: false, env: null, timer: null, shown: 0 };
+const steps = ["welcome", "runtime", "account", "review", "install"];
+const S = { step: "welcome", runtime: "full", accepted: false, env: null, timer: null, shown: 0,
+  account: { username: "", display_name: "", language: "ja-JP", region: "JP",
+             keyboard: "com.apple.keylayout.Japanese", timezone: "Asia/Tokyo" } };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 async function api(path, opts) { const r = await fetch(API + path, opts); try { return await r.json(); } catch { return {}; } }
@@ -65,11 +67,11 @@ const VIEWS = {
         <span class="orbit two"><i></i></span>
         <img src="/ui/wsm.png" alt="" />
       </div>
-      <h2>Mac apps, at home on Windows</h2>
-      <p class="lede">WSM quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any Windows app.</p>
+      <h2>Mac apps, at home on Linux</h2>
+      <p class="lede">WSM quietly adds a macOS runtime to this Linux PC. Enter your account settings once; installation finishes on your macOS desktop.</p>
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
-        <div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>
+        <div class="feature"><div class="fi">${ICON.start}</div><b>Linux shortcuts</b><span>Linux .desktop shortcuts for macOS apps.</span></div>
         <div class="feature"><div class="fi">${ICON.moon}</div><b>Rests when idle</b><span>Sleeps when you're done, wakes in seconds.</span></div>
       </div>`;
     foot(["Get started", () => go("runtime"), true]);
@@ -86,7 +88,55 @@ const VIEWS = {
     const sync = () => pane.querySelectorAll(".choice").forEach((c) => c.setAttribute("aria-checked", String(c.dataset.v === S.runtime)));
     pane.querySelectorAll(".choice").forEach((c) => (c.onclick = () => { S.runtime = c.dataset.v; sync(); }));
     sync();
-    foot(["Continue", () => go("review"), true], ["Back", () => go("welcome")]);
+    foot(["Continue", () => go("account"), true], ["Back", () => go("welcome")]);
+  },
+
+  account() {
+    const a = S.account;
+    pane.innerHTML = `
+      <h2>Your macOS account</h2>
+      <p class="lede">Choose freely. These settings are applied during installation, and macOS opens on your desktop with auto-login. Defaults are only suggestions.</p>
+      <div class="form-grid">
+        <label>Account name<input id="acct-username" autocomplete="username" placeholder="e.g. taro"></label>
+        <label>Display name<input id="acct-display" autocomplete="name" placeholder="e.g. Taro Yamada"></label>
+        <label>Password<input id="acct-password" type="password" autocomplete="new-password"></label>
+        <label>Confirm password<input id="acct-password2" type="password" autocomplete="new-password"></label>
+        <label>Language<input id="acct-language" list="lang-list"><datalist id="lang-list"><option value="ja-JP"><option value="en-US"><option value="en-GB"><option value="ko-KR"><option value="zh-Hans-CN"></datalist></label>
+        <label>Region<input id="acct-region" list="region-list"><datalist id="region-list"><option value="JP"><option value="US"><option value="GB"><option value="KR"><option value="CN"></datalist></label>
+        <label>Keyboard<input id="acct-keyboard" list="kbd-list"><datalist id="kbd-list"><option value="com.apple.keylayout.Japanese"><option value="com.apple.keylayout.US"><option value="com.apple.keylayout.British"><option value="com.apple.keylayout.Korean"><option value="com.apple.keylayout.PinyinKeyboard"></datalist></label>
+        <label>Time zone<input id="acct-timezone" list="tz-list"><datalist id="tz-list"><option value="Asia/Tokyo"><option value="UTC"><option value="America/Los_Angeles"><option value="Europe/London"><option value="Asia/Seoul"></datalist></label>
+      </div>
+      <div id="account-error"></div>
+      <p class="fine">The password is sent only to the local WSM daemon, is not saved in settings, and is erased after setup is applied.</p>`;
+    const set = (id, v) => { document.getElementById(id).value = v || ""; };
+    set("acct-username", a.username); set("acct-display", a.display_name);
+    set("acct-language", a.language); set("acct-region", a.region);
+    set("acct-keyboard", a.keyboard); set("acct-timezone", a.timezone);
+    foot(["Continue", () => {
+      const get = (id) => document.getElementById(id).value.trim();
+      const pw = document.getElementById("acct-password").value;
+      const pw2 = document.getElementById("acct-password2").value;
+      S.account = { username: get("acct-username"), display_name: get("acct-display"),
+        language: get("acct-language"), region: get("acct-region").toUpperCase(),
+        keyboard: get("acct-keyboard"), timezone: get("acct-timezone") };
+      const errors = [];
+      if (!/^[a-z_][a-z0-9_-]{0,30}$/.test(S.account.username)) errors.push("Account name must start with a lowercase letter or _ and use lowercase letters, digits, - or _ (max 31).");
+      if (pw.length < 4 || pw.length > 128) errors.push("Password must be 4–128 characters.");
+      if (pw !== pw2) errors.push("Passwords do not match.");
+      if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(S.account.language)) errors.push("Language must be a tag such as ja-JP or en-US.");
+      if (!/^[A-Z]{2}$/.test(S.account.region)) errors.push("Region must be two letters, such as JP or US.");
+      if (!/^[A-Za-z0-9._-]+$/.test(S.account.keyboard)) errors.push("Keyboard must be a macOS input-source ID.");
+      if (!/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+$/.test(S.account.timezone) && S.account.timezone !== "UTC") errors.push("Time zone must be an IANA name such as Asia/Tokyo.");
+      const box = document.getElementById("account-error"); box.innerHTML = "";
+      if (errors.length) {
+        const e = document.createElement("div"); e.className = "err"; e.textContent = errors.join(" ");
+        box.appendChild(e); return;
+      }
+      S.password = pw;
+      document.getElementById("acct-password").value = "";
+      document.getElementById("acct-password2").value = "";
+      go("review");
+    }, true], ["Back", () => go("runtime")]);
   },
 
   async review() {
@@ -104,7 +154,7 @@ const VIEWS = {
       <dl class="facts">
         <div class="fact"><dt>Runtime</dt><dd>${e.macos_name || "macOS Tahoe"}</dd></div>
         <div class="fact"><dt>Download</dt><dd>${reuse ? "Nothing" : gb(e.download_bytes || 0)}</dd></div>
-        <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "F:"} during setup, about 20 GB afterwards</dd></div>
+        <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "this PC"} during setup, about 20 GB afterwards</dd></div>
         <div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>
         ${DRIVE_KIND[e.drive_kind] ? `<div class="fact"><dt>Drive</dt><dd>${DRIVE_KIND[e.drive_kind]}</dd></div>` : ""}
       </dl>
@@ -141,7 +191,7 @@ const VIEWS = {
     };
     if (whpxUnavailable) {
       const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
+      warning.textContent = "KVM is not available. Check /dev/kvm permissions and virtualization in BIOS/UEFI.";
       pane.appendChild(warning);
     }
     if (lowSpace) {
@@ -151,7 +201,7 @@ const VIEWS = {
     }
     foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || whpxUnavailable],
          ...(whpxUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
-         ["Back", () => go("runtime")]);
+         ["Back", () => go("account")]);
   },
 
   install() {
@@ -199,7 +249,8 @@ const PHASES = [
 ];
 
 async function startInstall() {
-  const r = await api("/api/setup/begin", { method: "POST", body: JSON.stringify({ runtime: S.runtime, license_accepted: S.accepted }) });
+  const r = await api("/api/setup/begin", { method: "POST", body: JSON.stringify({ runtime: S.runtime, license_accepted: S.accepted, ...S.account, password: S.password || "" }) });
+  S.password = "";
   if (r.ok === false && r.error) {
     const box = document.createElement("div"); box.className = "err"; box.textContent = r.error;
     pane.appendChild(box);
@@ -250,7 +301,7 @@ async function poll() {
     err.innerHTML = "";
     const box = document.createElement("div"); box.className = "err"; box.textContent = s.error || "Setup stopped.";
     err.appendChild(box);
-    const f = foot(["Try again", async () => { f.remove(); err.innerHTML = ""; await api("/api/setup/begin", { method: "POST", body: JSON.stringify({ runtime: S.runtime, license_accepted: true, retry: true }) }); poll(); }, true],
+    const f = foot(["Re-enter settings and retry", async () => { f.remove(); go("account"); }, true],
                    ["Save diagnostic report", async () => { const r = await api("/api/diagnostics/export", { method: "POST" }); box.textContent = r.ok ? "Report saved to " + r.path : "Couldn't save the report."; }]);
     return;
   }

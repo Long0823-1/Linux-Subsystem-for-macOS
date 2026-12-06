@@ -7,6 +7,7 @@
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/disk_import.hpp"
+#include "wsm/fresh_install.hpp"
 #include "wsm/guest_session_policy.hpp"
 #include "wsm/guest_app_sync.hpp"
 #include "wsm/smbios.hpp"
@@ -23,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
+#include <termios.h>
 #include <unistd.h>
 #include <vector>
 namespace fs=std::filesystem;
@@ -60,9 +62,22 @@ int spawn_wait(const std::vector<std::string>& argv){
  if(pid==0){std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);}
  int st=0;::waitpid(pid,&st,0);return WIFEXITED(st)?WEXITSTATUS(st):1;
 }
+
+std::string json_esc(const std::string& s){std::string o;for(unsigned char c:s){if(c=='"'||c=='\\'){o+='\\';o+=c;}else if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else if(c=='\t')o+="\\t";else if(c<0x20){char b[8];snprintf(b,sizeof(b),"\\u%04x",c);o+=b;}else o+=c;}return o;}
+bool prompt_password(const char* label,std::string& out){
+ if(!::isatty(STDIN_FILENO)){std::cerr<<"Error: password must be entered on a terminal; it is never accepted as an argument.\n";return false;}
+ termios oldt{};if(::tcgetattr(STDIN_FILENO,&oldt)!=0)return false;
+ termios t=oldt;t.c_lflag&=~ECHO;
+ std::cerr<<label;::tcsetattr(STDIN_FILENO,TCSANOW,&t);
+ std::getline(std::cin,out);
+ ::tcsetattr(STDIN_FILENO,TCSANOW,&oldt);std::cerr<<"\n";
+ return true;
+}
 void usage(){
  std::cout<<"WSM — macOS apps on Linux (CLI "<<wsm::kWsmVersion<<")\nUsage:\n"
   <<"  wsm doctor              Probe KVM, GPU, storage and host readiness\n"
+  <<"  wsm setup --username NAME [--display-name NAME] [--language ja-JP] [--region JP] [--keyboard ID] [--timezone Asia/Tokyo] [--accept-license]\n"
+  <<"                          Fresh install with freely chosen settings; password is prompted on the TTY\n"
   <<"  wsm vm-cmd              Print the configured QEMU/KVM command\n"
   <<"  wsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
   <<"  wsm apps                List registered macOS applications\n"
@@ -124,6 +139,54 @@ int main(int argc,char** argv){
  if(prog=="WsmManager"||prog=="wsm-manager")return manager(argc>1&&std::string(argv[1])=="--setup");
  if(argc<2){usage();return 0;}
  std::string cmd=argv[1];
+
+ if(cmd=="setup"){
+   wsm::runtime::FreshInstallSettings settings;bool accepted=false;
+   for(int i=2;i<argc;++i){
+     std::string a=argv[i];auto need=[&](std::string& dst)->bool{
+       if(i+1>=argc){std::cerr<<"Error: "<<a<<" requires a value\n";return false;}dst=argv[++i];return true;};
+     if(a=="--username"){if(!need(settings.username))return 2;}
+     else if(a=="--display-name"){if(!need(settings.display_name))return 2;}
+     else if(a=="--language"){if(!need(settings.language))return 2;}
+     else if(a=="--region"){if(!need(settings.region))return 2;}
+     else if(a=="--keyboard"){if(!need(settings.keyboard))return 2;}
+     else if(a=="--timezone"){if(!need(settings.timezone))return 2;}
+     else if(a=="--accept-license")accepted=true;
+     else if(a=="--password"){std::cerr<<"Error: --password is not accepted; the password is prompted on the terminal.\n";return 2;}
+     else {std::cerr<<"Error: unknown setup argument: "<<a<<"\n";return 2;}
+   }
+   if(settings.display_name.empty())settings.display_name=settings.username;
+   if(!accepted){
+     std::cout<<"By continuing you agree to Apple's macOS Software License Agreement (https://www.apple.com/legal/sla/).\nType yes to accept: ";
+     std::string answer;std::getline(std::cin,answer);accepted=(answer=="yes");
+   }
+   if(!accepted){std::cerr<<"Error: Apple's license must be accepted before macOS can be installed.\n";return 1;}
+   std::string pw,pw2;
+   if(!prompt_password("macOS account password: ",pw))return 1;
+   if(!prompt_password("Confirm password: ",pw2)){std::fill(pw.begin(),pw.end(),'\0');return 1;}
+   if(pw!=pw2){std::cerr<<"Error: passwords do not match.\n";
+     std::fill(pw.begin(),pw.end(),'\0');std::fill(pw2.begin(),pw2.end(),'\0');return 2;}
+   settings.password=pw;
+   std::fill(pw.begin(),pw.end(),'\0');std::fill(pw2.begin(),pw2.end(),'\0');
+   std::string err;
+   if(!wsm::runtime::validate_fresh_install_settings(settings,err)){
+     settings.wipe_password();std::cerr<<"Error: "<<err<<"\n";return 2;}
+   if(!ensure_daemon()){settings.wipe_password();std::cerr<<"wsmd could not be started\n";return 1;}
+   std::string body="{\"license_accepted\":true,\"username\":\""+json_esc(settings.username)
+     +"\",\"display_name\":\""+json_esc(settings.display_name)
+     +"\",\"password\":\""+json_esc(settings.password)
+     +"\",\"language\":\""+json_esc(settings.language)
+     +"\",\"region\":\""+json_esc(settings.region)
+     +"\",\"keyboard\":\""+json_esc(settings.keyboard)
+     +"\",\"timezone\":\""+json_esc(settings.timezone)+"\"}";
+   settings.wipe_password();
+   std::string resp=http_request("POST","/api/setup/begin",body);
+   std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
+   std::cout<<resp<<"\n";
+   if(resp.find("\"ok\":true")==std::string::npos)return 1;
+   std::cout<<"Setup started. Progress: wsm manager --setup\n";
+   return 0;
+ }
  if(cmd=="doctor"){
    auto report=wsm::core::probe_host_system(wsm::core::resolve_wsm_root());
    std::cout<<wsm::core::host_report_to_json(report)<<"\n";
@@ -346,6 +409,9 @@ int main(int argc,char** argv){
      DiskImportResult res;std::string err;
      if(!disk_import(argv[3],dest,name,mode,res,err)){
        std::cerr<<"Error: "<<err<<"\n";return 1;}
+     {std::string mark_err;
+      if(!mark_imported_install(root,mark_err))
+        std::cout<<"Note: imported-disk state not recorded: "<<mark_err<<"\n";}
      std::cout<<disk_info_json(res.info)<<"\n";
      std::cout<<"Imported ("<<res.mode_used<<"): "<<res.output_path<<"\n"
               <<res.note<<"\nSource image unchanged.\n";
@@ -381,7 +447,7 @@ int main(int argc,char** argv){
    }
    if(sub=="status"){
      std::cout<<guest_session_status_json(st,false,0,"host-only")<<"\n";
-     std::cout<<"Guest not contacted. After macOS setup, run: wsm guest-session enable"
+     std::cout<<"Fresh installs configure auto-login automatically. For an imported disk, run: wsm guest-session enable"
               <<(user.empty()?"":" --user "+user)<<"\n";
      return st.script_present?0:1;
    }
@@ -389,7 +455,7 @@ int main(int argc,char** argv){
      std::cerr<<"usage: wsm guest-session status|script|install-script|enable|disable|verify|remote-status [--user USER] [--replace-existing]\n";return 2;}
    if(!st.script_present){std::cerr<<"Error: wsm-session-policy.sh was not found; reinstall WSM.\n";return 1;}
    if(!st.ssh_target_configured){
-     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Finish macOS setup, enable SSH/Remote Login in the guest, "
+     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Fresh installs set this up automatically; for an imported disk, enable SSH/Remote Login in the guest, "
                 "set WSM_GUEST_SSH_TARGET=user@127.0.0.1 (and WSM_GUEST_SSH_KEY if needed), then retry. "
                 "Alternatively copy "<<st.script_path<<" into macOS and run it there: "
                 "sh wsm-session-policy.sh enable. The password is prompted for inside macOS only.\n";
@@ -428,7 +494,7 @@ int main(int argc,char** argv){
      std::cerr<<"usage: wsm guest-agent install\n";return 2;}
    const char* target=std::getenv("WSM_GUEST_SSH_TARGET");
    if(!target||!*target){
-     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Finish macOS setup, enable Remote Login, "
+     std::cerr<<"Error: WSM_GUEST_SSH_TARGET is not set. Fresh installs install the guest agent automatically; for an imported disk, enable Remote Login, "
                 "set WSM_GUEST_SSH_TARGET=user@127.0.0.1, then retry.\n";return 1;}
    std::string root=wsm::core::resolve_wsm_root();
    std::vector<fs::path> cand={

@@ -83,6 +83,8 @@ add_library(wsm-appman STATIC
     src/guest_bridge_linux.cpp
     src/shell_integration_linux.cpp
     src/provisioner_linux.cpp
+    src/fresh_install_linux.cpp
+    src/setup_assistant.cpp
     src/smbios.cpp
     src/disk_import.cpp
     src/guest_session_policy_linux.cpp

@@ -82,13 +82,23 @@ int run_capture(const std::vector<std::string>& argv, std::string& out) {
 
 bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
                      std::string& error) {
-  synced = 0;
   const char* target = std::getenv("WSM_GUEST_SSH_TARGET");
+  const char* key = std::getenv("WSM_GUEST_SSH_KEY");
   if (!target || !*target) {
-    error = "WSM_GUEST_SSH_TARGET is not set; finish macOS setup, enable "
-            "Remote Login in the guest, and set WSM_GUEST_SSH_TARGET=user@127.0.0.1";
+    synced = 0;
+    error = "WSM_GUEST_SSH_TARGET is not set. For an imported disk, enable "
+            "Remote Login in macOS and set WSM_GUEST_SSH_TARGET=user@127.0.0.1; "
+            "fresh installs are connected automatically.";
     return false;
   }
+  return sync_guest_apps(registry, ssh_port, target, key ? key : "", synced, error);
+}
+
+bool sync_guest_apps(AppRegistry& registry, int ssh_port,
+                     const std::string& target, const std::string& key_path,
+                     int& synced, std::string& error) {
+  synced = 0;
+  if (target.empty()) { error = "guest SSH target is empty"; return false; }
   // Ensure loopback SSH/agent forwards exist on a running reims VM.
   {
     wsm::core::QmpUnixClient qmp;
@@ -106,9 +116,13 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
   std::vector<std::string> argv = {"ssh", "-o", "BatchMode=yes", "-o",
                                    "ConnectTimeout=5", "-p",
                                    std::to_string(ssh_port)};
-  if (const char* key = std::getenv("WSM_GUEST_SSH_KEY"); key && *key) {
-    argv.push_back("-i"); argv.push_back(key);
+  if (!key_path.empty()) {
+    argv.push_back("-i"); argv.push_back(key_path);
+    argv.push_back("-o"); argv.push_back("IdentitiesOnly=yes");
   }
+  argv.push_back("-o"); argv.push_back("StrictHostKeyChecking=no");
+  argv.push_back("-o"); argv.push_back("UserKnownHostsFile=/dev/null");
+  argv.push_back("-o"); argv.push_back("LogLevel=ERROR");
   argv.push_back(target);
   argv.push_back(guest_app_list_remote_command());
   std::string out;

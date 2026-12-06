@@ -7,6 +7,9 @@ if(NOT WIN32)
         add_test(NAME wsm_stage_installer_tests COMMAND "${WSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
             "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
+        add_test(NAME wsm_offline_setup_tests COMMAND "${WSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/wsm-offline-setup-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-offline-setup.sh")
         add_test(NAME wsm_session_policy_tests COMMAND "${WSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/wsm-session-policy-tests.sh"
             "${PROJECT_SOURCE_DIR}/src/wsm-guest/agent/wsm-session-policy.sh")

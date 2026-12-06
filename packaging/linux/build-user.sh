@@ -28,6 +28,8 @@ else
     $SRC_DIR/src/wsm-runtime/src/guest_bridge_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/shell_integration_linux.cpp \
     $SRC_DIR/src/wsm-runtime/src/provisioner_linux.cpp \
+    $SRC_DIR/src/wsm-runtime/src/fresh_install_linux.cpp \
+    $SRC_DIR/src/wsm-runtime/src/setup_assistant.cpp \
     $SRC_DIR/src/wsm-runtime/src/smbios.cpp \
     $SRC_DIR/src/wsm-runtime/src/disk_import.cpp \
     $SRC_DIR/src/wsm-runtime/src/guest_session_policy_linux.cpp \
@@ -46,8 +48,8 @@ else
   cp -R "$SRC_DIR/src/wsm-manager/." "$PREFIX/share/wsm/manager/"
   cp "$SRC_DIR/packaging/linux/wsm.desktop" "$SRC_DIR/packaging/linux/wsmd.service" "$PREFIX/share/wsm/"
   cp "$SRC_DIR/packaging/linux/install-user.sh" "$PREFIX/share/wsm/"
-  cp "$SRC_DIR/src/wsm-guest/agent/wsm-session-policy.sh" "$PREFIX/share/wsm/guest/"
-  chmod +x "$PREFIX/share/wsm/guest/wsm-session-policy.sh"
+  cp "$SRC_DIR/src/wsm-guest/agent/wsm-session-policy.sh" "$SRC_DIR/src/wsm-guest/provision/wsm-offline-setup.sh" "$SRC_DIR/src/wsm-guest/provision/wsm-stage-installer.sh" "$PREFIX/share/wsm/guest/"
+  chmod +x "$PREFIX/share/wsm/guest/wsm-session-policy.sh" "$PREFIX/share/wsm/guest/wsm-offline-setup.sh" "$PREFIX/share/wsm/guest/wsm-stage-installer.sh"
   cp "$SRC_DIR/src/wsm-guest-agent/wsm_guest_agent.m" "$SRC_DIR/src/wsm-guest-agent/com.wsm.guestagent.plist" "$SRC_DIR/src/wsm-guest/agent/wsm-session-policy.sh" "$PREFIX/share/wsm/guest-agent/"
   cp "$SRC_DIR/src/wsm-guest-agent/install-in-guest-linux.sh" "$PREFIX/share/wsm/guest-agent/"
   chmod +x "$PREFIX/share/wsm/guest-agent/install-in-guest-linux.sh"

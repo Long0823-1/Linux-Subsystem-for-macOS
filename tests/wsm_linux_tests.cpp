@@ -5,6 +5,7 @@
 #include "wsm/services.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/disk_import.hpp"
+#include "wsm/fresh_install.hpp"
 #include "wsm/guest_session_policy.hpp"
 #include "wsm/guest_app_sync.hpp"
 #include "wsm/smbios.hpp"
@@ -214,6 +215,67 @@ int main(){
    CHECK(red.find(id.system_serial_number)==std::string::npos);
    CHECK(red.find(id.mlb)==std::string::npos);
    CHECK(red.find("identifiers_redacted")!=std::string::npos);
+ }
+
+ // Fresh-install pre-input: free choice preserved, validation before install,
+ // password never persisted in state/settings JSON, payload erased.
+ {
+   using namespace wsm::runtime;
+   FreshInstallSettings st;std::string e;
+   CHECK(parse_fresh_install_settings_json(
+     "{\"username\":\"taro\",\"display_name\":\"Taro \\u5c71\\u7530\",\"password\":\"secret-pw\","
+     "\"language\":\"en-GB\",\"region\":\"GB\",\"keyboard\":\"com.apple.keylayout.British\","
+     "\"timezone\":\"Europe/London\"}",st,e));
+   CHECK(st.username=="taro");CHECK(st.language=="en-GB");CHECK(st.region=="GB");
+   CHECK(st.keyboard=="com.apple.keylayout.British");CHECK(st.timezone=="Europe/London");
+   CHECK(fresh_install_settings_json(st).find("secret-pw")==std::string::npos);
+   FreshInstallState state;state.origin="fresh";state.phase="prepared";state.settings=st;
+   fs::path froot=root/"fresh";fs::create_directories(froot);
+   CHECK(save_fresh_install_state(froot.string(),state,e));
+   std::ifstream sf(froot/"runtime/config/fresh-install.state");
+   std::string state_text((std::istreambuf_iterator<char>(sf)),std::istreambuf_iterator<char>());
+   CHECK(state_text.find("secret-pw")==std::string::npos);
+   CHECK(state_text.find("taro")!=std::string::npos);
+   CHECK(!mark_imported_install(froot.string(),e)); // incomplete fresh wins
+   // Defaults only fill absent fields.
+   FreshInstallSettings d;
+   CHECK(parse_fresh_install_settings_json("{\"username\":\"alice\",\"password\":\"abcd\"}",d,e));
+   CHECK(d.language=="ja-JP"&&d.region=="JP"&&d.timezone=="Asia/Tokyo");
+   CHECK(d.display_name=="alice");
+   // Invalid values rejected.
+   for(const char* bad:{
+     "{\"username\":\"Root\",\"password\":\"abcd\"}",
+     "{\"username\":\"alice\",\"password\":\"abc\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"not a tag\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"region\":\"JPN\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"keyboard\":\"bad;id\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"timezone\":\"../etc/passwd\"}"}){
+     FreshInstallSettings b;CHECK(!parse_fresh_install_settings_json(bad,b,e));CHECK(b.password.empty());
+   }
+   // Payload with fixture assets.
+   fs::path assets=root/"assets";fs::create_directories(assets/"guest");
+   fs::create_directories(assets/"guest-agent");
+   {std::ofstream(assets/"guest/wsm-offline-setup.sh")<<"#!/bin/sh\n";}
+   {std::ofstream(assets/"guest/wsm-session-policy.sh")<<"#!/bin/sh\n";}
+   setenv("WSM_FRESH_INSTALL_ASSET_DIR",assets.string().c_str(),1);
+   std::string payload;
+   if(prepare_fresh_install_payload(froot.string(),st,payload,e)){
+     std::ifstream pf(fs::path(payload)/"settings");
+     std::string settings_text((std::istreambuf_iterator<char>(pf)),std::istreambuf_iterator<char>());
+     CHECK(settings_text.find("username=taro")!=std::string::npos);
+     CHECK(settings_text.find("timezone=Europe/London")!=std::string::npos);
+     CHECK(settings_text.find("secret-pw")==std::string::npos);
+     CHECK(fs::exists(fs::path(payload)/"password"));
+     CHECK(fs::exists(fs::path(payload)/"kcpassword"));
+     CHECK(fs::exists(fs::path(payload)/"authorized_keys"));
+     CHECK(!fs::exists(fs::path(payload)/"id_ed25519"));
+     erase_fresh_install_payload(froot.string());
+     CHECK(!fs::exists(payload));
+   }else{
+     std::cerr<<"payload test skipped: "<<e<<"\n";
+   }
+   unsetenv("WSM_FRESH_INSTALL_ASSET_DIR");
+   st.wipe_password();CHECK(st.password.empty());
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

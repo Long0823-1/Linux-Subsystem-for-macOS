@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "wsm/fresh_install.hpp"
 
 namespace wsm::runtime {
 
@@ -50,6 +51,9 @@ public:
 
     ProvPlan plan() const;                        // discovery: reusable installers, space, sizes
     bool begin(bool license_accepted, std::string& err);
+    // Fresh install with user-chosen account/locale settings. Validated
+    // before any download/install starts; password held in memory only.
+    bool begin(bool license_accepted, FreshInstallSettings settings, std::string& err);
     ProvSnapshot snapshot() const;
     std::string to_json() const;
     bool busy() const { return running_.load(); }
@@ -60,6 +64,7 @@ public:
     // Linux: run reims-ctl (doctor/create/start/show/command/...) with the
     // WSM runtime layout as XDG_DATA_HOME/XDG_CACHE_HOME, capturing output.
     int reims(const std::string& args, std::string* out = nullptr) const;
+    int reims_argv(const std::vector<std::string>& args, std::string* out = nullptr) const;
 
 private:
     void run();
@@ -113,6 +118,8 @@ private:
     mutable std::mutex mu_;
     mutable ProvSnapshot snap_;
     std::atomic<bool> running_{false};
+    FreshInstallSettings fresh_settings_;
+    bool has_fresh_settings_ = false;
     std::thread worker_;
 };
 

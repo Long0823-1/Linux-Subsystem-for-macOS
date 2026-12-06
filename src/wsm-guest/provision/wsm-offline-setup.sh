@@ -9,12 +9,15 @@ P=${1:?payload dir}
 log() { echo "wsm-setup: $*"; }
 
 # The Data volume: the APFS volume with the Data role on the internal disk.
-D=
+# WSM_OFFLINE_DATA_VOLUME is a test-only override (mocked fixture volume).
+D=${WSM_OFFLINE_DATA_VOLUME:-}
+if [ -z "$D" ]; then
 for v in /Volumes/*; do
     case "$v" in */Installer|*/RECOVERY|*/WSMPAYLOAD) continue ;; esac
     if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then D=$v; fi
     if [ -z "$D" ] && [ -d "$v - Data/private/var" ]; then D="$v - Data"; fi
 done
+fi
 if [ -z "$D" ]; then
     for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /Data/ {print $6}'); do
         diskutil mount "$dev" >/dev/null 2>&1 || true
@@ -30,7 +33,25 @@ fi
 log "data volume: $D"
 
 DS="$D/private/var/db/dslocal/nodes/Default"
-U=wsm
+# User-chosen fresh-install settings (payload "settings", key=value). Absent
+# settings keep the historical Windows runtime account as a fallback only.
+U=wsm; DISPLAY_NAME=WSM; LANGUAGE=en-US; REGION=US
+KEYBOARD=com.apple.keylayout.US; TIMEZONE=UTC
+if [ -f "$P/settings" ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            username) U=$v ;;
+            display_name) DISPLAY_NAME=$v ;;
+            language) LANGUAGE=$v ;;
+            region) REGION=$v ;;
+            keyboard) KEYBOARD=$v ;;
+            timezone) TIMEZONE=$v ;;
+        esac
+    done < "$P/settings"
+fi
+case "$U" in ''|root|admin|daemon|nobody|loginwindow|_mbsetupuser|*[!a-z0-9_-]*)
+    log "invalid account name in payload settings"; exit 2 ;;
+esac
 UID_=501
 PW=$(cat "$P/password")
 
@@ -38,7 +59,7 @@ PW=$(cat "$P/password")
 if ! dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; then
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U"
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UserShell /bin/zsh
-    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "WSM"
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "$DISPLAY_NAME"
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UniqueID $UID_
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" PrimaryGroupID 20
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" NFSHomeDirectory "/Users/$U"
@@ -48,7 +69,11 @@ if ! dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; the
 fi
 H="$D/Users/$U"
 mkdir -p "$H/.ssh" "$H/Library/Preferences" "$H/Library/LaunchAgents"
-cp "$P/authorized_keys" "$H/.ssh/authorized_keys"
+touch "$H/.ssh/authorized_keys"
+while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    grep -qxF "$key" "$H/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$H/.ssh/authorized_keys"
+done < "$P/authorized_keys"
 chmod 700 "$H/.ssh"; chmod 600 "$H/.ssh/authorized_keys"
 # WSM runs its maintenance (runtime profile, app installs) with sudo, without a prompt.
 mkdir -p "$D/private/etc/sudoers.d"
@@ -208,6 +233,63 @@ touch "$H/.hushlogin"
 touch "$D/.metadata_never_index" 2>/dev/null || true
 log "runtime profile applied"
 
+# 5b. User-chosen language/region/keyboard/time zone.
+LOCALE="${LANGUAGE}_${REGION}"
+for gp in "$H/Library/Preferences/.GlobalPreferences.plist" \
+          "$D/Library/Preferences/.GlobalPreferences.plist"; do
+    mkdir -p "$(dirname "$gp")"
+    defaults write "$gp" AppleLanguages -array "$LANGUAGE"
+    defaults write "$gp" AppleLocale -string "$LOCALE"
+done
+defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleEnabledInputSources -array \
+    "{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = '$KEYBOARD'; }" 2>/dev/null || true
+defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleSelectedInputSources -array \
+    "{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = '$KEYBOARD'; }" 2>/dev/null || true
+defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleCurrentKeyboardLayoutInputSourceID -string "$KEYBOARD" 2>/dev/null || true
+mkdir -p "$D/private/etc"
+ln -sfn "/usr/share/zoneinfo/$TIMEZONE" "$D/private/etc/localtime"
+defaults write "$H/Library/Preferences/com.apple.datetime" TimeZoneName -string "$TIMEZONE" 2>/dev/null || true
+defaults write "$D/Library/Preferences/com.apple.datetime" TimeZoneName -string "$TIMEZONE" 2>/dev/null || true
+log "locale applied: $LOCALE keyboard=$KEYBOARD timezone=$TIMEZONE"
+
+# Keep-awake LaunchAgent (caffeinate) so sleep/display-off never blocks a
+# Linux-shortcut app launch; session-policy script rides along for disable.
+cat > "$H/Library/LaunchAgents/com.wsm.keepawake.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.wsm.keepawake</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-dimsu</string></array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+mkdir -p "$H/.local/share/wsm/guest-agent"
+for f in wsm-session-policy.sh wsm_guest_agent.m com.wsm.guestagent.plist install-in-guest-linux.sh; do
+    [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/wsm/guest-agent/$f"
+done
+[ -f "$P/wsm-session-policy.sh" ] && cp "$P/wsm-session-policy.sh" "$H/.local/share/wsm/wsm-session-policy.sh"
+# First-login guest-agent build: source is in the payload; building needs
+# clang/CLT in the guest. Failure leaves SSH/app-sync working and retries at
+# the next login instead of blocking the desktop.
+cat > "$H/.local/share/wsm/guest-agent/first-login-agent.sh" <<'EOF'
+#!/bin/sh
+[ -x /usr/local/bin/wsm-guest-agent ] && exit 0
+DIR="$HOME/.local/share/wsm/guest-agent"
+if command -v clang >/dev/null 2>&1 && [ -f "$DIR/install-in-guest-linux.sh" ]; then
+    sh "$DIR/install-in-guest-linux.sh" >>"$DIR/first-login-agent.log" 2>&1 || true
+fi
+EOF
+chmod 755 "$H/.local/share/wsm/guest-agent/first-login-agent.sh"
+cat > "$H/Library/LaunchAgents/com.wsm.firstlogin-agent.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.wsm.firstlogin-agent</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>/Users/$U/.local/share/wsm/guest-agent/first-login-agent.sh</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+
 # 6. Keyboard Setup Assistant: QEMU's USB keyboard (vendor 0x627, product 1) is unknown to
 #    macOS, which opens a "cannot identify your keyboard" window on first login. Declare it ANSI.
 defaults write "$D/Library/Preferences/com.apple.keyboardtype" keyboardtype -dict-add "1-1575-0" -int 40
@@ -217,16 +299,16 @@ defaults write "$D/Library/Preferences/com.apple.keyboardtype" keyboardtype -dic
 #    desktop (Finder/Dock) never starts. The watchdog ends a stuck IndexSettings so login
 #    continues, then removes itself once the runtime user's Finder is running.
 mkdir -p "$D/Library/WSM" "$D/Library/LaunchDaemons"
-cat > "$D/Library/WSM/first-login-watchdog.sh" <<'EOF'
+cat > "$D/Library/WSM/first-login-watchdog.sh" <<EOF
 #!/bin/sh
 i=0
-while [ $i -lt 240 ]; do
-    if pgrep -x Finder >/dev/null 2>&1 && [ "$(stat -f %Su /dev/console)" = wsm ]; then break; fi
-    for pid in $(pgrep -f SettingsUAUPlugin.bundle/Contents/Resources/IndexSettings); do
-        et=$(ps -o etime= -p "$pid" | tr -d ' ')
-        case "$et" in *:*:*|[2-9]:*|1[0-9]:*) kill "$pid" ;; esac   # running > 2 minutes
+while [ \$i -lt 240 ]; do
+    if pgrep -x Finder >/dev/null 2>&1 && [ "\$(stat -f %Su /dev/console)" = "$U" ]; then break; fi
+    for pid in \$(pgrep -f SettingsUAUPlugin.bundle/Contents/Resources/IndexSettings); do
+        et=\$(ps -o etime= -p "\$pid" | tr -d ' ')
+        case "\$et" in *:*:*|[2-9]:*|1[0-9]:*) kill "\$pid" ;; esac
     done
-    i=$((i + 1)); sleep 5
+    i=\$((i + 1)); sleep 5
 done
 launchctl bootout system/com.wsm.firstlogin 2>/dev/null
 rm -f /Library/LaunchDaemons/com.wsm.firstlogin.plist
