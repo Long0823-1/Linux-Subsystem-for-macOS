@@ -1,0 +1,59 @@
+#include "wsm/guest_bridge.hpp"
+#include <arpa/inet.h>
+#include <chrono>
+#include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+namespace wsm::runtime {
+namespace {
+bool recv_exact(int s,void* buf,size_t len){auto*p=static_cast<uint8_t*>(buf);while(len){ssize_t n=::recv(s,p,len,0);if(n<=0)return false;p+=n;len-=static_cast<size_t>(n);}return true;}
+bool send_exact(int s,const void* buf,size_t len){auto*p=static_cast<const uint8_t*>(buf);while(len){ssize_t n=::send(s,p,len,MSG_NOSIGNAL);if(n<=0)return false;p+=n;len-=static_cast<size_t>(n);}return true;}
+}
+GuestBridge::GuestBridge(compositor::RootlessCompositor& c,services::ClipboardBridge& cb,services::WasapiAudioBridge& a)
+ :compositor_(c),clipboard_(cb),audio_(a){}
+GuestBridge::~GuestBridge(){stop();}
+void GuestBridge::start(const std::string& host,uint16_t port){if(running_.exchange(true))return;host_=host;port_=port;thread_=std::thread(&GuestBridge::io_loop,this);}
+void GuestBridge::stop(){
+ if(!running_.exchange(false))return;
+ {std::lock_guard<std::mutex> lk(send_mutex_);if(sock_!=~static_cast<uintptr_t>(0)){::shutdown(static_cast<int>(sock_),SHUT_RDWR);::close(static_cast<int>(sock_));sock_=~static_cast<uintptr_t>(0);}}
+ if(thread_.joinable())thread_.join();connected_=false;
+}
+bool GuestBridge::send_frame(proto::Channel ch,proto::MsgType type,const void* payload,uint32_t size){
+ if(!connected_)return false;std::lock_guard<std::mutex> lk(send_mutex_);if(sock_==~static_cast<uintptr_t>(0))return false;
+ proto::FrameHeader hdr{};hdr.channel=static_cast<uint16_t>(ch);hdr.type=static_cast<uint16_t>(type);hdr.seq=seq_.fetch_add(1);hdr.payload_size=size;
+ int s=static_cast<int>(sock_);if(!send_exact(s,&hdr,sizeof(hdr)))return false;if(size&&payload&&!send_exact(s,payload,size))return false;events_tx_++;return true;
+}
+void GuestBridge::io_loop(){
+ std::vector<uint8_t> payload;
+ while(running_){
+  int s=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+  if(s<0){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+  sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port_);
+  if(::inet_pton(AF_INET,host_.c_str(),&addr.sin_addr)!=1||::connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0){::close(s);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+  {std::lock_guard<std::mutex> lk(send_mutex_);sock_=static_cast<uintptr_t>(s);}connected_=true;
+  while(running_){
+   proto::FrameHeader hdr{};if(!recv_exact(s,&hdr,sizeof(hdr))||!proto::validate_header(hdr))break;
+   payload.resize(hdr.payload_size);if(hdr.payload_size&&!recv_exact(s,payload.data(),hdr.payload_size))break;
+   frames_rx_++;auto type=static_cast<proto::MsgType>(hdr.type);
+   if(type==proto::MsgType::WindowCreated||type==proto::MsgType::WindowUpdated){
+     if(payload.size()>=sizeof(proto::WindowDescriptor)){proto::WindowDescriptor d{};std::memcpy(&d,payload.data(),sizeof(d));size_t max_title=payload.size()-sizeof(d);size_t tlen=std::min<size_t>(d.title_len,max_title);compositor_.create_or_update_window(d,std::string(reinterpret_cast<const char*>(payload.data()+sizeof(d)),tlen));}
+   }else if(type==proto::MsgType::WindowDestroyed){
+     if(payload.size()>=sizeof(uint64_t)){uint64_t id=0;std::memcpy(&id,payload.data(),sizeof(id));compositor_.destroy_window(id);}
+   }else if(type==proto::MsgType::WindowFrame){
+     if(payload.size()>sizeof(proto::WindowFrameHeader)){proto::WindowFrameHeader fh{};std::memcpy(&fh,payload.data(),sizeof(fh));size_t avail=payload.size()-sizeof(fh);size_t need=static_cast<size_t>(fh.stride)*fh.height;
+       if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);}
+   }else if(type==proto::MsgType::ClipboardData){
+     if(!payload.empty())clipboard_.set_host_text(std::string(reinterpret_cast<const char*>(payload.data()),payload.size()));
+   }else if(type==proto::MsgType::AudioPcmOut){
+     if(payload.size()>sizeof(proto::AudioPcmHeader)){proto::AudioPcmHeader ah{};std::memcpy(&ah,payload.data(),sizeof(ah));size_t avail=payload.size()-sizeof(ah);size_t need=static_cast<size_t>(ah.frame_count)*ah.channels*sizeof(float);
+       if(need>0&&need<=avail)audio_.write_float_pcm(reinterpret_cast<const float*>(payload.data()+sizeof(ah)),ah.frame_count);}
+   }
+  }
+  connected_=false;
+  {std::lock_guard<std::mutex> lk(send_mutex_);if(sock_!=~static_cast<uintptr_t>(0)){::close(static_cast<int>(sock_));sock_=~static_cast<uintptr_t>(0);}}
+ }
+}
+} // namespace wsm::runtime

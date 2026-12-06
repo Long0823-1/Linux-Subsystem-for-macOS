@@ -1,3 +1,4 @@
+if(WIN32)
 add_library(wsm-appman STATIC
     src/app_registry.cpp
     src/guest_bridge.cpp
@@ -75,3 +76,29 @@ foreach(t wsm wsmd WsmManager wsmlaunch)
     add_dependencies(${t} wsm_icon_res)
     target_link_options(${t} PRIVATE "${WSM_RES}")
 endforeach()
+
+else()
+add_library(wsm-appman STATIC
+    src/app_registry.cpp
+    src/guest_bridge_linux.cpp
+    src/shell_integration_linux.cpp
+    src/provisioner_linux.cpp
+    src/smbios.cpp
+    src/webdav_server_linux.cpp
+    src/updater_linux.cpp
+)
+target_include_directories(wsm-appman PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(wsm-appman PUBLIC wsm-core wsm-compositor wsm-services pthread)
+
+add_executable(wsm src/wsm_cli_linux.cpp)
+target_link_libraries(wsm PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
+
+add_executable(wsmd src/wsmd_linux.cpp)
+target_link_libraries(wsmd PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
+
+add_executable(WsmManager src/wsm_cli_linux.cpp)
+target_link_libraries(WsmManager PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
+
+add_executable(wsmlaunch src/wsm_cli_linux.cpp)
+target_link_libraries(wsmlaunch PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
+endif()

@@ -20,6 +20,7 @@ enum class VmState {
 
 struct VmConfig {
     std::string name = "wsm-default";
+#ifdef _WIN32
     std::string qemu_binary = wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe";
     std::string ovmf_code_path = wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\OVMF_CODE.fd";
     std::string ovmf_vars_path = wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\OVMF_VARS.fd";
@@ -28,17 +29,32 @@ struct VmConfig {
     std::string reims_rom_path = wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\prebuilt\\ReimsGraphics-4da5fbb5f7090a4f.rom";
     std::string shared_dir = wsm::core::resolve_wsm_root() + "\\fs";
     std::string log_dir = wsm::core::resolve_wsm_root() + "\\logs";
+#else
+    std::string qemu_binary = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
+    std::string ovmf_code_path = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/OVMF_CODE.fd";
+    std::string ovmf_vars_path = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/OVMF_VARS.fd";
+    std::string opencore_disk = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/opencore.qcow2";
+    std::string system_disk = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/disk.qcow2";
+    std::string reims_rom_path = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
+    std::string shared_dir = wsm::core::resolve_wsm_root() + "/fs";
+    std::string log_dir = wsm::core::resolve_wsm_root() + "/logs";
+    std::string qmp_socket = wsm::core::resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default/qmp.sock";
+    std::string display_backend = "none"; // none, gtk, sdl, vnc
+    std::string audio_backend = "none";   // none, pa, pipewire, alsa, sdl
+    bool enable_kvm = true;
+    bool allow_missing_opencore = false;
+#endif
 
     uint32_t vcpus = 6;
     uint32_t ram_mb = 5120;
     uint32_t display_width = 1920;
     uint32_t display_height = 1080;
-    bool headless = true; // REIMS_VGPU_WINDOW=0 for rootless mode
+    bool headless = true;
     bool enable_reims_vgpu = true;
     bool enable_whpx = true;
 
     uint16_t qmp_port = 4444;
-    uint16_t agent_port = 4445;     // Host <-> Guest WSM agent bridge
+    uint16_t agent_port = 4445;
     uint16_t ssh_forward_port = 2222;
     std::string smc_osk = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 };
@@ -63,6 +79,9 @@ public:
     VmManager& operator=(const VmManager&) = delete;
 
     std::string build_qemu_command(const VmConfig& cfg) const;
+#ifndef _WIN32
+    std::vector<std::string> build_qemu_argv(const VmConfig& cfg) const;
+#endif
 
     bool start(const VmConfig& cfg, std::string& err);
     bool stop_graceful(uint32_t timeout_ms = 10000);

@@ -1,4 +1,5 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
 #include <filesystem>
@@ -91,3 +92,59 @@ inline void compute_recommended_guest_resources(uint32_t& out_vcpus, uint32_t& o
 }
 
 } // namespace wsm::core
+
+#else
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <limits.h>
+
+namespace wsm::core {
+inline std::string linux_home_dir() {
+    if (const char* h = std::getenv("HOME"); h && *h) return h;
+    return "/tmp";
+}
+inline std::string linux_xdg_dir(const char* env_name, const char* fallback_suffix) {
+    if (const char* v = std::getenv(env_name); v && *v) return v;
+    return (std::filesystem::path(linux_home_dir()) / fallback_suffix).string();
+}
+inline std::string resolve_wsm_root() {
+    namespace fs = std::filesystem;
+    if (const char* v = std::getenv("WSM_ROOT"); v && *v) return v;
+    fs::path cfg = fs::path(linux_xdg_dir("XDG_CONFIG_HOME", ".config")) / "wsm" / "root.txt";
+    std::ifstream f(cfg); std::string line;
+    if (std::getline(f, line)) {
+        while (!line.empty() && (line.back()=='\r'||line.back()=='\n'||line.back()==' ')) line.pop_back();
+        if (!line.empty()) return line;
+    }
+    char exe[PATH_MAX]{}; ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe)-1);
+    if (n > 0) {
+        fs::path p = fs::path(std::string(exe, static_cast<size_t>(n))).parent_path();
+        for (int up=0; up<5; ++up) {
+            if (fs::exists(p/"src"/"wsm-manager") || fs::exists(p/"ui")) return p.string();
+            if (!p.has_parent_path() || p==p.parent_path()) break;
+            p=p.parent_path();
+        }
+    }
+    return (fs::path(linux_xdg_dir("XDG_DATA_HOME", ".local/share")) / "wsm").string();
+}
+inline bool save_wsm_root(const std::string& new_root) {
+    namespace fs = std::filesystem; std::error_code ec;
+    fs::path dir = fs::path(linux_xdg_dir("XDG_CONFIG_HOME", ".config")) / "wsm";
+    fs::create_directories(dir, ec);
+    std::ofstream f(dir/"root.txt", std::ios::trunc); if (!f) return false;
+    f << new_root << "\n"; return static_cast<bool>(f);
+}
+inline void compute_recommended_guest_resources(uint32_t& out_vcpus, uint32_t& out_ram_mb) {
+    unsigned threads = std::thread::hardware_concurrency(); if (!threads) threads=4;
+    out_vcpus = threads>=12?6:(threads>=8?4:2);
+    uint64_t total_mb=8192; std::ifstream f("/proc/meminfo"); std::string k; uint64_t kb=0; std::string unit;
+    while (f>>k>>kb>>unit) if (k=="MemTotal:") { total_mb=kb/1024; break; }
+    uint64_t target=(total_mb/3/1024)*1024; if(target<4096)target=4096; if(target>12288)target=12288;
+    out_ram_mb=static_cast<uint32_t>(target);
+}
+} // namespace wsm::core
+#endif

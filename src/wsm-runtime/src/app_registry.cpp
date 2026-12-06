@@ -1,7 +1,12 @@
 #include "wsm/paths.hpp"
 #include "wsm/app_registry.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -271,21 +276,33 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     auto run_7z = [](const std::string& archive, const fs::path& out_dir) -> int {
         std::error_code ec;
         fs::create_directories(out_dir, ec);
-        // Use CreateProcessA directly (never std::system / cmd.exe quote mangling!)
+#ifdef _WIN32
         std::string cmd = "\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -o\"" + out_dir.string() + "\" \"" + archive + "\"";
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessA("C:\\Program Files\\7-Zip\\7z.exe", cmd.data(),
-                            nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            return 99;
+        STARTUPINFOA si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+        if (!CreateProcessA("C:\\Program Files\\7-Zip\\7z.exe", cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return 99;
+        WaitForSingleObject(pi.hProcess, 120000); DWORD exit_code = 0; GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return static_cast<int>(exit_code);
+#else
+        const char* tools[] = {"7z", "7zz", "bsdtar"};
+        for (const char* tool : tools) {
+            pid_t pid = ::fork(); if (pid < 0) return 99;
+            if (pid == 0) {
+                std::string out = "-o" + out_dir.string();
+                if (std::string(tool) == "bsdtar") {
+                    char* argv[] = {const_cast<char*>(tool), const_cast<char*>("-xf"), const_cast<char*>(archive.c_str()), const_cast<char*>("-C"), const_cast<char*>(out_dir.c_str()), nullptr};
+                    ::execvp(argv[0], argv);
+                } else {
+                    char* argv[] = {const_cast<char*>(tool), const_cast<char*>("x"), const_cast<char*>("-y"), const_cast<char*>(out.c_str()), const_cast<char*>(archive.c_str()), nullptr};
+                    ::execvp(argv[0], argv);
+                }
+                _exit(127);
+            }
+            int st = 0; ::waitpid(pid, &st, 0);
+            int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+            if (rc != 127) return rc;
         }
-        WaitForSingleObject(pi.hProcess, 120000);
-        DWORD exit_code = 0;
-        GetExitCodeProcess(pi.hProcess, &exit_code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return static_cast<int>(exit_code);
+        return 99;
+#endif
     };
 
     // Finds a genuine top-level .app bundle (valid Info.plist + MacOS executable, ignoring nested Frameworks/*.app helpers and __MACOSX)
@@ -298,8 +315,8 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             if (entry.path().extension() != ".app") continue;
             std::string s = entry.path().string();
             if (s.find("__MACOSX") != std::string::npos) continue;
-            if (s.find("\\Contents\\Frameworks\\") != std::string::npos) continue;
-            if (s.find("\\Contents\\Library\\") != std::string::npos) continue;
+            if (s.find("/Contents/Frameworks/") != std::string::npos) continue;
+            if (s.find("/Contents/Library/") != std::string::npos) continue;
             if (!fs::exists(entry.path() / "Contents" / "Info.plist", ec)) continue;
             if (!fs::exists(entry.path() / "Contents" / "MacOS", ec)) continue;
 
@@ -344,13 +361,13 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     if (fs::is_regular_file(path)) {
         // Also stage original package into W:\Applications (F:\WSM\fs\Applications) for native guest-side installation
         std::error_code copy_ec;
-        fs::create_directories(wsm::core::resolve_wsm_root() + "\\fs\\Applications", copy_ec);
-        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + "\\fs\\Applications") / fs::path(path).filename(),
+        fs::create_directories(wsm::core::resolve_wsm_root() + "/fs/Applications", copy_ec);
+        fs::copy_file(path, fs::path(wsm::core::resolve_wsm_root() + "/fs/Applications") / fs::path(path).filename(),
                       fs::copy_options::overwrite_existing, copy_ec);
 
         if (is_nested_container(path)) {
             std::string stem = fs::path(path).stem().string();
-            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + "\\runtime\\apps\\extracted") / stem;
+            fs::path extract_dir = fs::path(wsm::core::resolve_wsm_root() + "/runtime/apps/extracted") / stem;
             std::error_code ec;
             fs::remove_all(extract_dir, ec);
 
@@ -359,7 +376,7 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             // even though all regular files and Info.plist/Mach-O binaries extracted cleanly.
             int rc = run_7z(path, extract_dir);
             if (rc == 99) {
-                err = "7-Zip executable not found at C:\\Program Files\\7-Zip\\7z.exe";
+                err = "Archive extractor not found (install 7-Zip: 7z/7zz, or bsdtar)";
                 return false;
             }
             if (rc >= 2 && fs::is_empty(extract_dir, ec)) {
@@ -395,7 +412,7 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
             }
 
             if (!found_app) {
-                err = "No valid macOS .app bundle found inside extracted package (staged original in W:\\Applications for native macOS installation).";
+                err = "No valid macOS .app bundle found inside extracted package (staged original in fs/Applications for native macOS installation).";
                 return false;
             }
         }

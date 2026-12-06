@@ -1,15 +1,8 @@
-add_library(wsm-compositor STATIC
-    src/compositor.cpp
-)
-
-target_include_directories(wsm-compositor PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-)
-
-target_link_libraries(wsm-compositor PUBLIC
-    wsm-proto
-    d3d11
-    dxgi
-    dcomp
-    user32
-)
+if(WIN32)
+    add_library(wsm-compositor STATIC src/compositor.cpp)
+    target_link_libraries(wsm-compositor PUBLIC wsm-proto d3d11 dxgi dcomp user32)
+else()
+    add_library(wsm-compositor STATIC src/compositor_linux.cpp)
+    target_link_libraries(wsm-compositor PUBLIC wsm-proto ${CMAKE_DL_LIBS})
+endif()
+target_include_directories(wsm-compositor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

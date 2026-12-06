@@ -1,3 +1,16 @@
+if(NOT WIN32)
+    add_executable(wsm_linux_tests wsm_linux_tests.cpp)
+    target_link_libraries(wsm_linux_tests PRIVATE wsm-core wsm-compositor wsm-services wsm-appman)
+    add_test(NAME wsm_linux_tests COMMAND wsm_linux_tests)
+    find_program(WSM_TEST_BASH NAMES bash)
+    if(WSM_TEST_BASH)
+        add_test(NAME wsm_stage_installer_tests COMMAND "${WSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
+    endif()
+    return()
+endif()
+
 add_executable(wsm_core_tests wsm_core_tests.cpp)
 target_link_libraries(wsm_core_tests PRIVATE
     wsm-core

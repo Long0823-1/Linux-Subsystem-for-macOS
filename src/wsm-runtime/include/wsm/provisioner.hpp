@@ -57,6 +57,9 @@ public:
     // runtime, in the background: repairs a runtime WSM can't log in to, and tests the step on a
     // copy (vm/ssh_port of that copy). Progress and result come through snapshot().
     bool repair_first_boot(const std::string& vm, int ssh_port, std::string& err);
+    // Linux: run reims-ctl (doctor/create/start/show/command/...) with the
+    // WSM runtime layout as XDG_DATA_HOME/XDG_CACHE_HOME, capturing output.
+    int reims(const std::string& args, std::string* out = nullptr) const;
 
 private:
     void run();
@@ -87,7 +90,6 @@ private:
     bool click_blue_button(int* clicked_step = nullptr); // Apple's first-run "Get Started"/"Continue", if on screen
 
     // helpers
-    int reims(const std::string& args, std::string* out = nullptr) const;
     bool vm_running() const;
     uint64_t runtime_free_bytes() const;
     bool out_of_space(uint64_t reserve_bytes);

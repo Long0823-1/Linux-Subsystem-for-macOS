@@ -15,6 +15,13 @@ struct WhpxCapabilities {
     std::string error_detail;
 };
 
+struct KvmCapabilities {
+    bool device_present = false;
+    bool accessible = false;
+    int api_version = 0;
+    std::string error_detail;
+};
+
 struct GpuAdapterInfo {
     std::string name;
     uint32_t vendor_id = 0;
@@ -36,12 +43,14 @@ struct HostSystemReport {
     uint64_t total_ram_bytes = 0;
     uint64_t avail_ram_bytes = 0;
     WhpxCapabilities whpx;
+    KvmCapabilities kvm;
     GpuAdapterInfo primary_gpu;
     std::string wsm_root;
     uint64_t storage_free_bytes = 0;
 };
 
 WhpxCapabilities probe_whpx(bool verify_partition_lifecycle = true);
+KvmCapabilities probe_kvm();
 GpuAdapterInfo probe_primary_gpu();
 HostSystemReport probe_host_system(const std::string& wsm_root = wsm::core::resolve_wsm_root() + "");
 std::string host_report_to_json(const HostSystemReport& r);

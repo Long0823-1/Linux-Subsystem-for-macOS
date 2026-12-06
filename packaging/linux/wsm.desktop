@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=WSM
+Comment=macOS apps on Linux
+Exec=WsmManager
+Icon=wsm
+Terminal=false
+Categories=Utility;
+StartupWMClass=WsmManager
