@@ -96,6 +96,12 @@ EOF
 chmod +x "$WRAPPER"
 echo "    entry: $WRAPPER"
 
+# Desktop shortcut for this isolated instance: placed on the user's real
+# Linux desktop (XDG user-dirs), with this instance's root/VM/ports
+# embedded so it opens this Manager, not the default one.
+( . "$ENV_FILE"; "$HOME/.local/bin/lsm" desktop-shortcut ) || \
+  echo "    WARNING: desktop shortcut could not be created" >&2
+
 # Session environment for the rootless compositor/clipboard.
 if command -v systemctl >/dev/null 2>&1; then
   eval "$(systemctl --user show-environment 2>/dev/null | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)=' || true)"

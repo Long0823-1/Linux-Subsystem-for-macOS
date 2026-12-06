@@ -234,19 +234,51 @@ touch "$H/.hushlogin"
 touch "$D/.metadata_never_index" 2>/dev/null || true
 log "runtime profile applied"
 
-# 5b. User-chosen language/region/keyboard/time zone.
-LOCALE="${LANGUAGE}_${REGION}"
+# 5b. User-chosen language/region/keyboard/time zone. Any combination is
+# allowed: the locale is language(+script) with the chosen region (a region
+# already inside the language tag is replaced, never duplicated), English is
+# added as the fallback preferred language so an unlocalized choice still
+# boots to a usable desktop, and ABC is always enabled next to the chosen
+# keyboard/input method so typing can never be stranded.
+LOCALE_BASE=$(printf %s "$LANGUAGE" | awk -F- '{print $1 (length($2)==4 ? "-" $2 : "")}')
+LOCALE="${LOCALE_BASE}_${REGION}"
 for gp in "$H/Library/Preferences/.GlobalPreferences.plist" \
           "$D/Library/Preferences/.GlobalPreferences.plist"; do
     mkdir -p "$(dirname "$gp")"
-    defaults write "$gp" AppleLanguages -array "$LANGUAGE"
+    case "$LANGUAGE" in
+        en|en-*) defaults write "$gp" AppleLanguages -array "$LANGUAGE" ;;
+        *)       defaults write "$gp" AppleLanguages -array "$LANGUAGE" "en" ;;
+    esac
     defaults write "$gp" AppleLocale -string "$LOCALE"
 done
-defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleEnabledInputSources -array \
-    "{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = '$KEYBOARD'; }" 2>/dev/null || true
-defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleSelectedInputSources -array \
-    "{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = '$KEYBOARD'; }" 2>/dev/null || true
-defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleCurrentKeyboardLayoutInputSourceID -string "$KEYBOARD" 2>/dev/null || true
+ABC_ENTRY="{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = 'com.apple.keylayout.ABC'; }"
+case "$KEYBOARD" in
+    com.apple.inputmethod.*)
+        IM_BUNDLE=$(printf %s "$KEYBOARD" | awk -F. '{if (NF>4) print $1"."$2"."$3"."$4; else print $0}')
+        defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleEnabledInputSources -array \
+            "{ 'Bundle ID' = '$IM_BUNDLE'; InputSourceKind = 'Keyboard Input Method'; }" \
+            "{ 'Input Mode' = '$KEYBOARD'; InputSourceKind = 'Input Mode'; }" \
+            "$ABC_ENTRY" 2>/dev/null || true
+        defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleSelectedInputSources -array \
+            "{ 'Input Mode' = '$KEYBOARD'; InputSourceKind = 'Input Mode'; }" 2>/dev/null || true
+        defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleCurrentKeyboardLayoutInputSourceID \
+            -string "com.apple.keylayout.ABC" 2>/dev/null || true
+        ;;
+    *)
+        KB_ENTRY="{ InputSourceKind = 'Keyboard Layout'; 'KeyboardLayout ID' = 0; 'KeyboardLayout Name' = '$KEYBOARD'; }"
+        if [ "$KEYBOARD" = "com.apple.keylayout.ABC" ]; then
+            defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleEnabledInputSources -array \
+                "$KB_ENTRY" 2>/dev/null || true
+        else
+            defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleEnabledInputSources -array \
+                "$KB_ENTRY" "$ABC_ENTRY" 2>/dev/null || true
+        fi
+        defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleSelectedInputSources -array \
+            "$KB_ENTRY" 2>/dev/null || true
+        defaults write "$H/Library/Preferences/com.apple.HIToolbox" AppleCurrentKeyboardLayoutInputSourceID \
+            -string "$KEYBOARD" 2>/dev/null || true
+        ;;
+esac
 mkdir -p "$D/private/etc"
 ln -sfn "/usr/share/zoneinfo/$TIMEZONE" "$D/private/etc/localtime"
 defaults write "$H/Library/Preferences/com.apple.datetime" TimeZoneName -string "$TIMEZONE" 2>/dev/null || true

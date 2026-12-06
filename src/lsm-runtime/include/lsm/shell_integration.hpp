@@ -21,4 +21,10 @@ void remove_app_shortcuts(const std::string& app_name, const std::string& bundle
 
 bool register_windows_shell_associations(const std::string& lsm_exe_path, std::string& err);
 
+// Creates (idempotently) the "Linux Subsystem for macOS" shortcut on the
+// user's Linux desktop, opening the Manager. An isolated instance embeds
+// its own root/VM/ports in the shortcut. An existing foreign file with the
+// same name is never overwritten; a numbered name is used instead.
+bool create_manager_desktop_shortcut(std::string& out_path, std::string& err);
+
 } // namespace lsm::runtime

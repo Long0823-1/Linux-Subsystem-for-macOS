@@ -93,44 +93,292 @@ const VIEWS = {
 
   account() {
     const a = S.account;
+    const catalog = window.LSM_LOCALE_CATALOG || { languages: [], regions: [], keyboards: [], timezones: [], regionSuggestions: {}, meta: { counts: {} } };
+    const counts = catalog.meta.counts || {};
+    const comboField = (id, label, hint) => `
+      <div class="field" data-field="${id}">
+        <label class="field-label" for="${id}">${label}</label>
+        <div class="combo" id="${id}-combo">
+          <input id="${id}" class="combo-input" type="text" role="combobox" aria-expanded="false"
+                 aria-controls="${id}-list" aria-autocomplete="list" autocomplete="off"
+                 spellcheck="false" placeholder="Search…">
+          <button type="button" class="combo-toggle" tabindex="-1" aria-hidden="true">▾</button>
+          <ul class="combo-list" id="${id}-list" role="listbox" hidden></ul>
+        </div>
+        <p class="field-note" id="${id}-note">${hint || ""}</p>
+      </div>`;
     pane.innerHTML = `
       <h2>Your macOS account</h2>
-      <p class="lede">Choose freely. These settings are applied during installation, and macOS opens on your desktop with auto-login. Defaults are only suggestions.</p>
-      <div class="form-grid">
-        <label>Account name<input id="acct-username" autocomplete="username" placeholder="e.g. taro"></label>
-        <label>Display name<input id="acct-display" autocomplete="name" placeholder="e.g. Taro Yamada"></label>
-        <label>Password<input id="acct-password" type="password" autocomplete="new-password"></label>
-        <label>Confirm password<input id="acct-password2" type="password" autocomplete="new-password"></label>
-        <label>Language<input id="acct-language" list="lang-list"><datalist id="lang-list"><option value="ja-JP"><option value="en-US"><option value="en-GB"><option value="ko-KR"><option value="zh-Hans-CN"></datalist></label>
-        <label>Region<input id="acct-region" list="region-list"><datalist id="region-list"><option value="JP"><option value="US"><option value="GB"><option value="KR"><option value="CN"></datalist></label>
-        <label>Keyboard<input id="acct-keyboard" list="kbd-list"><datalist id="kbd-list"><option value="com.apple.keylayout.Japanese"><option value="com.apple.keylayout.US"><option value="com.apple.keylayout.British"><option value="com.apple.keylayout.Korean"><option value="com.apple.keylayout.PinyinKeyboard"></datalist></label>
-        <label>Time zone<input id="acct-timezone" list="tz-list"><datalist id="tz-list"><option value="Asia/Tokyo"><option value="UTC"><option value="America/Los_Angeles"><option value="Europe/London"><option value="Asia/Seoul"></datalist></label>
-      </div>
-      <div id="account-error"></div>
-      <p class="fine">The password is sent only to the local daemon, is not saved in settings, and is erased after setup is applied.</p>`;
-    const set = (id, v) => { document.getElementById(id).value = v || ""; };
-    set("acct-username", a.username); set("acct-display", a.display_name);
-    set("acct-language", a.language); set("acct-region", a.region);
-    set("acct-keyboard", a.keyboard); set("acct-timezone", a.timezone);
+      <p class="lede">Choose freely — every combination works. These settings are applied during
+        installation, and macOS opens on your desktop with auto-login. Defaults are only suggestions
+        and never overwrite your choices.</p>
+      <section class="form-section" aria-labelledby="acct-section-account">
+        <h3 id="acct-section-account">Account</h3>
+        <div class="form-grid">
+          <div class="field" data-field="acct-username">
+            <label class="field-label" for="acct-username">Account name</label>
+            <input id="acct-username" autocomplete="username" placeholder="e.g. taro" spellcheck="false">
+            <p class="field-note">Lowercase letters, digits, - or _ · used for the home folder</p>
+          </div>
+          <div class="field" data-field="acct-display">
+            <label class="field-label" for="acct-display">Display name</label>
+            <input id="acct-display" autocomplete="name" placeholder="e.g. Taro Yamada">
+            <p class="field-note">Shown on the macOS login screen and in sharing</p>
+          </div>
+          <div class="field" data-field="acct-password">
+            <label class="field-label" for="acct-password">Password</label>
+            <input id="acct-password" type="password" autocomplete="new-password">
+            <p class="field-note">4–128 characters</p>
+          </div>
+          <div class="field" data-field="acct-password2">
+            <label class="field-label" for="acct-password2">Confirm password</label>
+            <input id="acct-password2" type="password" autocomplete="new-password">
+            <p class="field-note">Type the same password again</p>
+          </div>
+        </div>
+      </section>
+      <section class="form-section" aria-labelledby="acct-section-locale">
+        <h3 id="acct-section-locale">Language &amp; region</h3>
+        <p class="form-section-note">Search by name or code. ${counts.languages || ""} languages,
+          ${counts.regions || ""} regions, ${counts.keyboards || ""} macOS keyboards / input methods and
+          ${counts.timezones || ""} IANA time zones — the whole world, freely combined.</p>
+        <div class="form-grid">
+          ${comboField("acct-language", "Language")}
+          ${comboField("acct-region", "Region")}
+          ${comboField("acct-keyboard", "Keyboard")}
+          ${comboField("acct-timezone", "Time zone")}
+        </div>
+        <div class="suggestions" id="locale-suggestions" hidden></div>
+      </section>
+      <div id="account-error" aria-live="assertive"></div>
+      <p class="fine password-note">The password is sent only to the local daemon, is not saved in
+        settings, and is erased after setup is applied.</p>`;
+    document.getElementById("acct-username").value = a.username || "";
+    document.getElementById("acct-display").value = a.display_name || "";
+
+    const combos = {};
+    const supportNote = {
+      "acct-language": (e) => !e ? "" :
+        e.support === "macos" ? `macOS system language · ${e.value}` :
+        e.support === "family" ? `Regional variant of a macOS system language · ${e.value}` :
+        e.custom ? `Custom language tag · ${e.value} — kept as preferred language; unlocalized macOS UI falls back to English` :
+        `Not a macOS system language · ${e.value} — kept as preferred language; macOS UI falls back to English`,
+      "acct-region": (e) => e ? `Formats, calendar and store region · ${e.value}` : "",
+      "acct-keyboard": (e) => !e ? "" : e.custom
+        ? `Custom input-source ID · ${e.value} — ABC is also enabled, so you can always type`
+        : `macOS input source · ${e.value}`,
+      "acct-timezone": (e) => e ? `IANA time zone · ${e.value}${e.detail ? " · " + e.detail : ""}` : "",
+    };
+    const initCombo = (id, entries, initial, customPattern, normalize) => {
+      const input = document.getElementById(id);
+      const list = document.getElementById(id + "-list");
+      const note = document.getElementById(id + "-note");
+      const byValue = new Map(entries.map((e) => [e.value.toLowerCase(), e]));
+      for (const e of entries) e._search = `${e.label} ${e.detail || ""} ${e.value}`.toLowerCase();
+      let selected = byValue.get(String(initial || "").toLowerCase()) ||
+        (initial ? { value: initial, label: initial, detail: initial, custom: true } : null);
+      let active = -1, rendered = [], dirty = false;
+      const showNote = () => { note.textContent = supportNote[id](selected); };
+      const setSelected = (entry, announce = true) => {
+        selected = entry; dirty = false;
+        input.value = entry ? entry.label : "";
+        input.dataset.value = entry ? entry.value : "";
+        input.removeAttribute("aria-invalid");
+        showNote();
+        if (announce) input.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const close = () => { list.hidden = true; input.setAttribute("aria-expanded", "false"); active = -1; };
+      const render = () => {
+        const q = dirty ? input.value.trim().toLowerCase() : "";
+        const matches = q
+          ? entries.filter((e) => e._search.includes(q))
+          : entries;
+        // Exact / prefix matches first so typing a code lands on it.
+        const ranked = q ? [...matches].sort((x, y) => {
+          const rank = (e) => e.value.toLowerCase() === q ? 0
+            : e.label.toLowerCase().startsWith(q) ? 1
+            : e.value.toLowerCase().startsWith(q) ? 2 : 3;
+          return rank(x) - rank(y);
+        }) : matches;
+        rendered = ranked.slice(0, 80);
+        list.innerHTML = "";
+        rendered.forEach((e, i) => {
+          const li = document.createElement("li");
+          li.className = "combo-option" + (selected && e.value === selected.value ? " selected" : "");
+          li.id = `${id}-opt-${i}`; li.setAttribute("role", "option");
+          li.setAttribute("aria-selected", String(!!selected && e.value === selected.value));
+          const badge = e.support === "macos" ? `<span class="combo-badge">macOS</span>`
+            : e.support === "family" ? `<span class="combo-badge soft">variant</span>`
+            : e.support === "additional" ? `<span class="combo-badge soft">preferred</span>` : "";
+          li.innerHTML = `<span class="combo-option-main"><span class="combo-option-label"></span>${badge}</span>
+                          <span class="combo-option-detail"></span>`;
+          li.querySelector(".combo-option-label").textContent = e.label;
+          li.querySelector(".combo-option-detail").textContent = e.detail || e.value;
+          li.addEventListener("mousedown", (ev) => { ev.preventDefault(); setSelected(e); close(); input.focus(); });
+          list.appendChild(li);
+        });
+        if (ranked.length > rendered.length || !rendered.length) {
+          const li = document.createElement("li");
+          li.className = "combo-more";
+          li.textContent = rendered.length
+            ? `${ranked.length - rendered.length} more — keep typing to narrow down`
+            : "No match in the catalog — a valid custom value is accepted";
+          list.appendChild(li);
+        }
+        list.hidden = false;
+        input.setAttribute("aria-expanded", "true");
+        active = -1; input.removeAttribute("aria-activedescendant");
+      };
+      const highlight = (i) => {
+        active = Math.max(-1, Math.min(rendered.length - 1, i));
+        list.querySelectorAll(".combo-option").forEach((li, j) => li.classList.toggle("active", j === active));
+        if (active >= 0) {
+          input.setAttribute("aria-activedescendant", `${id}-opt-${active}`);
+          list.children[active]?.scrollIntoView({ block: "nearest" });
+        } else input.removeAttribute("aria-activedescendant");
+      };
+      const commitTyped = () => {
+        if (!dirty) return true;
+        const text = input.value.trim();
+        const exact = byValue.get(text.toLowerCase()) ||
+          entries.find((e) => e.label.toLowerCase() === text.toLowerCase());
+        if (exact) { setSelected(exact); return true; }
+        const value = normalize ? normalize(text) : text;
+        if (customPattern && customPattern.test(value)) {
+          setSelected({ value, label: value, detail: value, custom: true });
+          return true;
+        }
+        return false;
+      };
+      input.addEventListener("focus", () => { render(); });
+      input.addEventListener("input", () => { dirty = true; render(); });
+      input.addEventListener("blur", () => {
+        setTimeout(() => {
+          close();
+          if (dirty && !commitTyped()) {
+            // Keep the typed text visible so validation can point at it.
+            input.dataset.value = normalize ? normalize(input.value.trim()) : input.value.trim();
+            selected = null; note.textContent = "";
+          }
+        }, 120);
+      });
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown") { ev.preventDefault(); if (list.hidden) render(); highlight(active + 1); }
+        else if (ev.key === "ArrowUp") { ev.preventDefault(); highlight(active - 1); }
+        else if (ev.key === "Enter") {
+          if (!list.hidden && active >= 0 && rendered[active]) {
+            ev.preventDefault(); setSelected(rendered[active]); close();
+          } else if (dirty) { ev.preventDefault(); if (commitTyped()) close(); }
+        } else if (ev.key === "Escape") { close(); }
+      });
+      document.getElementById(id + "-combo").querySelector(".combo-toggle")
+        .addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          if (list.hidden) { input.focus(); render(); } else close();
+        });
+      setSelected(selected, false);
+      combos[id] = {
+        get value() { commitTyped(); return input.dataset.value || ""; },
+        set value(v) {
+          const e = byValue.get(String(v).toLowerCase()) ||
+            { value: v, label: v, detail: v, custom: true };
+          setSelected(e);
+        },
+        entry: () => selected,
+        input,
+      };
+      return combos[id];
+    };
+
+    initCombo("acct-language", catalog.languages, a.language,
+      /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/);
+    initCombo("acct-region", catalog.regions, a.region, /^[A-Z]{2}$/,
+      (v) => v.toUpperCase());
+    initCombo("acct-keyboard", catalog.keyboards, a.keyboard,
+      /^[A-Za-z0-9._-]+$/);
+    initCombo("acct-timezone", catalog.timezones, a.timezone,
+      /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+$|^UTC$/);
+
+    // Region-based suggestions: offered, never applied on their own.
+    const suggestionBox = document.getElementById("locale-suggestions");
+    const labelOf = (entries, value) =>
+      (entries.find((e) => e.value === value) || {}).label || value;
+    const updateSuggestions = () => {
+      const region = combos["acct-region"].value;
+      const s = (catalog.regionSuggestions || {})[region];
+      suggestionBox.innerHTML = "";
+      if (!s) { suggestionBox.hidden = true; return; }
+      const chips = [];
+      const lang = (s.languages || []).find((v) => v !== combos["acct-language"].value);
+      if (lang) chips.push([`Language: ${labelOf(catalog.languages, lang)}`,
+        () => { combos["acct-language"].value = lang; updateSuggestions(); }]);
+      if (s.keyboard && s.keyboard !== combos["acct-keyboard"].value)
+        chips.push([`Keyboard: ${labelOf(catalog.keyboards, s.keyboard)}`,
+          () => { combos["acct-keyboard"].value = s.keyboard; updateSuggestions(); }]);
+      const tz = (s.timezones || []).find((v) => v !== combos["acct-timezone"].value);
+      if (tz && (s.timezones || []).length <= 3)
+        chips.push([`Time zone: ${tz}`,
+          () => { combos["acct-timezone"].value = tz; updateSuggestions(); }]);
+      if (!chips.length) { suggestionBox.hidden = true; return; }
+      const title = document.createElement("span");
+      title.className = "suggestions-title";
+      title.textContent = `Typical for ${labelOf(catalog.regions, region)} — optional, nothing changes unless you tap:`;
+      suggestionBox.appendChild(title);
+      for (const [text, fn] of chips) {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "suggestion-chip"; b.textContent = text;
+        b.onclick = fn; suggestionBox.appendChild(b);
+      }
+      suggestionBox.hidden = false;
+    };
+    for (const id of Object.keys(combos))
+      combos[id].input.addEventListener("change", updateSuggestions);
+    updateSuggestions();
+
     foot(["Continue", () => {
-      const get = (id) => document.getElementById(id).value.trim();
       const pw = document.getElementById("acct-password").value;
       const pw2 = document.getElementById("acct-password2").value;
-      S.account = { username: get("acct-username"), display_name: get("acct-display"),
-        language: get("acct-language"), region: get("acct-region").toUpperCase(),
-        keyboard: get("acct-keyboard"), timezone: get("acct-timezone") };
-      const errors = [];
-      if (!/^[a-z_][a-z0-9_-]{0,30}$/.test(S.account.username)) errors.push("Account name must start with a lowercase letter or _ and use lowercase letters, digits, - or _ (max 31).");
-      if (pw.length < 4 || pw.length > 128) errors.push("Password must be 4–128 characters.");
-      if (pw !== pw2) errors.push("Passwords do not match.");
-      if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(S.account.language)) errors.push("Language must be a tag such as ja-JP or en-US.");
-      if (!/^[A-Z]{2}$/.test(S.account.region)) errors.push("Region must be two letters, such as JP or US.");
-      if (!/^[A-Za-z0-9._-]+$/.test(S.account.keyboard)) errors.push("Keyboard must be a macOS input-source ID.");
-      if (!/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+$/.test(S.account.timezone) && S.account.timezone !== "UTC") errors.push("Time zone must be an IANA name such as Asia/Tokyo.");
+      S.account = {
+        username: document.getElementById("acct-username").value.trim(),
+        display_name: document.getElementById("acct-display").value.trim(),
+        language: combos["acct-language"].value,
+        region: combos["acct-region"].value.toUpperCase(),
+        keyboard: combos["acct-keyboard"].value,
+        timezone: combos["acct-timezone"].value,
+      };
+      const errors = []; // [fieldId, message]
+      if (!/^[a-z_][a-z0-9_-]{0,30}$/.test(S.account.username))
+        errors.push(["acct-username", "Account name must start with a lowercase letter or _ and use lowercase letters, digits, - or _ (max 31)."]);
+      if (!S.account.display_name)
+        errors.push(["acct-display", "Display name must not be empty."]);
+      if (pw.length < 4 || pw.length > 128)
+        errors.push(["acct-password", "Password must be 4–128 characters."]);
+      if (pw !== pw2)
+        errors.push(["acct-password2", "Passwords do not match."]);
+      if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(S.account.language) || S.account.language.length > 35)
+        errors.push(["acct-language", "Choose a language from the list, or enter a tag such as ja-JP."]);
+      if (!/^[A-Z]{2}$/.test(S.account.region))
+        errors.push(["acct-region", "Choose a region from the list, or enter a two-letter code such as JP."]);
+      if (!/^[A-Za-z0-9._-]{2,80}$/.test(S.account.keyboard))
+        errors.push(["acct-keyboard", "Choose a keyboard from the list, or enter a macOS input-source ID."]);
+      if (!(/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+$/.test(S.account.timezone) || S.account.timezone === "UTC"))
+        errors.push(["acct-timezone", "Choose a time zone from the list, or enter an IANA name such as Asia/Tokyo."]);
+      pane.querySelectorAll("[aria-invalid]").forEach((el) => el.removeAttribute("aria-invalid"));
       const box = document.getElementById("account-error"); box.innerHTML = "";
       if (errors.length) {
-        const e = document.createElement("div"); e.className = "err"; e.textContent = errors.join(" ");
-        box.appendChild(e); return;
+        const e = document.createElement("div"); e.className = "err"; e.setAttribute("role", "alert");
+        const head = document.createElement("b");
+        head.textContent = errors.length === 1 ? "One thing to fix:" : `${errors.length} things to fix:`;
+        e.appendChild(head);
+        const ul = document.createElement("ul"); ul.className = "err-list";
+        for (const [field, message] of errors) {
+          const li = document.createElement("li"); li.textContent = message; ul.appendChild(li);
+          document.getElementById(field)?.setAttribute("aria-invalid", "true");
+        }
+        e.appendChild(ul); box.appendChild(e);
+        document.getElementById(errors[0][0])?.focus();
+        box.scrollIntoView({ block: "nearest", behavior: reduceMotion ? "auto" : "smooth" });
+        return;
       }
       S.password = pw;
       document.getElementById("acct-password").value = "";
@@ -334,5 +582,5 @@ async function poll() {
 (async () => {
   const s = await api("/api/setup/progress");
   if (s.state && s.state !== "idle" && s.state !== "failed" && s.state !== "ready") { S.accepted = true; go("install"); }
-  else go(location.hash === "#done" ? "done" : "welcome");
+  else go(["#welcome","#runtime","#account","#done"].includes(location.hash) ? location.hash.slice(1) : "welcome");
 })();

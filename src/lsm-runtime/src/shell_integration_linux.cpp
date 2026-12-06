@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 namespace lsm::runtime {
@@ -119,4 +120,88 @@ bool register_windows_shell_associations(const std::string& lsm_exe_path,std::st
  ensure("application/x-apple-diskimage");ensure("application/vnd.apple.installer+xml");ensure("application/x-macos-app");
  std::ofstream out(mimeapps,std::ios::trunc);if(!out){err="cannot write "+mimeapps.string();return false;}out<<existing;return static_cast<bool>(out);
 }
+
+namespace {
+// The user's real desktop: XDG_DESKTOP_DIR when it names one, else
+// ~/.config/user-dirs.dirs, else ~/Desktop. An isolated instance points
+// XDG_DESKTOP_DIR inside its own root to keep Mac-app shortcuts separate;
+// the Manager shortcut itself belongs on the real desktop, so that case
+// falls through to user-dirs.
+fs::path real_desktop_dir(){
+ std::error_code ec;
+ if(const char* xdg=std::getenv("XDG_DESKTOP_DIR");xdg&&*xdg){
+   fs::path p=xdg;
+   fs::path root=core::resolve_lsm_root();
+   auto rel=p.lexically_relative(root);
+   bool inside_root=!rel.empty()&&*rel.begin()!="..";
+   if(!inside_root)return p;
+ }
+ fs::path cfg=fs::path(core::linux_xdg_dir("XDG_CONFIG_HOME",".config"))/"user-dirs.dirs";
+ // user-dirs.dirs lives in the real config home even for isolated instances.
+ if(const char* home=std::getenv("HOME");home&&*home)
+   cfg=fs::path(home)/".config"/"user-dirs.dirs";
+ std::ifstream in(cfg);std::string line;
+ while(std::getline(in,line)){
+   const std::string key="XDG_DESKTOP_DIR=";
+   if(line.rfind(key,0)!=0)continue;
+   std::string v=line.substr(key.size());
+   if(v.size()>=2&&v.front()=='"'&&v.back()=='"')v=v.substr(1,v.size()-2);
+   const std::string home_var="$HOME";
+   if(v.rfind(home_var,0)==0)v=core::linux_home_dir()+v.substr(home_var.size());
+   if(!v.empty()&&v.front()=='/')return v;
+ }
+ (void)ec;
+ return fs::path(core::linux_home_dir())/"Desktop";
+}
+std::string manager_icon(){
+ std::vector<fs::path> candidates={
+   exe_dir()/".."/"share"/"lsm"/"manager"/"lsm.png",
+   fs::path(core::linux_home_dir())/".local"/"share"/"icons"/"hicolor"/"256x256"/"apps"/"lsm.png",
+   exe_dir()/".."/".."/"src"/"lsm-manager"/"lsm.png",
+ };
+ for(auto& c:candidates){std::error_code ec;auto p=fs::weakly_canonical(c,ec);
+   if(fs::is_regular_file(p,ec))return p.string();}
+ return "lsm";
+}
+bool is_our_manager_shortcut(const fs::path& file){
+ std::ifstream in(file);if(!in)return false;
+ std::string content((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+ return content.find("X-LSM-Manager=true")!=std::string::npos;
+}
+} // namespace
+bool create_manager_desktop_shortcut(std::string& out_path,std::string& err){
+ fs::path dir=real_desktop_dir();
+ std::error_code ec;fs::create_directories(dir,ec);
+ if(!fs::is_directory(dir,ec)){err="desktop directory is not available: "+dir.string();return false;}
+ fs::path manager=exe_dir()/"LsmManager";
+ if(!fs::is_regular_file(manager,ec))
+   manager=fs::path(core::linux_home_dir())/".local"/"bin"/"LsmManager";
+ std::string exec=env_prefix()+exec_quote(manager.string());
+ std::string base=isolated_instance()
+   ? "Linux Subsystem for macOS ("+core::resolve_vm_name()+")"
+   : "Linux Subsystem for macOS";
+ std::string content="[Desktop Entry]\nType=Application\nVersion=1.0\n"
+   "Name="+base+"\n"
+   "Comment=Like WSL — but for macOS apps\n"
+   "Exec="+exec+"\n"
+   "Icon="+manager_icon()+"\n"
+   "Terminal=false\nCategories=Utility;\nStartupWMClass=LsmManager\n"
+   "X-LSM-Manager=true\n";
+ // Never clobber a foreign file: update ours in place, else number the name.
+ fs::path file;
+ for(int i=0;i<100;++i){
+   fs::path cand=dir/(base+(i?" ("+std::to_string(i+1)+")":"")+".desktop");
+   if(!fs::exists(cand,ec)||is_our_manager_shortcut(cand)){file=cand;break;}
+ }
+ if(file.empty()){err="no free shortcut name on the desktop";return false;}
+ fs::path tmp=file;tmp+=".tmp-lsm";
+ {std::ofstream f(tmp,std::ios::trunc);if(!f){err="cannot write "+tmp.string();return false;}
+  f<<content;f.close();if(!f){fs::remove(tmp,ec);err="cannot write "+tmp.string();return false;}}
+ ::chmod(tmp.c_str(),0755); // executable: KDE/GNOME trust the launcher
+ fs::rename(tmp,file,ec);
+ if(ec){fs::remove(tmp,ec);err="cannot place shortcut at "+file.string();return false;}
+ ::chmod(file.c_str(),0755);
+ out_path=file.string();err.clear();return true;
+}
+
 } // namespace lsm::runtime

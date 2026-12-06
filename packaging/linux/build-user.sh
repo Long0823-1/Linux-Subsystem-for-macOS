@@ -92,6 +92,11 @@ else
   echo "WARNING: Manager not installed; desktop entry not created/updated." >&2
 fi
 cp "$PREFIX/share/lsm/lsmd.service" "$HOME/.config/systemd/user/lsmd.service"
+# LSM Manager shortcut on the Linux desktop (idempotent; respects the XDG
+# desktop directory and never overwrites a foreign file).
+if [ "$MANAGER_OK" = 1 ] && [ -x "$PREFIX/bin/lsm" ]; then
+  "$PREFIX/bin/lsm" desktop-shortcut || echo "WARNING: desktop shortcut could not be created." >&2
+fi
 if [ -f "$PREFIX/share/lsm/manager/lsm.png" ]; then
   cp "$PREFIX/share/lsm/manager/lsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png"
 fi

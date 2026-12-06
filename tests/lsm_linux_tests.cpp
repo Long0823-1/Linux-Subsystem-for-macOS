@@ -69,6 +69,42 @@ int main(){
   CHECK(body.find("LSM_VM_NAME=\"lsm-verify\"")!=std::string::npos);
   CHECK(body.find("LSM_SSH_PORT=\"12222\"")!=std::string::npos);
   CHECK(body.find("LSM_AGENT_PORT=\"14445\"")!=std::string::npos);}
+ { // Manager desktop shortcut: real desktop via user-dirs even when the
+   // isolated XDG_DESKTOP_DIR points inside the LSM root; isolated env is
+   // embedded; idempotent; a foreign same-name file is never overwritten.
+  auto home=root/"home";auto desk=home/"MyDesktop";
+  fs::create_directories(home/".config");fs::create_directories(desk);
+  {std::ofstream(home/".config/user-dirs.dirs")
+     <<"XDG_DESKTOP_DIR=\"$HOME/MyDesktop\"\n";}
+  const char* old_home=std::getenv("HOME");
+  setenv("HOME",home.string().c_str(),1);
+  setenv("XDG_DESKTOP_DIR",(root/"Desktop").string().c_str(),1);
+  std::string path,err;
+  CHECK(lsm::runtime::create_manager_desktop_shortcut(path,err));
+  CHECK(path.find("MyDesktop")!=std::string::npos);
+  CHECK(path.find("lsm-verify")!=std::string::npos);
+  {std::ifstream f(path);std::string body((std::istreambuf_iterator<char>(f)),
+                                          std::istreambuf_iterator<char>());
+   CHECK(body.find("[Desktop Entry]")!=std::string::npos);
+   CHECK(body.find("Name=Linux Subsystem for macOS")!=std::string::npos);
+   CHECK(body.find("LSM_ROOT=")!=std::string::npos);
+   CHECK(body.find("LSM_MANAGER_PORT=\"27421\"")!=std::string::npos);
+   CHECK(body.find("LsmManager")!=std::string::npos);
+   CHECK(body.find("Icon=")!=std::string::npos);}
+  CHECK((fs::status(path).permissions()&fs::perms::owner_exec)!=fs::perms::none);
+  std::string path2; // idempotent: same file updated in place
+  CHECK(lsm::runtime::create_manager_desktop_shortcut(path2,err));
+  CHECK(path2==path);
+  // Foreign file with our name: preserved, numbered name used instead.
+  fs::remove(path);
+  {std::ofstream(path)<<"foreign, do not touch\n";}
+  std::string path3;
+  CHECK(lsm::runtime::create_manager_desktop_shortcut(path3,err));
+  CHECK(path3!=path);
+  {std::ifstream f(path);std::string body;std::getline(f,body);
+   CHECK(body=="foreign, do not touch");}
+  if(old_home)setenv("HOME",old_home,1);else unsetenv("HOME");
+ }
  unsetenv("LSM_VM_NAME");unsetenv("LSM_SSH_PORT");unsetenv("LSM_AGENT_PORT");
  unsetenv("LSM_MANAGER_PORT");unsetenv("LSM_WEBDAV_PORT");
  CHECK(lsm::core::resolve_vm_name()=="lsm-default");
@@ -447,6 +483,15 @@ int main(){
    CHECK(parse_fresh_install_settings_json("{\"username\":\"alice\",\"password\":\"abcd\"}",d,e));
    CHECK(d.language=="ja-JP"&&d.region=="JP"&&d.timezone=="Asia/Tokyo");
    CHECK(d.display_name=="alice");
+   // Whole-world free combinations validate (script tags, XK, input
+   // methods, Etc zones, unlocalized languages with English fallback).
+   for(const char* ok:{
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"zh-Hans-CN\",\"region\":\"JP\",\"keyboard\":\"com.apple.inputmethod.SCIM.ITABC\",\"timezone\":\"Asia/Tokyo\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"sq\",\"region\":\"XK\",\"keyboard\":\"com.apple.keylayout.Albanian\",\"timezone\":\"Europe/Belgrade\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"ca-ES-valencia\",\"region\":\"AD\",\"keyboard\":\"com.apple.keylayout.Catalan\",\"timezone\":\"Etc/GMT+12\"}",
+     "{\"username\":\"alice\",\"password\":\"abcd\",\"language\":\"ryu\",\"region\":\"JP\",\"keyboard\":\"com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese\",\"timezone\":\"UTC\"}"}){
+     FreshInstallSettings b;CHECK(parse_fresh_install_settings_json(ok,b,e));
+   }
    // Invalid values rejected.
    for(const char* bad:{
      "{\"username\":\"Root\",\"password\":\"abcd\"}",

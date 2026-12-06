@@ -138,9 +138,13 @@ bool validate_fresh_install_settings(const FreshInstallSettings& s, std::string&
         return fail("Display name must be 1-64 characters without control characters.");
     if (s.password.size() < 4 || s.password.size() > 128 || has_control(s.password))
         return fail("Password must be 4-128 characters without control characters or newlines.");
-    // BCP-47-ish: ja, ja-JP, zh-Hans, en-US, pt-BR, ...
-    if (s.language.size() < 2 || s.language.size() > 20 || !all_of(s.language, "-") ||
-        !std::isalpha(static_cast<unsigned char>(s.language[0])))
+    // BCP-47-ish: ja, ja-JP, zh-Hans-CN, en-US, pt-BR, ca-ES-valencia, ...
+    // Any world language is accepted; unlocalized ones fall back to English
+    // in the guest (see lsm-offline-setup.sh), never to a failed install.
+    if (s.language.size() < 2 || s.language.size() > 35 || !all_of(s.language, "-") ||
+        !std::isalpha(static_cast<unsigned char>(s.language[0])) ||
+        s.language.front() == '-' || s.language.back() == '-' ||
+        s.language.find("--") != std::string::npos)
         return fail("Language must be a language tag such as ja-JP or en-US.");
     if (s.region.size() != 2 || !std::isupper(static_cast<unsigned char>(s.region[0])) ||
         !std::isupper(static_cast<unsigned char>(s.region[1])))

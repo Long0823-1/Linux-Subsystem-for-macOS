@@ -10,6 +10,9 @@ cp "$PREFIX/share/lsm/lsmd.service" "$HOME/.config/systemd/user/lsmd.service"
 if [ -f "$PREFIX/share/lsm/manager/lsm.png" ]; then
   cp "$PREFIX/share/lsm/manager/lsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png"
 fi
+if [ -x "$PREFIX/bin/lsm" ]; then
+  "$PREFIX/bin/lsm" desktop-shortcut || echo "WARNING: desktop shortcut could not be created." >&2
+fi
 echo "Linux Subsystem for macOS installed to $PREFIX"
 echo "Start: $PREFIX/bin/LsmManager"
 echo "Optional daemon autostart: systemctl --user enable --now lsmd.service"

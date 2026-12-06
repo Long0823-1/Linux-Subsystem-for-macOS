@@ -24,8 +24,13 @@ with a warning and only the CLI/launcher remain). `build-user.sh` uses
 CMake/Ninja when present and falls back to a direct `g++` build on
 minimal Arch installs without them. It installs binaries to
 `~/.local/bin`, the Manager UI to `~/.local/share/lsm/manager`, a desktop
-entry to `~/.local/share/applications/lsm.desktop`, and a user service unit
-to `~/.config/systemd/user/lsmd.service` (not enabled automatically).
+entry to `~/.local/share/applications/lsm.desktop`, a user service unit
+to `~/.config/systemd/user/lsmd.service` (not enabled automatically), and
+a **Linux Subsystem for macOS** shortcut on your Linux desktop (XDG
+desktop directory; idempotent, never overwrites a foreign file —
+`lsm desktop-shortcut` recreates it). The shortcut is also (re)created
+when a macOS installation completes. An isolated instance's shortcut
+embeds that instance's root/VM/ports and opens its Manager.
 
 Isolated instance (recommended entry point; existing VMs/disks are
 never touched, reims-vgpu runtime assets are reused read-only via
@@ -258,6 +263,21 @@ lsm setup --username taro --display-name "Taro Yamada" \
   --keyboard com.apple.keylayout.Japanese --timezone Asia/Tokyo
 # password is prompted on the terminal; --password is refused
 ```
+
+The Account step searches the whole world: 9,342 languages (the full IANA
+language-subtag registry, with macOS system languages and regional
+variants marked), 250 regions (ISO 3166-1 plus XK), 161 macOS keyboard
+layouts / input methods (`com.apple.keylayout.*` /
+`com.apple.inputmethod.*`), and 438 IANA time zones. Display names are
+separate from the internal values macOS receives; any combination is
+allowed, region-based suggestions are offered but never applied on their
+own, and a valid custom value is accepted too. A language macOS is not
+localized into is kept as the preferred language with English as fallback
+(the screen says so), ABC is always enabled next to the chosen keyboard,
+and the applied locale is language(+script) with your chosen region.
+The catalog is generated reproducibly by
+`tools/generate-locale-catalog.mjs` (IANA registry + CLDR supplemental
+data + tzdata + ICU display names + the curated macOS input-source list).
 
 Invalid values are rejected before installation starts. LSM then drives
 the offline installer, creates the account with your settings, skips

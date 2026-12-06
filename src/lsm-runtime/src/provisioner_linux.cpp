@@ -6,6 +6,7 @@
 #include "lsm/qmp_unix.hpp"
 #include "lsm/recovery_script.hpp"
 #include "lsm/setup_assistant.hpp"
+#include "lsm/shell_integration.hpp"
 #include "lsm/tcc_grant.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -668,6 +669,15 @@ void Provisioner::run(){
      log("apps-sync deferred: "+sync_err);
  }
  {
+   // The LSM Manager shortcut lands on the Linux desktop as part of a
+   // completed macOS installation (idempotent; failure never fails setup).
+   std::string shortcut,shortcut_err;
+   if(create_manager_desktop_shortcut(shortcut,shortcut_err))
+     log("desktop shortcut: "+shortcut);
+   else
+     log("desktop shortcut deferred: "+shortcut_err);
+ }
+ {
    FreshInstallState st;st.origin="fresh";st.phase="ready";
    st.settings=fresh_settings_;st.settings.password.clear();
    st.screen_recording=grant_status;
@@ -688,6 +698,8 @@ bool Provisioner::repair_first_boot(const std::string& vm,int ssh_port,std::stri
        FreshInstallState s;load_fresh_install_state(root_,s);
        for(int i=0;i<60;++i){
          if(ssh_desktop_ready(root_,s.settings.username,ssh_port)){
+           std::string shortcut,shortcut_err;
+           create_manager_desktop_shortcut(shortcut,shortcut_err);
            set(ProvState::Ready,100,"macOS desktop is ready");running_=false;return;
          }
          sleep_s(5);

@@ -52,12 +52,13 @@ bool ensure_daemon(int port) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool smoke = false, setup = false, vm_settings = false;
+    bool smoke = false, setup = false, setup_account = false, vm_settings = false;
     QString screenshot_path;
     for (int i = 1; i < argc; ++i) {
         QString a = argv[i];
         if (a == "--smoke") smoke = true;
         else if (a == "--setup") setup = true;
+        else if (a == "--setup-account") { setup = true; setup_account = true; }
         else if (a == "--vm-settings") vm_settings = true;
         else if (a.startsWith("--screenshot=")) screenshot_path = a.mid(13);
     }
@@ -87,10 +88,12 @@ int main(int argc, char** argv) {
     }
     QMainWindow window;
     window.setWindowTitle("Linux Subsystem for macOS");
-    window.resize(1180, 800);
+    int win_w = qEnvironmentVariableIntValue("LSM_MANAGER_WIDTH");
+    int win_h = qEnvironmentVariableIntValue("LSM_MANAGER_HEIGHT");
+    window.resize(win_w >= 420 ? win_w : 1180, win_h >= 480 ? win_h : 800);
     auto* view = new QWebEngineView(&window);
     window.setCentralWidget(view);
-    QString path = setup ? "/setup" : (vm_settings ? "/#vm-settings" : "/");
+    QString path = setup_account ? "/setup#account" : setup ? "/setup" : (vm_settings ? "/#vm-settings" : "/");
     // If setup is running or no VM exists, the setup page resumes progress.
     view->load(QUrl(QString("http://127.0.0.1:%1%2").arg(port).arg(path)));
     window.show();

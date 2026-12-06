@@ -278,4 +278,10 @@ bool register_windows_shell_associations(const std::string& lsm_exe_path, std::s
     return true;
 }
 
+
+bool create_manager_desktop_shortcut(std::string&, std::string& err) {
+    err = "Desktop shortcut creation is implemented on Linux.";
+    return false;
+}
+
 } // namespace lsm::runtime

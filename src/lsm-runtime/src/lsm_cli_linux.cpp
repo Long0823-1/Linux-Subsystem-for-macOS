@@ -142,6 +142,7 @@ void usage(){
   <<"  lsm open <path>         Handle a .dmg/.pkg/.app from the file manager\n"
   <<"  lsm launch <bundle_id>  Start LSM runtime and launch a registered macOS app\n"
   <<"  lsm register-shell      Register XDG .desktop/MIME handlers\n"
+  <<"  lsm desktop-shortcut    Create/update the LSM Manager shortcut on the Linux desktop\n"
   <<"  lsm manager [--setup]   Start lsmd and open LSM Manager\n"
   <<"  lsm daemon              Run lsmd in the foreground\n"
   <<"  lsm qmp-status          Query QMP status\n"
@@ -335,6 +336,12 @@ int main(int argc,char** argv){
    std::string err;std::string exe=(exe_dir()/"lsm").string();
    if(!lsm::runtime::register_windows_shell_associations(exe,err)){std::cerr<<"Shell registration failed: "<<err<<"\n";return 1;}
    std::cout<<"Registered XDG desktop/MIME handlers for .dmg, .pkg and .app.\n";return 0;
+ }
+ if(cmd=="desktop-shortcut"){
+   std::string path,err;
+   if(!lsm::runtime::create_manager_desktop_shortcut(path,err)){
+     std::cerr<<"Desktop shortcut failed: "<<err<<"\n";return 1;}
+   std::cout<<"Desktop shortcut: "<<path<<"\n";return 0;
  }
  if(cmd=="manager")return manager(argc>2&&std::string(argv[2])=="--setup");
  if(cmd=="daemon"){

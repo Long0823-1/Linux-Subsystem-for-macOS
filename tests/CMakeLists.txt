@@ -23,6 +23,11 @@ if(NOT WIN32)
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-agent-iso-tests.sh"
             "${PROJECT_SOURCE_DIR}/packaging/linux/agent-iso.sh")
     endif()
+    find_program(LSM_TEST_NODE NAMES node nodejs)
+    if(LSM_TEST_NODE)
+        add_test(NAME lsm_locale_catalog_tests COMMAND "${LSM_TEST_NODE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/locale-catalog-tests.mjs")
+    endif()
     return()
 endif()
 
