@@ -58,5 +58,11 @@ EOS
     "$SCRIPT" --yes --no-gui --no-launch --prefix "$T/prefix" --src "$T/lsm-src") \
     || fail "clean re-run failed: $out"
   echo "$out" | grep -q 'Moving it aside' && fail "clean source was backed up unnecessarily"
+  # Failure must show its reason, not only re-run guidance.
+  if out=$(PATH="$T/bin:$PATH" LSM_INSTALL_REPO="$T/no-such-repo" \
+    "$SCRIPT" --yes --no-gui --no-launch --prefix "$T/prefix" --src "$T/fresh-src" 2>&1); then
+    fail "bad-repo install unexpectedly succeeded"
+  fi
+  echo "$out" | grep -q 'Failure reason:' || fail "failure reason missing: $out"
 fi
 echo "lsm-installer-tests: all checks passed"

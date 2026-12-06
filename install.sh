@@ -290,7 +290,7 @@ fetch_source() {
       if [ -n "$dirty" ]; then
         reason="local changes"
       elif git -C "$SRC_DIR" checkout -q "$BRANCH" 2>/dev/null \
-        && git -C "$SRC_DIR" merge --ff-only -q FETCH_HEAD 2>/dev/null; then
+        && git -C "$SRC_DIR" -c advice.diverging=false merge --ff-only -q FETCH_HEAD 2>/dev/null; then
         return 0
       else
         reason="local commits or diverged history"
@@ -362,6 +362,26 @@ run_install() {
   return 0
 }
 
+# Run install, capturing output so the failure reason can be shown in
+# both the dialog and the terminal (not just "re-run" guidance).
+FAIL_REASON=""
+run_install_logged() {
+  local logf rc
+  logf="$(mktemp)" || { run_install; return $?; }
+  set -o pipefail
+  run_install 2>&1 | tee "$logf"
+  rc=$?
+  set +o pipefail
+  if [ "$rc" -ne 0 ]; then
+    FAIL_REASON="$(grep -v '^hint:' "$logf" | grep -v '^\s*$' | tail -n 8)"
+    [ -n "$FAIL_REASON" ] || FAIL_REASON="installer exited with code $rc (no error output)"
+    log "Failure reason:"
+    printf '%s\n' "$FAIL_REASON" | sed 's/^/  /'
+  fi
+  rm -f "$logf"
+  return "$rc"
+}
+
 # ---------------------------------------------------------------- main
 MISSING="$(missing_deps)"
 CONFIRM_TEXT="Install Linux Subsystem for macOS (Like WSL — but for macOS apps)?
@@ -392,7 +412,7 @@ while :; do
     rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
     exec 3> >( "$DIALOG_BIN" progress; echo $? > "${TMPDIR:-/tmp}/lsm-install-dialog.rc" )
     PROGRESS_FD=1
-    if run_install; then
+    if run_install_logged; then
       printf 'DONE\tInstallation complete. Open the Manager to set up macOS.\n' >&3
       exec 3>&-
       while [ ! -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc" ]; do sleep 1; done
@@ -400,7 +420,7 @@ while :; do
       rm -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc"
       break
     else
-      printf 'FAIL\tInstallation failed. See the terminal output for the reason, fix it, then Retry.\nRe-run any time with:\n%s\n' "$ONE_LINER" >&3
+      printf 'FAIL\tInstallation failed. Reason:\n%s\n\nFix it, then Retry. Re-run any time with:\n%s\n' "$FAIL_REASON" "$ONE_LINER" >&3
       exec 3>&-
       while [ ! -f "${TMPDIR:-/tmp}/lsm-install-dialog.rc" ]; do sleep 1; done
       RC="$(cat "${TMPDIR:-/tmp}/lsm-install-dialog.rc" 2>/dev/null || echo 1)"
@@ -412,8 +432,9 @@ while :; do
       exit 1
     fi
   else
-    if run_install; then break; fi
-    if [ "$ATTEMPT" -lt 3 ] && [ "$USE_GUI" = 1 ] && dialog_message "Installation failed. See the terminal output for the reason.
+    if run_install_logged; then break; fi
+    if [ "$ATTEMPT" -lt 3 ] && [ "$USE_GUI" = 1 ] && dialog_message "Installation failed. Reason:
+$FAIL_REASON
 
 Fix it, then choose Retry — or re-run:
 $ONE_LINER" "Retry"; then
