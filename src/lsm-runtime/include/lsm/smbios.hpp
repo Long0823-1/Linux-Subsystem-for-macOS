@@ -86,4 +86,26 @@ bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
                             std::string& backup_path, std::string& error,
                             bool allow_running_replace = false);
 
+// boot-args (NVRAM>Add>7C436110-AB2A-4BBB-A880-FE41995C9F82, <string>) in
+// an OpenCore config.plist / opencore.qcow2. Same discipline as csr:
+// Delete entry ensured, backup + re-read verification, SMBIOS identity
+// proven unchanged. Setting an empty string writes an empty <string>
+// (present_out then reads back true with an empty value); control
+// characters are rejected.
+bool opencore_config_read_boot_args(const std::string& config_path,
+                                    std::string& value_out,
+                                    bool& present_out, std::string& error);
+bool opencore_config_set_boot_args(const std::string& config_path,
+                                   const std::string& value,
+                                   std::string& backup_path,
+                                   std::string& error);
+bool opencore_read_boot_args_qcow2(const std::string& qcow2_path,
+                                   std::string& value_out, bool& present_out,
+                                   std::string& error);
+bool opencore_set_boot_args_qcow2(const std::string& qcow2_path,
+                                  const std::string& value,
+                                  std::string& backup_path,
+                                  std::string& error,
+                                  bool allow_running_replace = false);
+
 }  // namespace lsm::runtime

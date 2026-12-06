@@ -75,6 +75,7 @@ export XDG_DATA_HOME=$ROOT/xdg-data
 export XDG_CONFIG_HOME=$ROOT/xdg-config
 export XDG_DESKTOP_DIR=$ROOT/Desktop
 export LSM_GUEST_SSH_KEY=$ROOT/runtime/config/guest/id_ed25519
+export LSM_ENV_FILE=$ENV_FILE
 EOF
 echo "    root: $ROOT"
 echo "    VM:   $VM (SSH $SSH_PORT, agent $AGENT_PORT, Manager $MANAGER_PORT)"

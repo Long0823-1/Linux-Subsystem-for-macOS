@@ -12,6 +12,7 @@
 #include "lsm/disk_import.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
+#include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/updater.hpp"
 #include "lsm/version.hpp"
@@ -52,6 +53,38 @@ std::string query_get(const std::string& q,const std::string& key){
  for(size_t s=0;s<=q.size();){auto e=q.find('&',s);std::string part=q.substr(s,e==std::string::npos?std::string::npos:e-s);auto eq=part.find('=');
   if(eq!=std::string::npos&&part.substr(0,eq)==key)return url_decode(part.substr(eq+1));if(e==std::string::npos)break;s=e+1;}return {};
 }
+std::string json_string(const std::string& body,const std::string& key){
+ std::string pat="\""+key+"\"";size_t p=body.find(pat);if(p==std::string::npos)return {};
+ p=body.find(':',p+pat.size());if(p==std::string::npos)return {};++p;
+ while(p<body.size()&&(body[p]==' '||body[p]=='\t'||body[p]=='\n'||body[p]=='\r'))++p;
+ if(p>=body.size()||body[p]!='"')return {};std::string o;
+ for(++p;p<body.size();++p){char c=body[p];if(c=='"')return o;
+  if(c=='\\'&&p+1<body.size()){char n=body[++p];
+   if(n=='n')o+='\n';else if(n=='t')o+='\t';else if(n=='r')o+='\r';
+   else if(n=='u'&&p+4<body.size()){unsigned cp=0;bool ok=true;
+     for(int i=1;i<=4;++i){char h=body[p+i];cp<<=4;
+       if(h>='0'&&h<='9')cp+=h-'0';else if(h>='a'&&h<='f')cp+=h-'a'+10;
+       else if(h>='A'&&h<='F')cp+=h-'A'+10;else ok=false;}
+     p+=4;if(ok){if(cp<0x80)o+=static_cast<char>(cp);
+       else if(cp<0x800){o+=static_cast<char>(0xC0|(cp>>6));o+=static_cast<char>(0x80|(cp&63));}
+       else{o+=static_cast<char>(0xE0|(cp>>12));o+=static_cast<char>(0x80|((cp>>6)&63));o+=static_cast<char>(0x80|(cp&63));}}}
+   else o+=n;}
+  else o+=c;}
+ return o;
+}
+bool json_bool(const std::string& body,const std::string& key,bool fallback){
+ std::string pat="\""+key+"\"";size_t p=body.find(pat);if(p==std::string::npos)return fallback;
+ p=body.find(':',p+pat.size());if(p==std::string::npos)return fallback;
+ std::string rest=body.substr(p+1,16);
+ if(rest.find("true")!=std::string::npos&&rest.find("true")<4)return true;
+ if(rest.find("false")!=std::string::npos&&rest.find("false")<4)return false;
+ return fallback;
+}
+long long json_ll(const std::string& body,const std::string& key,long long fallback){
+ std::string pat="\""+key+"\"";size_t p=body.find(pat);if(p==std::string::npos)return fallback;
+ p=body.find(':',p+pat.size());if(p==std::string::npos)return fallback;
+ try{return std::stoll(body.substr(p+1));}catch(...){return fallback;}
+}
 bool send_all(int s,const std::string& d){size_t o=0;while(o<d.size()){ssize_t n=::send(s,d.data()+o,d.size()-o,MSG_NOSIGNAL);if(n<=0)return false;o+=static_cast<size_t>(n);}return true;}
 std::string http_resp(int code,const std::string& body,const std::string& type="application/json; charset=utf-8"){
  std::ostringstream o;o<<"HTTP/1.1 "<<code<<" X\r\nContent-Length: "<<body.size()<<"\r\nContent-Type: "<<type
@@ -88,10 +121,16 @@ std::string vm_state_name(lsm::core::VmState s){
 struct Settings{
  uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
  std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
+ std::string current_vm; // imported VM chosen in setup; empty = env/default
 };
 struct InstallJob{
  std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
  std::vector<lsm::runtime::AppBundleInfo> apps;
+};
+struct ImportJob{
+ std::mutex mu;bool active=false,running=false,failed=false,ready=false,resumable=false;
+ int stage_index=1;int64_t started=0,stage_started=0;
+ std::string state="idle",stage="preflight",title,detail,error,vm_name,dest_dir;
 };
 struct Daemon{
  std::string root,ui_dir;
@@ -99,7 +138,8 @@ struct Daemon{
  lsm::runtime::Provisioner provisioner;lsm::runtime::Updater updater;lsm::runtime::AppRegistry apps;
  lsm::compositor::RootlessCompositor compositor;lsm::services::ClipboardBridge clipboard;lsm::services::WasapiAudioBridge audio;
  lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
- Settings settings;InstallJob install;std::atomic<int> next_job{1};
+ Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;
+ std::atomic<int> next_job{1};
  std::set<std::string> attached_usb;std::mutex mu;
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
@@ -112,18 +152,24 @@ struct Daemon{
      try{if(k=="cpus")settings.cpus=std::stoul(v);else if(k=="ram_mb")settings.ram_mb=std::stoul(v);
      else if(k=="ui_scale")settings.ui_scale=v;else if(k=="idle_shutdown")settings.idle_shutdown=(v=="on");
      else if(k=="auto_start")settings.auto_start=(v=="on");
-     else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;}catch(...){}}
+     else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;
+     else if(k=="current_vm")settings.current_vm=v;}catch(...){}}
  }
  void save_settings(){
    std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(config_dir()/"linux-settings.txt",std::ios::trunc);
    f<<"cpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
     <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
-    <<"\ndisplay_mode="<<settings.display_mode<<"\n";
+    <<"\ndisplay_mode="<<settings.display_mode<<"\ncurrent_vm="<<settings.current_vm<<"\n";
  }
  void build_cfg(){
    cfg=lsm::core::VmConfig{};cfg.vcpus=settings.cpus;cfg.ram_mb=settings.ram_mb;
-   cfg.name=lsm::core::resolve_vm_name();cfg.ssh_forward_port=lsm::core::resolve_ssh_port();cfg.agent_port=lsm::core::resolve_agent_port();
-   {std::string vd=lsm::core::resolve_vm_dir(root);cfg.ovmf_code_path=vd+"/OVMF_CODE.fd";cfg.ovmf_vars_path=vd+"/OVMF_VARS.fd";
+   cfg.name=(!settings.current_vm.empty()&&settings.current_vm.size()<=63&&
+     settings.current_vm.front()!='-'&&settings.current_vm.front()!='.'&&
+     settings.current_vm.find("..")==std::string::npos&&
+     settings.current_vm.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")==std::string::npos)
+     ?settings.current_vm:lsm::core::resolve_vm_name();
+   provisioner.set_vm_name(cfg.name);cfg.ssh_forward_port=lsm::core::resolve_ssh_port();cfg.agent_port=lsm::core::resolve_agent_port();
+   {std::string vd=(fs::path(root)/"runtime"/"reims-ctl"/"vms"/cfg.name).string();cfg.ovmf_code_path=vd+"/OVMF_CODE.fd";cfg.ovmf_vars_path=vd+"/OVMF_VARS.fd";
     cfg.opencore_disk=vd+"/opencore.qcow2";cfg.system_disk=vd+"/disk.qcow2";cfg.qmp_socket=vd+"/qmp.sock";
     cfg.qemu_binary=root+"/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
     cfg.reims_rom_path=root+"/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
@@ -312,6 +358,29 @@ struct Daemon{
    o<<"]}";return o.str();
  }
  std::string pick_path(bool directory){
+   // lsmd is often started outside the graphical session; without
+   // DISPLAY/WAYLAND_DISPLAY zenity/kdialog exit instantly and the
+   // button looks dead. Recover the standard per-user locations.
+   std::string runtime="/run/user/"+std::to_string(::getuid());
+   if(fs::exists(runtime)){
+     if(!std::getenv("XDG_RUNTIME_DIR"))::setenv("XDG_RUNTIME_DIR",runtime.c_str(),1);
+     if(!std::getenv("DBUS_SESSION_BUS_ADDRESS"))::setenv("DBUS_SESSION_BUS_ADDRESS",("unix:path="+runtime+"/bus").c_str(),1);
+     if(!std::getenv("DISPLAY"))::setenv("DISPLAY",":0",1);
+     if(!std::getenv("WAYLAND_DISPLAY")){
+       std::error_code ec;
+       for(auto& e:fs::directory_iterator(runtime,ec)){
+         std::string n=e.path().filename().string();
+         if(n.rfind("wayland-",0)==0&&n.find(".lock")==std::string::npos){::setenv("WAYLAND_DISPLAY",n.c_str(),1);break;}
+       }
+     }
+     if(!std::getenv("XAUTHORITY")){
+       std::error_code ec;
+       for(auto& e:fs::directory_iterator(runtime,ec)){
+         std::string n=e.path().filename().string();
+         if(n.rfind("xauth_",0)==0){::setenv("XAUTHORITY",e.path().string().c_str(),1);break;}
+       }
+     }
+   }
    std::string out;
    if(has_cmd("zenity")){
      std::vector<std::string> a={"zenity","--file-selection",directory?"--directory":"--title=Choose a Mac app"};
@@ -459,6 +528,253 @@ struct Daemon{
     <<"}";
    return o.str();
  }
+ void update_env_file(const std::string& key,const std::string& value){
+   const char* env_file=std::getenv("LSM_ENV_FILE");
+   if(!env_file||!*env_file)return;
+   std::string text=read_file(env_file);std::istringstream is(text);std::string line,out;bool done=false;
+   while(std::getline(is,line)){
+     if(line.rfind("export "+key+"=",0)==0){out+="export "+key+"="+value+"\n";done=true;}
+     else out+=line+"\n";
+   }
+   if(!done)out+="export "+key+"="+value+"\n";
+   std::ofstream f(env_file,std::ios::trunc);f<<out;
+ }
+ bool switch_storage(const std::string& selected,std::string& new_root,
+                     lsm::runtime::StorageInfo& info,std::string& error){
+   if(provisioner.busy()){error="Stop setup before changing its storage location.";return false;}
+   {std::lock_guard<std::mutex> lk(import_job.mu);
+    if(import_job.running){error="Stop the import before changing its storage location.";return false;}}
+   build_cfg();
+   if(show_running(vm_show(cfg.name))){error="Stop macOS before changing its storage location.";return false;}
+   std::string old_root=root;
+   if(!lsm::runtime::prepare_storage_root(selected,old_root,new_root,info,error))return false;
+   if(new_root!=old_root){
+     Settings keep=settings;
+     root=new_root;
+     provisioner.set_root(root);
+     load_settings();
+     // A fresh storage root has no settings yet: carry the current
+     // choices over instead of silently resetting them.
+     if(!fs::exists(config_dir()/"linux-settings.txt"))settings=keep;
+     save_settings();
+     apps=lsm::runtime::AppRegistry(root+"/runtime/config/apps.json");
+     apps.load();
+     build_cfg();
+     lsm::core::save_lsm_root(root);
+     update_env_file("LSM_ROOT",root);
+     std::error_code ec;fs::create_directories(fs::path(old_root)/"runtime"/"config",ec);
+     std::ofstream marker(fs::path(old_root)/"runtime"/"config"/"storage-location.txt",std::ios::trunc);
+     marker<<root<<"\n";
+   }
+   return true;
+ }
+ std::string import_progress_json(){
+   std::lock_guard<std::mutex> lk(import_job.mu);
+   int64_t now=static_cast<int64_t>(std::time(nullptr));
+   uint64_t bytes=0;std::error_code ec;
+   if(!import_job.dest_dir.empty())
+     for(auto& e:fs::recursive_directory_iterator(import_job.dest_dir,ec)){
+       struct stat st{};if(e.is_regular_file(ec)&&::stat(e.path().c_str(),&st)==0)
+         bytes+=static_cast<uint64_t>(st.st_blocks)*512;
+     }
+   lsm::runtime::TemporaryCsrState cst;
+   bool pending=lsm::runtime::load_temporary_csr_state(root,cst)&&cst.temporary;
+   std::ostringstream o;
+   o<<"{\"state\":\""<<import_job.state<<"\",\"percent\":"
+    <<(import_job.ready?100:-1)
+    <<",\"stage\":\""<<import_job.stage<<"\",\"stage_index\":"<<import_job.stage_index
+    <<",\"stage_count\":10,\"stage_percent\":"<<(import_job.ready?100:-1)
+    <<",\"indeterminate\":"<<(import_job.ready?"false":"true")
+    <<",\"bytes_done\":"<<bytes
+    <<",\"elapsed_sec\":"<<(import_job.started?std::max<int64_t>(0,now-import_job.started):0)
+    <<",\"stage_elapsed_sec\":"<<(import_job.stage_started?std::max<int64_t>(0,now-import_job.stage_started):0)
+    <<",\"started_epoch\":"<<import_job.started
+    <<",\"resumable\":"<<(import_job.resumable?"true":"false")
+    <<",\"title\":\""<<esc(import_job.title)<<"\",\"detail\":\""<<esc(import_job.detail)
+    <<"\",\"error\":\""<<esc(import_job.error)
+    <<"\",\"busy\":"<<(import_job.running?"true":"false")
+    <<",\"running\":"<<(import_job.running?"true":"false")
+    <<",\"vm_exists\":"<<(fs::exists(vm_dir_for(import_job.vm_name)/"disk.qcow2")?"true":"false")
+    <<",\"platform\":\"linux\",\"mode\":\"import\",\"vm_name\":\""<<esc(import_job.vm_name)
+    <<"\",\"csr_pending_restore\":"<<(pending?"true":"false")<<"}";
+   return o.str();
+ }
+ void import_set(int stage_index,const std::string& stage,const std::string& title,
+                 const std::string& detail=""){
+   std::lock_guard<std::mutex> lk(import_job.mu);
+   if(import_job.stage!=stage)import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
+   import_job.stage_index=stage_index;import_job.stage=stage;
+   import_job.title=title;import_job.detail=detail;
+ }
+ bool start_import(const std::string& body,std::string& error){
+   std::string path=json_string(body,"path");
+   std::string name=json_string(body,"vm_name");
+   long long cpus=json_ll(body,"cpus",settings.cpus);
+   long long memory=json_ll(body,"memory_mib",settings.ram_mb);
+   std::string display=json_string(body,"display_mode");
+   if(display.empty())display=settings.display_mode;
+   bool agent_iso=json_bool(body,"agent_iso",true);
+   lsm::runtime::CsrOptions csr;
+   if(!lsm::runtime::parse_csr_options_json(body,csr,error))return false;
+   if(path.empty()){error="Choose a disk image to import.";return false;}
+   if(name.empty())name=cfg.name;
+   if(!valid_vm_name(name)){error="VM name may use letters, digits, '.', '-' and '_' (max 63).";return false;}
+   if(cpus<1||cpus>64||memory<1024||memory>262144){error="CPU or memory value is out of range.";return false;}
+   if(display!="window"&&display!="desktop"){error="Display mode must be window or desktop.";return false;}
+   if(provisioner.busy()){error="macOS setup is already running.";return false;}
+   {
+     std::lock_guard<std::mutex> lk(import_job.mu);
+     if(import_job.running){error="An import is already running.";return false;}
+   }
+   lsm::runtime::DiskImageInfo info;
+   if(!lsm::runtime::disk_inspect(path,info,error))return false;
+   fs::path vm_dir=vm_dir_for(name);
+   bool vm_exists=fs::exists(vm_dir/"vm.toml");
+   bool resume=fs::exists(vm_dir/"imported"/(name+".qcow2"))||
+               fs::exists(vm_dir/"lsm-import-state.conf");
+   if(vm_exists&&!resume){
+     error="VM '"+name+"' already exists and was not created by this import. "
+           "It was not modified; choose another VM name.";
+     return false;
+   }
+   if(show_running(vm_show(name))){error="Stop VM '"+name+"' before importing into it.";return false;}
+   if(import_thread.joinable())import_thread.join();
+   {
+     std::lock_guard<std::mutex> lk(import_job.mu);
+     import_job.active=true;import_job.failed=false;import_job.ready=false;
+     import_job.resumable=false;import_job.stage_index=1;import_job.state="preparing";
+     import_job.stage="preflight";import_job.title.clear();import_job.detail.clear();
+     import_job.error.clear();import_job.running=true;import_job.state="preparing";
+     import_job.vm_name=name;
+     import_job.dest_dir=(vm_dir/"imported").string();
+     import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
+     import_job.title="Checking the disk image";
+   }
+   import_thread=std::thread([this,path,name,cpus,memory,display,agent_iso,csr,info]{
+     auto fail=[this](const std::string& why){
+       std::lock_guard<std::mutex> lk(import_job.mu);
+       import_job.running=false;import_job.failed=true;import_job.state="failed";
+       import_job.title="Import failed";import_job.detail=why;import_job.error=why;
+       import_job.resumable=true;
+     };
+     fs::path vm_dir=vm_dir_for(name);
+     fs::path dest=vm_dir/"imported";
+     std::error_code ec;fs::create_directories(dest,ec);
+     import_set(2,"download","Inspecting the disk image",
+                info.format+" · "+info.classification+" · source image is never modified");
+     lsm::runtime::DiskImportResult res;std::string err;
+     fs::path converted=dest/(name+".qcow2");
+     if(fs::exists(converted)){
+       res.mode_used="system";res.output_path=converted.string();
+       res.note="Reusing the previously converted disk (resume).";
+     }else{
+       import_set(4,"installer-prep","Converting the disk image",
+                  "Copy-converting to qcow2; the source image stays unchanged");
+       if(!lsm::runtime::disk_import(path,dest.string(),name,
+             lsm::runtime::DiskImportMode::Auto,res,err)){fail(err);return;}
+       if(res.mode_used=="data"){
+         fail("This image was classified as a data disk, not a bootable macOS system disk. "+res.note);
+         return;
+       }
+     }
+     {std::ofstream st(vm_dir/"lsm-import-state.conf",std::ios::trunc);
+      st<<"source="<<path<<"\nconverted="<<res.output_path<<"\n";}
+     import_set(3,"vm-create","Creating the VM",
+                "OpenCore, firmware and VM settings for '"+name+"'");
+     if(!fs::exists(vm_dir/"vm.toml")){
+       std::string out;
+       int rc=provisioner.reims_argv({"create",name,"--macos","tahoe","--offline",
+         "--memory",std::to_string(memory/1024)+"G","--cpus",std::to_string(cpus),
+         "--ssh-port",std::to_string(cfg.ssh_forward_port),
+         "--network","true","--audio","true"},&out);
+       if(rc!=0){fail("reims-ctl create failed (code "+std::to_string(rc)+"): "+out);return;}
+     }
+     // Replace the freshly created empty disk with the imported one.
+     // The empty disk is kept as disk.qcow2.pre-import, never deleted.
+     fs::path disk=vm_dir/"disk.qcow2";
+     if(fs::exists(disk)&&!fs::exists(vm_dir/"disk.qcow2.pre-import")){
+       fs::rename(disk,vm_dir/"disk.qcow2.pre-import",ec);
+       if(ec){fail("could not set aside the empty VM disk: "+ec.message());return;}
+     }
+     if(!fs::exists(disk)){
+       fs::rename(res.output_path,disk,ec);
+       if(ec){ // cross-device: copy then remove the converted file
+         ec.clear();fs::copy_file(res.output_path,disk,ec);
+         if(ec){fail("could not install the imported disk: "+ec.message());return;}
+         fs::remove(res.output_path,ec);
+       }
+     }
+     {std::string out;
+      provisioner.reims_argv({"set",name,"--cpus",std::to_string(cpus),
+        "--memory",std::to_string(memory)+"M",
+        "--ssh-port",std::to_string(cfg.ssh_forward_port)},&out);}
+     settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
+     settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
+     save_settings();save_vm_display_mode(name,display);build_cfg();
+     update_env_file("LSM_VM_NAME",name);
+     import_set(5,"macos-install","Applying OpenCore options",
+                csr.temporary?"csr/boot-args apply temporarily and are restored after first boot"
+                              :"csr/boot-args kept by explicit choice");
+     {
+       lsm::runtime::TemporaryCsrState cst;std::string cerr;
+       std::string oc=(vm_dir/"opencore.qcow2").string();
+       if(!lsm::runtime::apply_temporary_csr(root,name,oc,csr,cst,cerr)){
+         fail("Could not apply the selected OpenCore csr options: "+cerr);return;
+       }
+     }
+     import_set(6,"offline-provisioning","Preparing guest integration",
+                agent_iso?"Building and mounting the guest-agent ISO for first boot"
+                         :"Guest-agent ISO skipped by choice");
+     std::string iso_note;
+     if(agent_iso){
+       fs::path script=exe_dir()/".."/"share"/"lsm"/"agent-iso.sh";
+       if(!fs::exists(script))script=fs::path(root)/"share"/"lsm"/"agent-iso.sh";
+       if(!fs::exists(script))script=fs::path(lsm::core::linux_home_dir())/".local/share/lsm/agent-iso.sh";
+       if(!fs::exists(script))iso_note="agent-iso.sh is not installed; mount it later from VM Settings.";
+       else{
+         std::string out;
+         int rc=run_argv({"/bin/sh","-c","LSM_ROOT=\"$1\" LSM_VM_NAME=\"$2\" sh \"$3\" mount",
+                          "lsm-agent-iso",root,name,script.string()},&out);
+         if(rc!=0)iso_note="Agent ISO mount failed (retry from VM Settings): "+out;
+       }
+     }
+     import_set(8,"desktop-check","Checking the VM","Imported disk installed as the system disk");
+     std::string mark_err;
+     lsm::runtime::mark_imported_install(root,mark_err);
+     {
+       std::string shortcut,shortcut_err;
+       lsm::runtime::create_manager_desktop_shortcut(shortcut,shortcut_err);
+     }
+     {
+       std::lock_guard<std::mutex> lk(import_job.mu);
+       import_job.running=false;import_job.ready=true;import_job.state="ready";
+       import_job.stage_index=10;import_job.stage="done";
+       import_job.title="Imported macOS is ready";
+       import_job.detail=std::string("Boot it from Mac Apps or VM Settings. "
+         "macOS does not auto-run the agent ISO: after login, double-click "
+         "install.command on the LSM_AGENT volume, or use SSH. ")+
+         (csr.temporary?"Temporary csr/boot-args are restored automatically after the first boot ends. ":"")+
+         iso_note;
+     }
+   });
+   return true;
+ }
+ // Temporary csr for an imported VM: once the VM has been started and
+ // stops again, restore the original csr/boot-args automatically.
+ void csr_restore_tick(){
+   lsm::runtime::TemporaryCsrState st;
+   if(!lsm::runtime::load_temporary_csr_state(root,st)||!st.temporary)return;
+   bool running=show_running(vm_show(st.vm_name));
+   if(running&&!st.boot_seen){
+     st.boot_seen=true;std::string e;
+     lsm::runtime::save_temporary_csr_state(root,st,e);
+     return;
+   }
+   if(!running&&st.boot_seen){
+     std::string e;bool restored=false;
+     lsm::runtime::restore_temporary_csr(root,e,restored);
+   }
+ }
  std::string handle(const std::string& method,const std::string& path,const std::string& query,std::string body,int& code,std::string& type){
    code=200;type="application/json; charset=utf-8";
    auto file_resp=[&](const std::string& name,const std::string& ct){
@@ -481,35 +797,88 @@ struct Daemon{
      std::ostringstream o;o<<"{\"drive\":\""<<esc(root)<<"\",\"bus\":\"unknown\",\"spinning\":false,\"slow\":false}";return o.str();
    }
    if(path=="/api/setup/plan"){
+     build_cfg();
      auto p=provisioner.plan();std::ostringstream o;
+     lsm::runtime::StorageInfo sinfo;std::string serr;
+     lsm::runtime::inspect_storage_path(root,sinfo,serr);
      o<<"{\"reuse_installer\":"<<(p.reuse_installer?"true":"false")<<",\"whpx_ready\":"<<(p.whpx_ready?"true":"false")
       <<",\"kvm_ready\":"<<(p.whpx_ready?"true":"false")<<",\"macos_name\":\""<<esc(p.macos_name)<<"\",\"download_bytes\":"<<p.download_bytes
       <<",\"disk_needed_bytes\":"<<p.disk_needed_bytes<<",\"free_bytes\":"<<p.free_bytes<<",\"drive\":\""<<esc(p.drive)
       <<"\",\"drive_kind\":\"\",\"fast_drive\":\"\",\"fast_drive_kind\":\"\",\"fast_drive_free\":0,\"storage_path\":\""<<esc(root)
-      <<"\",\"minutes\":"<<p.minutes<<"}";return o.str();
+      <<"\",\"minutes\":"<<p.minutes
+      <<",\"vm_name\":\""<<esc(cfg.name)<<"\",\"cpus\":"<<settings.cpus
+      <<",\"memory_mib\":"<<settings.ram_mb<<",\"display_mode\":\""<<settings.display_mode
+      <<"\",\"storage\":"<<lsm::runtime::storage_info_json(sinfo)<<"}";return o.str();
+   }
+   if(method=="POST"&&path=="/api/setup/storage/validate"){
+     std::string selected=json_string(body,"path");
+     if(selected.empty()){code=400;return err_json("Enter a folder path or choose one.");}
+     lsm::runtime::StorageInfo info;std::string err;
+     if(!lsm::runtime::inspect_storage_path(selected,info,err)){
+       code=400;return "{\"ok\":false,\"error\":\""+esc(err)+"\",\"storage\":"+
+         lsm::runtime::storage_info_json(info)+"}";
+     }
+     return ok_json(true,",\"storage\":"+lsm::runtime::storage_info_json(info));
    }
    if(method=="POST"&&path=="/api/setup/storage"){
-     if(provisioner.busy()||vm.status().pid){code=409;return err_json("Stop setup before changing its storage location.");}
-     std::string selected=pick_path(true);
-     if(selected.empty())return "{\"ok\":false,\"cancelled\":true,\"error\":\"No folder picker (zenity/kdialog) available or selection cancelled.\"}";
-     std::string new_root=(fs::path(selected)/"LSM-Runtime").string();
-     if(!lsm::core::save_lsm_root(new_root)){code=500;return err_json("could not save storage location");}
-     return ok_json(true,",\"storage_path\":\""+esc(new_root)+"\",\"restart_required\":true");
+     std::string selected=json_string(body,"path");
+     if(selected.empty()){
+       // Fallback for non-Qt clients: external picker. The Qt Manager
+       // uses its native dialog and posts the chosen path instead.
+       selected=pick_path(true);
+       if(selected.empty())
+         return "{\"ok\":false,\"cancelled\":true,\"error\":\"Selection cancelled, or no folder picker (zenity/kdialog) is available. Type the path instead.\"}";
+     }
+     std::string new_root,err;lsm::runtime::StorageInfo info;
+     if(!switch_storage(selected,new_root,info,err)){code=409;return err_json(err);}
+     return ok_json(true,",\"storage_path\":\""+esc(new_root)+"\",\"storage\":"+
+       lsm::runtime::storage_info_json(info));
+   }
+   if(method=="POST"&&path=="/api/setup/import/inspect"){
+     std::string img=json_string(body,"path");
+     if(img.empty()){code=400;return err_json("Choose a disk image first.");}
+     lsm::runtime::DiskImageInfo info;std::string err;
+     if(!lsm::runtime::disk_inspect(img,info,err)){code=400;return err_json(err);}
+     return ok_json(true,",\"info\":"+lsm::runtime::disk_info_json(info));
+   }
+   if(method=="POST"&&path=="/api/setup/import"){
+     build_cfg();std::string err;
+     if(!start_import(body,err)){code=400;return err_json(err);}
+     return ok_json(true,",\"mode\":\"import\"");
+   }
+   if(method=="POST"&&path=="/api/setup/csr/restore"){
+     lsm::runtime::TemporaryCsrState st;
+     if(!lsm::runtime::load_temporary_csr_state(root,st))
+       return ok_json(true,",\"restored\":false,\"detail\":\"No temporary csr options are pending.\"");
+     if(show_running(vm_show(st.vm_name))){
+       code=409;return err_json("Stop the VM before restoring csr-active-config; "
+         "temporary options are also restored automatically after the first boot ends.");
+     }
+     std::string err;bool restored=false;
+     if(!lsm::runtime::restore_temporary_csr(root,err,restored)){code=409;return err_json(err);}
+     return ok_json(true,std::string(",\"restored\":")+(restored?"true":"false"));
    }
    if(path=="/api/setup/progress"||path=="/api/provision/status"){
+     bool import_active=false;
+     {std::lock_guard<std::mutex> lk(import_job.mu);import_active=import_job.active;}
+     if(import_active&&!provisioner.busy())return import_progress_json();
      return provisioner.to_json();
    }
    if(method=="POST"&&(path=="/api/setup/begin"||path=="/api/provision/start")){
      bool accepted=body.find("\"license_accepted\":true")!=std::string::npos||body.find("license_accepted=true")!=std::string::npos;
      lsm::runtime::FreshInstallSettings settings;std::string err;
      if(!lsm::runtime::parse_fresh_install_settings_json(body,settings,err)){code=400;return err_json(err);}
-     bool ok=provisioner.begin(accepted,std::move(settings),err);
+     lsm::runtime::CsrOptions csr;
+     if(!lsm::runtime::parse_csr_options_json(body,csr,err)){
+       settings.wipe_password();code=400;return err_json(err);
+     }
+     bool ok=provisioner.begin(accepted,std::move(settings),csr,err);
      // body holds the transient password; do not retain/log it.
      std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
      if(ok)return ok_json(true);code=400;return err_json(err);
    }
    if(method=="POST"&&path=="/api/setup/repair"){
-     std::istringstream in(body);std::string vm_name=lsm::core::resolve_vm_name();int port=lsm::core::resolve_ssh_port();std::string v;int p=0;if(in>>v)vm_name=v;if(in>>p&&p>0&&p<65536)port=p;
+     std::istringstream in(body);std::string vm_name=cfg.name;int port=cfg.ssh_forward_port;std::string v;int p=0;if(in>>v)vm_name=v;if(in>>p&&p>0&&p<65536)port=p;
      std::string err;if(provisioner.repair_first_boot(vm_name,port,err))return ok_json(true);code=400;return err_json(err);
    }
    if(path=="/api/guest/permissions"){
@@ -1089,6 +1458,7 @@ struct Daemon{
  void idle_loop(){
    while(!g_stop){
      std::this_thread::sleep_for(std::chrono::seconds(10));
+     csr_restore_tick();
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&
         std::chrono::steady_clock::now()-last_window_seen>std::chrono::minutes(10)){

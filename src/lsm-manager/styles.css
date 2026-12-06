@@ -665,3 +665,81 @@ body.dropping .drop-card { transform: none; }
   .wizard { grid-template-columns: minmax(0, 1fr); }
   .pane .foot .btn { flex: 1 1 auto; }
 }
+
+/* ---------- setup: choose setup / storage / import / csr ---------- */
+.steps li.skipped { opacity: .55; }
+.steps li.skipped .mark { border-style: dashed; }
+.steps li.skipped .mark span { display: none; }
+.steps li.skipped .mark::after { content: "–"; font-weight: 700; }
+
+.choice { cursor: pointer; }
+.choice:hover { background: var(--glass-strong); }
+.choice:focus-visible, .btn:focus-visible, .seg:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.choices-compact { max-width: 780px; }
+.choices-compact .choice { padding: 14px 18px; }
+.choice code.hex {
+  margin-left: 6px; padding: 1px 7px; border-radius: 6px; vertical-align: 1px;
+  font: 600 var(--t-xs)/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--accent); background: var(--accent-soft);
+}
+.field code, .form-section-note code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em;
+  padding: 0 4px; border-radius: 4px; background: var(--hover);
+}
+
+.path-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+.path-row input { flex: 1 1 260px; width: auto; }
+.path-row .btn { flex: 0 1 auto; height: 44px; padding: 0 18px; cursor: pointer; }
+.btn.picker {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  color: var(--accent); font-weight: 700;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.btn.picker:hover { background: var(--accent-soft); color: var(--accent); transform: translateY(-1px); }
+.btn.picker:active, .path-row .btn:active { transform: scale(.97); }
+.btn.busy { opacity: .85; }
+.btn.busy::before {
+  content: ""; width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid var(--accent-soft); border-top-color: var(--accent);
+  animation: spin .8s linear infinite;
+}
+.btn.primary.busy::before { border-color: rgba(255,255,255,.35); border-top-color: #fff; }
+
+.status-msg { margin: 2px 0 0; color: var(--ink-2); font-size: var(--t-sm); line-height: 1.5; overflow-wrap: anywhere; }
+.status-msg.ok { color: var(--ok); }
+.status-msg.bad { color: var(--bad); font-weight: 600; }
+
+.facts-compact { max-width: 780px; margin: 14px 0 4px; }
+.facts-compact .fact dd { font-size: var(--t-base); overflow-wrap: anywhere; }
+.fact dd.path-text { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: var(--t-sm); font-weight: 600; }
+.badge {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; margin-right: 4px;
+  font: 600 var(--t-xs)/1.7 var(--text); background: var(--hover); color: var(--ink-2);
+}
+.badge.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.badge.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.badge.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+
+.csr-custom, .boot-args { margin-top: 16px; max-width: 780px; }
+.pane .check { align-items: flex-start; cursor: pointer; max-width: 780px; line-height: 1.5; }
+.pane .check input { margin-top: 1px; cursor: pointer; }
+.pane .check:hover input { border-color: var(--accent); }
+.segmented-wide { display: flex; width: 100%; }
+.segmented-wide .seg { flex: 1; height: 44px; cursor: pointer; font-weight: 600; }
+.segmented-wide .seg:hover { color: var(--ink); }
+.segmented-wide .seg:active { transform: scale(.98); }
+.notice {
+  margin-top: 18px; padding: 12px 16px; border-radius: var(--r-lg); max-width: 640px;
+  background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--ink); line-height: 1.55;
+}
+#review-warnings .btn { margin-top: 12px; cursor: pointer; }
+.phases { min-width: min(260px, 100%); }
+
+@container (max-width: 640px) {
+  .path-row input { flex-basis: 100%; }
+  .path-row .btn { flex: 1 1 160px; white-space: normal; height: auto; min-height: 44px; padding-top: 8px; padding-bottom: 8px; }
+  .facts-compact { grid-template-columns: minmax(0, 1fr); }
+  .choices-compact .choice { padding: 13px 15px; }
+  .install { gap: 24px; }
+}

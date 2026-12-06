@@ -1,0 +1,883 @@
+// Setup options backend: csr profile / boot-args parsing, storage root
+// inspection and preparation, and temporary-CSR apply/restore state.
+#include "lsm/setup_options.hpp"
+
+#include "lsm/smbios.hpp"
+
+#include <cerrno>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace lsm::runtime {
+namespace {
+
+// ---- small JSON object reader ---------------------------------------------
+// The setup body mixes these keys with fresh-install fields, so parse the
+// top-level object properly and ignore unknown keys, but never guess at
+// the type of a known one.
+
+struct JsonValue {
+  char kind = 0;  // s=string b=bool n=number o=object a=array u=null
+  std::string str;
+  bool boolean = false;
+};
+
+struct JsonReader {
+  const std::string& s;
+  size_t p = 0;
+  explicit JsonReader(const std::string& body) : s(body) {}
+  void ws() {
+    while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+  }
+  bool take(char c) {
+    ws();
+    if (p < s.size() && s[p] == c) { ++p; return true; }
+    return false;
+  }
+  bool literal(const char* word) {
+    size_t n = std::strlen(word);
+    if (s.compare(p, n, word) != 0) return false;
+    p += n;
+    return true;
+  }
+  static void utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+      out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+      out += static_cast<char>(0xC0 | (cp >> 6));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      out += static_cast<char>(0xE0 | (cp >> 12));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | (cp >> 18));
+      out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+  }
+  bool hex4(uint32_t& cp) {
+    if (p + 4 > s.size()) return false;
+    cp = 0;
+    for (int i = 0; i < 4; ++i) {
+      char h = s[p++];
+      cp <<= 4;
+      if (h >= '0' && h <= '9') cp += static_cast<uint32_t>(h - '0');
+      else if (h >= 'a' && h <= 'f') cp += static_cast<uint32_t>(h - 'a' + 10);
+      else if (h >= 'A' && h <= 'F') cp += static_cast<uint32_t>(h - 'A' + 10);
+      else return false;
+    }
+    return true;
+  }
+  bool string(std::string& out) {
+    ws();
+    if (p >= s.size() || s[p] != '"') return false;
+    ++p;
+    out.clear();
+    for (; p < s.size(); ++p) {
+      unsigned char c = static_cast<unsigned char>(s[p]);
+      if (c == '"') { ++p; return true; }
+      if (c < 0x20) return false;
+      if (c != '\\') { out += static_cast<char>(c); continue; }
+      if (++p >= s.size()) return false;
+      switch (s[p]) {
+        case '"': out += '"'; break;
+        case '\\': out += '\\'; break;
+        case '/': out += '/'; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'n': out += '\n'; break;
+        case 'r': out += '\r'; break;
+        case 't': out += '\t'; break;
+        case 'u': {
+          ++p;
+          uint32_t cp = 0;
+          if (!hex4(cp)) return false;
+          --p;  // loop step moves past the last hex digit
+          if (cp >= 0xD800 && cp <= 0xDBFF && p + 2 < s.size() &&
+              s[p + 1] == '\\' && s[p + 2] == 'u') {
+            size_t save = p;
+            p += 3;
+            uint32_t low = 0;
+            if (hex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+              --p;
+            } else {
+              p = save;
+            }
+          }
+          utf8(out, cp);
+          break;
+        }
+        default: return false;
+      }
+    }
+    return false;
+  }
+  bool value(JsonValue& out, int depth = 0) {
+    if (depth > 32) return false;
+    ws();
+    if (p >= s.size()) return false;
+    char c = s[p];
+    if (c == '"') {
+      out.kind = 's';
+      return string(out.str);
+    }
+    if (c == '{' || c == '[') {
+      out.kind = c == '{' ? 'o' : 'a';
+      char close = c == '{' ? '}' : ']';
+      ++p;
+      if (take(close)) return true;
+      for (;;) {
+        if (c == '{') {
+          std::string key;
+          if (!string(key) || !take(':')) return false;
+        }
+        JsonValue nested;
+        if (!value(nested, depth + 1)) return false;
+        if (take(',')) continue;
+        return take(close);
+      }
+    }
+    if (literal("true")) { out.kind = 'b'; out.boolean = true; return true; }
+    if (literal("false")) { out.kind = 'b'; out.boolean = false; return true; }
+    if (literal("null")) { out.kind = 'u'; return true; }
+    size_t begin = p;
+    while (p < s.size() &&
+           (std::isdigit(static_cast<unsigned char>(s[p])) ||
+            std::strchr("-+.eE", s[p])))
+      ++p;
+    if (p == begin) return false;
+    out.kind = 'n';
+    out.str = s.substr(begin, p - begin);
+    return true;
+  }
+};
+
+bool parse_json_object(const std::string& body,
+                       std::map<std::string, JsonValue>& fields,
+                       std::string& error) {
+  JsonReader r(body);
+  r.ws();
+  if (r.p >= body.size()) return true;  // empty body == all defaults
+  if (!r.take('{')) {
+    error = "setup options must be a JSON object";
+    return false;
+  }
+  if (!r.take('}')) {
+    for (;;) {
+      std::string key;
+      if (!r.string(key) || !r.take(':')) {
+        error = "malformed JSON in setup options";
+        return false;
+      }
+      JsonValue v;
+      if (!r.value(v)) {
+        error = "malformed JSON value for '" + key + "'";
+        return false;
+      }
+      if (!fields.emplace(key, v).second) {
+        error = "duplicate key '" + key + "' in setup options";
+        return false;
+      }
+      if (r.take(',')) continue;
+      if (r.take('}')) break;
+      error = "malformed JSON in setup options";
+      return false;
+    }
+  }
+  r.ws();
+  if (r.p != body.size()) {
+    error = "trailing data after setup options JSON";
+    return false;
+  }
+  return true;
+}
+
+std::string json_escape(const std::string& s) {
+  std::string out;
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  return out;
+}
+std::string json_str(const std::string& s) {
+  return "\"" + json_escape(s) + "\"";
+}
+const char* json_bool(bool b) { return b ? "true" : "false"; }
+std::string hex32(uint32_t v) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%X", v);
+  return buf;
+}
+
+struct CsrProfileInfo {
+  const char* name;
+  uint32_t value;
+  const char* description;
+  const char* danger;
+};
+const CsrProfileInfo kCsrProfiles[] = {
+    {"sip", 0x0,
+     "System Integrity Protection fully enabled (macOS default).",
+     "none"},
+    {"minimal", 0x2,
+     "Only CSR_ALLOW_UNRESTRICTED_FS: unrestricted filesystem access, "
+     "everything else stays protected.",
+     "low"},
+    {"oclp", 0xFFF,
+     "All SIP protections disabled (OpenCore Legacy Patcher style). "
+     "Required by some root patches, but removes macOS tamper "
+     "protection entirely.",
+     "high"},
+    {"custom", 0,
+     "A csr-active-config value you specify yourself. Make sure you "
+     "know what each bit disables.",
+     "high"},
+};
+const CsrProfileInfo* find_profile(const std::string& name) {
+  for (auto& p : kCsrProfiles)
+    if (name == p.name) return &p;
+  return nullptr;
+}
+
+bool parse_custom_csr(const JsonValue& v, uint32_t& out, std::string& error) {
+  if (v.kind == 'n') {
+    // JSON integer only: no sign, fraction or exponent.
+    uint64_t value = 0;
+    if (v.str.empty()) goto invalid;
+    for (char c : v.str) {
+      if (!std::isdigit(static_cast<unsigned char>(c))) goto invalid;
+      value = value * 10 + static_cast<uint64_t>(c - '0');
+      if (value > 0xFFFFFFFFull) goto invalid;
+    }
+    out = static_cast<uint32_t>(value);
+    return true;
+  }
+  if (v.kind == 's') {
+    std::string s = v.str;
+    size_t b = s.find_first_not_of(" \t");
+    size_t e = s.find_last_not_of(" \t");
+    if (b == std::string::npos) goto invalid;
+    s = s.substr(b, e - b + 1);
+    if (s.size() < 3 || s.size() > 10 || s[0] != '0' ||
+        (s[1] != 'x' && s[1] != 'X'))
+      goto invalid;
+    uint32_t value = 0;
+    for (size_t i = 2; i < s.size(); ++i) {
+      char c = s[i];
+      value <<= 4;
+      if (c >= '0' && c <= '9') value |= static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') value |= static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') value |= static_cast<uint32_t>(c - 'A' + 10);
+      else goto invalid;
+    }
+    out = value;
+    return true;
+  }
+invalid:
+  error = "csr_custom must be a \"0x...\" hex string (1-8 digits) or an "
+          "integer between 0 and 4294967295";
+  return false;
+}
+
+bool valid_setup_boot_args(const std::string& args, std::string& error) {
+  if (args.size() > 512) {
+    error = "boot_args is too long (max 512 characters)";
+    return false;
+  }
+  for (unsigned char c : args)
+    if (c < 0x20 || c == 0x7F) {
+      error = "boot_args must not contain control characters or newlines";
+      return false;
+    }
+  return true;
+}
+
+// ---- storage helpers --------------------------------------------------------
+
+bool expand_home(const std::string& path, std::string& out,
+                 std::string& error) {
+  if (path.empty()) {
+    error = "storage path is empty";
+    return false;
+  }
+  for (unsigned char c : path)
+    if (c < 0x20 || c == 0x7F) {
+      error = "storage path must not contain control characters";
+      return false;
+    }
+  if (path == "~" || path.rfind("~/", 0) == 0) {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) {
+      error = "cannot expand '~': HOME is not set";
+      return false;
+    }
+    out = std::string(home) + path.substr(1);
+    return true;
+  }
+  if (path[0] == '~') {
+    error = "only '~' and '~/...' home expansion is supported";
+    return false;
+  }
+  out = path;
+  return true;
+}
+
+// Prove writability by creating and removing a real temporary file.
+bool probe_writable(const fs::path& dir, std::string& why) {
+  std::string tmpl = (dir / ".lsm-write-test-XXXXXX").string();
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  int fd = ::mkstemp(buf.data());
+  if (fd < 0) {
+    why = std::strerror(errno);
+    return false;
+  }
+  bool ok = ::write(fd, "lsm", 3) == 3;
+  if (!ok) why = std::strerror(errno);
+  ::close(fd);
+  ::unlink(buf.data());
+  return ok;
+}
+
+bool has_vm_under(const fs::path& root) {
+  std::error_code ec;
+  fs::path vms = root / "runtime" / "reims-ctl" / "vms";
+  for (auto& entry : fs::directory_iterator(vms, ec)) {
+    if (!entry.is_directory(ec)) continue;
+    if (fs::exists(entry.path() / "disk.qcow2", ec) ||
+        fs::exists(entry.path() / "opencore.qcow2", ec))
+      return true;
+  }
+  return fs::exists(root / "disk.qcow2", ec);
+}
+
+bool has_lsm_data(const fs::path& root) {
+  std::error_code ec;
+  const fs::path markers[] = {
+      root / "runtime" / "reims-ctl" / "vms",
+      root / "runtime" / "reims-ctl" / "qemu",
+      root / "runtime" / "reims-ctl" / "prebuilt",
+      root / "runtime" / "reims-ctl" / "installers",
+      root / "runtime" / "config",
+      root / "cache" / "cargo" / "bin" / "reims-ctl",
+  };
+  for (auto& marker : markers)
+    if (fs::exists(marker, ec)) return true;
+  return has_vm_under(root);
+}
+
+fs::path temporary_csr_state_path(const std::string& root) {
+  std::string expanded, ignored;
+  if (!expand_home(root, expanded, ignored)) expanded = root;
+  return fs::path(expanded) / "runtime" / "config" / "temporary-csr.conf";
+}
+
+bool same_path(const std::string& a, const std::string& b) {
+  if (a == b) return true;
+  std::error_code ec;
+  return fs::weakly_canonical(fs::path(a), ec) ==
+         fs::weakly_canonical(fs::path(b), ec);
+}
+
+}  // namespace
+
+bool parse_csr_options_json(const std::string& body, CsrOptions& out,
+                            std::string& error) {
+  std::map<std::string, JsonValue> fields;
+  if (!parse_json_object(body, fields, error)) return false;
+  CsrOptions options;
+  auto field = [&fields](const char* key) -> const JsonValue* {
+    auto it = fields.find(key);
+    return it == fields.end() ? nullptr : &it->second;
+  };
+  if (const JsonValue* v = field("csr_profile")) {
+    if (v->kind != 's' || !find_profile(v->str)) {
+      error = "csr_profile must be one of: sip, minimal, oclp, custom";
+      return false;
+    }
+    options.profile = v->str;
+  }
+  bool have_custom = false;
+  uint32_t custom_value = 0;
+  if (const JsonValue* v = field("csr_custom")) {
+    // An empty string is how an untouched custom field arrives; it only
+    // counts as a value when the custom profile actually needs one.
+    if (!(v->kind == 's' && v->str.empty())) {
+      if (!parse_custom_csr(*v, custom_value, error)) return false;
+      have_custom = true;
+    }
+  }
+  if (options.profile == "custom") {
+    if (!have_custom) {
+      error = "csr_profile \"custom\" requires csr_custom";
+      return false;
+    }
+    options.value = custom_value;
+  } else {
+    options.value = find_profile(options.profile)->value;
+  }
+  if (const JsonValue* v = field("csr_temporary")) {
+    if (v->kind != 'b') {
+      error = "csr_temporary must be a boolean";
+      return false;
+    }
+    options.temporary = v->boolean;
+  }
+  if (const JsonValue* v = field("boot_args")) {
+    if (v->kind != 's') {
+      error = "boot_args must be a string";
+      return false;
+    }
+    options.boot_args = v->str;
+  }
+  if (!valid_setup_boot_args(options.boot_args, error)) return false;
+  if (const JsonValue* v = field("boot_args_confirmed")) {
+    if (v->kind != 'b') {
+      error = "boot_args_confirmed must be a boolean";
+      return false;
+    }
+    options.boot_args_confirmed = v->boolean;
+  }
+  if (!options.boot_args.empty() && !options.boot_args_confirmed) {
+    error = "boot_args requires explicit confirmation "
+            "(boot_args_confirmed=true)";
+    return false;
+  }
+  out = options;
+  error.clear();
+  return true;
+}
+
+std::string csr_options_json(const CsrOptions& options) {
+  const CsrProfileInfo* profile = find_profile(options.profile);
+  std::string out = "{\"csr_profile\":" + json_str(options.profile) +
+                    ",\"csr_value\":" + std::to_string(options.value) +
+                    ",\"csr_value_hex\":" + json_str(hex32(options.value)) +
+                    ",\"csr_temporary\":" + json_bool(options.temporary) +
+                    ",\"boot_args\":" + json_str(options.boot_args) +
+                    ",\"boot_args_confirmed\":" +
+                    json_bool(options.boot_args_confirmed) +
+                    ",\"description\":" +
+                    json_str(profile ? profile->description : "") +
+                    ",\"danger\":" +
+                    json_str(profile ? profile->danger : "high") +
+                    ",\"profiles\":[";
+  bool first = true;
+  for (auto& p : kCsrProfiles) {
+    if (!first) out += ",";
+    first = false;
+    uint32_t value = std::string(p.name) == "custom" &&
+                             options.profile == "custom"
+                         ? options.value
+                         : p.value;
+    out += "{\"profile\":" + json_str(p.name) +
+           ",\"value\":" + std::to_string(value) +
+           ",\"value_hex\":" + json_str(hex32(value)) +
+           ",\"description\":" + json_str(p.description) +
+           ",\"danger\":" + json_str(p.danger) + "}";
+  }
+  return out + "]}";
+}
+
+bool inspect_storage_path(const std::string& path, StorageInfo& out,
+                          std::string& error) {
+  out = StorageInfo{};
+  std::string expanded;
+  if (!expand_home(path, expanded, error)) {
+    out.error = error;
+    return false;
+  }
+  fs::path candidate = fs::path(expanded).lexically_normal();
+  if (!candidate.is_absolute()) {
+    error = "storage path must be absolute: " + path;
+    out.error = error;
+    return false;
+  }
+  out.path = candidate.string();
+  std::error_code ec;
+  auto status = fs::status(candidate, ec);
+  out.exists = fs::exists(status);
+  if (!out.exists && fs::is_symlink(fs::symlink_status(candidate, ec))) {
+    error = "storage path is a broken symlink: " + out.path;
+    out.exists = true;
+    out.error = error;
+    return false;
+  }
+  if (out.exists && !fs::is_directory(status)) {
+    error = "storage path exists and is not a directory: " + out.path;
+    out.error = error;
+    return false;
+  }
+  // For a path that does not exist yet, inspect the nearest existing
+  // ancestor: that is where creation would have to succeed.
+  fs::path probe = candidate;
+  while (!fs::is_directory(probe, ec)) {
+    if (!probe.has_parent_path() || probe.parent_path() == probe) {
+      error = "no existing parent directory for storage path: " + out.path;
+      out.error = error;
+      return false;
+    }
+    probe = probe.parent_path();
+  }
+  std::string why;
+  out.writable = probe_writable(probe, why);
+  if (!out.writable)
+    out.error = "storage path is not writable (" + probe.string() +
+                "): " + why;
+  struct statvfs vfs {};
+  if (::statvfs(probe.c_str(), &vfs) == 0) {
+    auto bytes = [](uint64_t blocks, uint64_t size) {
+      __int128 total = static_cast<__int128>(blocks) * size;
+      return total > UINT64_MAX ? UINT64_MAX
+                                 : static_cast<uint64_t>(total);
+    };
+    out.free_bytes = bytes(vfs.f_bavail, vfs.f_frsize);
+    out.total_bytes = bytes(vfs.f_blocks, vfs.f_frsize);
+  } else if (out.error.empty()) {
+    out.error = std::string("could not stat filesystem: ") +
+                std::strerror(errno);
+  }
+  out.has_vm = has_vm_under(candidate) ||
+               has_vm_under(candidate / "LSM-Runtime");
+  out.has_existing_data = has_lsm_data(candidate) ||
+                          has_lsm_data(candidate / "LSM-Runtime");
+  error.clear();
+  return true;
+}
+
+bool prepare_storage_root(const std::string& selected,
+                          const std::string& current_root,
+                          std::string& new_root, StorageInfo& info,
+                          std::string& error) {
+  StorageInfo selected_info;
+  if (!inspect_storage_path(selected, selected_info, error)) {
+    info = selected_info;
+    return false;
+  }
+  fs::path base(selected_info.path);
+  std::error_code ec;
+  fs::path root;
+  if (fs::is_directory(base / "runtime", ec) ||
+      base.filename() == "LSM-Runtime") {
+    root = base;  // already an LSM root (or named as one)
+  } else if (fs::is_directory(base / "LSM-Runtime" / "runtime", ec)) {
+    root = base / "LSM-Runtime";  // reuse the root prepared earlier
+  } else {
+    root = base / "LSM-Runtime";
+  }
+  new_root = root.string();
+
+  const fs::path dirs[] = {
+      root / "runtime" / "reims-ctl" / "vms",
+      root / "cache" / "cargo" / "bin",
+      root / "runtime" / "config",
+      root / "logs",
+      root / "fs",
+  };
+  for (auto& dir : dirs) {
+    fs::create_directories(dir, ec);
+    if (!fs::is_directory(dir, ec)) {
+      error = "could not create storage directory " + dir.string() +
+              (ec ? ": " + ec.message() : " (a file is in the way)");
+      inspect_storage_path(new_root, info, error);
+      return false;
+    }
+  }
+
+  // Carry the reims runtime assets over from the current root by
+  // symlink, so moving storage does not force a re-download/rebuild.
+  // Anything already present in the new root wins.
+  std::string current_expanded, ignored;
+  if (!current_root.empty() &&
+      expand_home(current_root, current_expanded, ignored) &&
+      !same_path(current_expanded, new_root)) {
+    fs::path current = fs::path(current_expanded).lexically_normal();
+    const fs::path assets[] = {
+        fs::path("runtime/reims-ctl/qemu"),
+        fs::path("runtime/reims-ctl/prebuilt"),
+        fs::path("runtime/reims-ctl/installers"),
+        fs::path("runtime/reims-ctl/ambrosia"),
+        fs::path("runtime/reims-ctl/install.toml"),
+        fs::path("runtime/reims-ctl/bin/reims-ctl"),
+        fs::path("cache/cargo/bin/reims-ctl"),
+        fs::path("cache/cargo/bin/reims-util"),
+        fs::path("cache/cargo/bin/reims-restore"),
+        fs::path("bin/reims-ctl"),
+    };
+    for (auto& rel : assets) {
+      fs::path source = current / rel;
+      fs::path dest = root / rel;
+      if (!fs::exists(fs::symlink_status(source, ec))) continue;
+      if (fs::exists(fs::symlink_status(dest, ec))) continue;
+      fs::create_directories(dest.parent_path(), ec);
+      if (fs::is_directory(source, ec))
+        fs::create_directory_symlink(source, dest, ec);
+      else
+        fs::create_symlink(source, dest, ec);
+      if (ec) {
+        error = "could not link " + source.string() + " into the new "
+                "storage root: " + ec.message();
+        std::string inspect_error;
+        inspect_storage_path(new_root, info, inspect_error);
+        return false;
+      }
+    }
+  }
+
+  if (!inspect_storage_path(new_root, info, error)) return false;
+  if (!info.writable) {
+    error = info.error.empty() ? "prepared storage root is not writable"
+                                : info.error;
+    return false;
+  }
+  error.clear();
+  return true;
+}
+
+std::string storage_info_json(const StorageInfo& info) {
+  return "{\"path\":" + json_str(info.path) +
+         ",\"exists\":" + json_bool(info.exists) +
+         ",\"writable\":" + json_bool(info.writable) +
+         ",\"has_existing_data\":" + json_bool(info.has_existing_data) +
+         ",\"has_vm\":" + json_bool(info.has_vm) +
+         ",\"free_bytes\":" + std::to_string(info.free_bytes) +
+         ",\"total_bytes\":" + std::to_string(info.total_bytes) +
+         ",\"error\":" + json_str(info.error) + "}";
+}
+
+bool save_temporary_csr_state(const std::string& root,
+                              const TemporaryCsrState& state,
+                              std::string& error) {
+  for (const std::string* field :
+       {&state.vm_name, &state.opencore_qcow2, &state.original_boot_args,
+        &state.applied_boot_args}) {
+    for (unsigned char c : *field)
+      if (c < 0x20 || c == 0x7F) {
+        error = "temporary CSR state must not contain control characters";
+        return false;
+      }
+  }
+  fs::path path = temporary_csr_state_path(root);
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  if (!fs::is_directory(path.parent_path(), ec)) {
+    error = "could not create " + path.parent_path().string();
+    return false;
+  }
+  std::ostringstream body;
+  body << "vm_name=" << state.vm_name << "\n"
+       << "opencore_qcow2=" << state.opencore_qcow2 << "\n"
+       << "original_csr=" << state.original_csr << "\n"
+       << "original_present=" << (state.original_present ? 1 : 0) << "\n"
+       << "applied_csr=" << state.applied_csr << "\n"
+       << "original_boot_args=" << state.original_boot_args << "\n"
+       << "applied_boot_args=" << state.applied_boot_args << "\n"
+       << "temporary=" << (state.temporary ? 1 : 0) << "\n"
+       << "boot_seen=" << (state.boot_seen ? 1 : 0) << "\n";
+  fs::path tmp = path.string() + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) {
+      error = "could not write " + tmp.string();
+      return false;
+    }
+    f << body.str();
+    f.close();
+    if (!f) {
+      error = "could not write " + tmp.string();
+      return false;
+    }
+  }
+  ::chmod(tmp.c_str(), 0600);
+  fs::rename(tmp, path, ec);
+  if (ec) {
+    std::error_code ec2;
+    fs::remove(tmp, ec2);
+    error = "could not save temporary CSR state: " + ec.message();
+    return false;
+  }
+  error.clear();
+  return true;
+}
+
+bool load_temporary_csr_state(const std::string& root,
+                              TemporaryCsrState& state) {
+  std::ifstream f(temporary_csr_state_path(root), std::ios::binary);
+  if (!f) return false;
+  TemporaryCsrState loaded;
+  std::string line;
+  auto parse_u32 = [](const std::string& v, uint32_t& out) {
+    if (v.empty()) return false;
+    uint64_t value = 0;
+    for (char c : v) {
+      if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+      value = value * 10 + static_cast<uint64_t>(c - '0');
+      if (value > 0xFFFFFFFFull) return false;
+    }
+    out = static_cast<uint32_t>(value);
+    return true;
+  };
+  while (std::getline(f, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string key = line.substr(0, eq);
+    std::string value = line.substr(eq + 1);
+    if (key == "vm_name") loaded.vm_name = value;
+    else if (key == "opencore_qcow2") loaded.opencore_qcow2 = value;
+    else if (key == "original_csr") {
+      if (!parse_u32(value, loaded.original_csr)) return false;
+    } else if (key == "original_present") loaded.original_present = value == "1";
+    else if (key == "applied_csr") {
+      if (!parse_u32(value, loaded.applied_csr)) return false;
+    } else if (key == "original_boot_args") loaded.original_boot_args = value;
+    else if (key == "applied_boot_args") loaded.applied_boot_args = value;
+    else if (key == "temporary") loaded.temporary = value == "1";
+    else if (key == "boot_seen") loaded.boot_seen = value == "1";
+  }
+  if (loaded.opencore_qcow2.empty()) return false;
+  state = loaded;
+  return true;
+}
+
+void clear_temporary_csr_state(const std::string& root) {
+  std::error_code ec;
+  fs::remove(temporary_csr_state_path(root), ec);
+}
+
+bool apply_temporary_csr(const std::string& root, const std::string& vm_name,
+                         const std::string& opencore_qcow2,
+                         const CsrOptions& options, TemporaryCsrState& state,
+                         std::string& error) {
+  if (!valid_setup_boot_args(options.boot_args, error)) return false;
+  if (!options.boot_args.empty() && !options.boot_args_confirmed) {
+    error = "boot_args requires explicit confirmation "
+            "(boot_args_confirmed=true)";
+    return false;
+  }
+  uint32_t current_csr = 0;
+  bool current_present = false;
+  if (!opencore_read_csr_qcow2(opencore_qcow2, current_csr, current_present,
+                               error))
+    return false;
+  std::string current_boot_args;
+  bool boot_args_present = false;
+  if (!opencore_read_boot_args_qcow2(opencore_qcow2, current_boot_args,
+                                     boot_args_present, error))
+    return false;
+
+  TemporaryCsrState next;
+  next.vm_name = vm_name;
+  next.opencore_qcow2 = opencore_qcow2;
+  next.applied_csr = options.value;
+  next.applied_boot_args =
+      options.boot_args.empty() ? current_boot_args : options.boot_args;
+  next.temporary = options.temporary;
+  // Resume: a state file for this same OpenCore image already recorded
+  // the true originals before the first apply; the values read back now
+  // may already be the relaxed ones, so never overwrite the originals.
+  TemporaryCsrState existing;
+  if (load_temporary_csr_state(root, existing) &&
+      same_path(existing.opencore_qcow2, opencore_qcow2)) {
+    next.original_csr = existing.original_csr;
+    next.original_present = existing.original_present;
+    next.original_boot_args = existing.original_boot_args;
+    next.boot_seen = existing.boot_seen;
+  } else {
+    next.original_csr = current_csr;
+    next.original_present = current_present;
+    next.original_boot_args = current_boot_args;
+  }
+  // Persist before touching the image: if applying fails halfway, the
+  // recorded originals still let restore put everything back.
+  if (!save_temporary_csr_state(root, next, error)) return false;
+  state = next;
+
+  std::string backup;
+  if (!current_present || current_csr != options.value) {
+    if (!opencore_set_csr_qcow2(opencore_qcow2, options.value, backup,
+                                error))
+      return false;
+  }
+  if (!options.boot_args.empty() && current_boot_args != options.boot_args) {
+    if (!opencore_set_boot_args_qcow2(opencore_qcow2, options.boot_args,
+                                      backup, error))
+      return false;
+  }
+  error.clear();
+  return true;
+}
+
+bool restore_temporary_csr(const std::string& root, std::string& error,
+                           bool& restored) {
+  restored = false;
+  TemporaryCsrState state;
+  if (!load_temporary_csr_state(root, state)) {
+    error.clear();
+    return true;  // nothing recorded: nothing to restore
+  }
+  if (!state.temporary) {
+    clear_temporary_csr_state(root);
+    error.clear();
+    return true;
+  }
+  uint32_t current_csr = 0;
+  bool current_present = false;
+  if (!opencore_read_csr_qcow2(state.opencore_qcow2, current_csr,
+                               current_present, error))
+    return false;
+  std::string backup;
+  // An originally-absent csr key is restored as an explicit 0 (SIP on);
+  // there is no key-removal edit, and the effect is identical.
+  if (!current_present || current_csr != state.original_csr) {
+    if (!opencore_set_csr_qcow2(state.opencore_qcow2, state.original_csr,
+                                backup, error))
+      return false;
+  }
+  std::string current_boot_args;
+  bool boot_args_present = false;
+  if (!opencore_read_boot_args_qcow2(state.opencore_qcow2, current_boot_args,
+                                     boot_args_present, error))
+    return false;
+  if (current_boot_args != state.original_boot_args) {
+    if (!opencore_set_boot_args_qcow2(state.opencore_qcow2,
+                                      state.original_boot_args, backup,
+                                      error))
+      return false;
+  }
+  clear_temporary_csr_state(root);
+  restored = true;
+  error.clear();
+  return true;
+}
+
+}  // namespace lsm::runtime

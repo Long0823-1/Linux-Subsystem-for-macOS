@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 #include "lsm/fresh_install.hpp"
+#include "lsm/setup_options.hpp"
 #ifndef _WIN32
 #include "lsm/paths.hpp"
 #endif
@@ -68,6 +69,14 @@ public:
     // Fresh install with user-chosen account/locale settings. Validated
     // before any download/install starts; password held in memory only.
     bool begin(bool license_accepted, FreshInstallSettings settings, std::string& err);
+    bool begin(bool license_accepted, FreshInstallSettings settings,
+               CsrOptions csr, std::string& err);
+    // Storage-location switch before setup starts: re-point the
+    // provisioner at the newly selected runtime root (existing data in
+    // the old root is kept untouched).
+    void set_root(std::string root);
+    void set_vm_name(std::string vm);
+    const std::string& root() const { return root_; }
     ProvSnapshot snapshot() const;
     std::string to_json() const;
     bool busy() const { return running_.load(); }
@@ -138,6 +147,7 @@ private:
     mutable ProvSnapshot snap_;
     std::atomic<bool> running_{false};
     FreshInstallSettings fresh_settings_;
+    CsrOptions csr_options_;
     bool has_fresh_settings_ = false;
     std::thread worker_;
 };

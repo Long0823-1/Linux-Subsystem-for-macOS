@@ -85,6 +85,7 @@ add_library(lsm-appman STATIC
     src/provisioner_linux.cpp
     src/fresh_install_linux.cpp
     src/setup_assistant.cpp
+    src/setup_options_linux.cpp
     src/smbios.cpp
     src/tcc_grant_linux.cpp
     src/disk_import.cpp

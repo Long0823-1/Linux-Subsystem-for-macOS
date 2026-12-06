@@ -8,6 +8,7 @@
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
+#include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/tcc_grant.hpp"
 #include "lsm/compositor.hpp"
@@ -526,6 +527,165 @@ int main(){
    }
    unsetenv("LSM_FRESH_INSTALL_ASSET_DIR");
    st.wipe_password();CHECK(st.password.empty());
+ }
+ // Setup options: csr profiles/custom/boot-args, storage, temporary state
+ {
+   using namespace lsm::runtime;
+   CsrOptions o;std::string e;
+   CHECK(parse_csr_options_json("{}",o,e));
+   CHECK(o.profile=="sip"&&o.value==0&&o.temporary&&o.boot_args.empty());
+   CHECK(parse_csr_options_json("{\"username\":\"alice\",\"csr_profile\":\"minimal\"}",o,e));
+   CHECK(o.value==0x2);
+   CHECK(parse_csr_options_json("{\"csr_profile\":\"oclp\",\"csr_temporary\":false}",o,e));
+   CHECK(o.value==0xFFF&&!o.temporary);
+   CHECK(parse_csr_options_json("{\"csr_profile\":\"custom\",\"csr_custom\":\"0x8f3\"}",o,e));
+   CHECK(o.value==0x8F3);
+   CHECK(parse_csr_options_json("{\"csr_profile\":\"custom\",\"csr_custom\":4095}",o,e));
+   CHECK(o.value==4095);
+   // Untouched custom field does not break a named profile.
+   CHECK(parse_csr_options_json("{\"csr_profile\":\"sip\",\"csr_custom\":\"\"}",o,e));
+   for(const char* bad:{
+     "{\"csr_profile\":\"everything\"}",
+     "{\"csr_profile\":\"custom\"}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":\"0x\"}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":\"0xZZ\"}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":\"0x123456789\"}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":\"123\"}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":-1}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":1.5}",
+     "{\"csr_profile\":\"custom\",\"csr_custom\":4294967296}",
+     "{\"csr_temporary\":\"yes\"}",
+     "{\"boot_args\":42}",
+     "not json",
+     "{\"csr_profile\":\"sip\"} trailing"}){
+     CsrOptions b;CHECK(!parse_csr_options_json(bad,b,e));CHECK(!e.empty());
+   }
+   // boot-args need explicit confirmation and reject control characters.
+   CHECK(!parse_csr_options_json("{\"boot_args\":\"-v\"}",o,e));
+   CHECK(e.find("confirmation")!=std::string::npos);
+   CHECK(parse_csr_options_json(
+     "{\"boot_args\":\"-v keepsyms=1\",\"boot_args_confirmed\":true}",o,e));
+   CHECK(o.boot_args=="-v keepsyms=1"&&o.boot_args_confirmed);
+   CHECK(!parse_csr_options_json(
+     "{\"boot_args\":\"-v\\nfoo\",\"boot_args_confirmed\":true}",o,e));
+   std::string long_args="{\"boot_args\":\""+std::string(513,'a')+
+                         "\",\"boot_args_confirmed\":true}";
+   CHECK(!parse_csr_options_json(long_args,o,e));
+   std::string js=csr_options_json(o);
+   CHECK(js.find("\"csr_profile\":\"sip\"")!=std::string::npos);
+   CHECK(js.find("\"value_hex\":\"0xFFF\"")!=std::string::npos);
+   CHECK(js.find("\"danger\":\"high\"")!=std::string::npos);
+   CHECK(js.find("CSR_ALLOW_UNRESTRICTED_FS")!=std::string::npos);
+
+   // Storage inspect: relative rejected, missing path not created,
+   // existing dir probed writable, file rejected.
+   StorageInfo info;
+   CHECK(!inspect_storage_path("relative/path",info,e));
+   fs::path missing=root/"storage-missing";
+   CHECK(inspect_storage_path(missing.string(),info,e));
+   CHECK(!info.exists&&info.writable&&info.free_bytes>0&&info.total_bytes>=info.free_bytes);
+   CHECK(!fs::exists(missing));
+   CHECK(inspect_storage_path(root.string(),info,e));
+   CHECK(info.exists&&info.writable);
+   fs::path a_file=root/"storage-file";{std::ofstream(a_file)<<"x";}
+   CHECK(!inspect_storage_path(a_file.string(),info,e));
+   CHECK(info.exists&&!info.writable);
+   CHECK(storage_info_json(info).find("\"has_vm\":false")!=std::string::npos);
+
+   // Prepare: selected folder gains LSM-Runtime, layout created, reims
+   // assets symlinked from the current root, existing entries kept.
+   fs::path current=root/"storage-current";
+   fs::create_directories(current/"runtime/reims-ctl/qemu/current/bin");
+   fs::create_directories(current/"cache/cargo/bin");
+   {std::ofstream(current/"runtime/reims-ctl/install.toml")<<"x";}
+   {std::ofstream(current/"cache/cargo/bin/reims-ctl")<<"x";}
+   fs::path selected=root/"storage-selected";fs::create_directories(selected);
+   std::string new_root;
+   CHECK(prepare_storage_root(selected.string(),current.string(),new_root,info,e));
+   CHECK(new_root==(selected/"LSM-Runtime").string());
+   CHECK(info.exists&&info.writable&&info.path==new_root);
+   CHECK(fs::is_directory(fs::path(new_root)/"runtime/reims-ctl/vms"));
+   CHECK(fs::is_directory(fs::path(new_root)/"cache/cargo/bin"));
+   CHECK(fs::is_directory(fs::path(new_root)/"runtime/config"));
+   CHECK(fs::is_directory(fs::path(new_root)/"logs"));
+   CHECK(fs::is_directory(fs::path(new_root)/"fs"));
+   CHECK(fs::is_symlink(fs::path(new_root)/"runtime/reims-ctl/qemu"));
+   CHECK(fs::is_symlink(fs::path(new_root)/"runtime/reims-ctl/install.toml"));
+   CHECK(fs::is_symlink(fs::path(new_root)/"cache/cargo/bin/reims-ctl"));
+   // Idempotent, and a pre-existing entry is never overwritten.
+   fs::remove(fs::path(new_root)/"runtime/reims-ctl/install.toml");
+   {std::ofstream(fs::path(new_root)/"runtime/reims-ctl/install.toml")<<"mine";}
+   std::string again;
+   CHECK(prepare_storage_root(selected.string(),current.string(),again,info,e));
+   CHECK(again==new_root);
+   CHECK(!fs::is_symlink(fs::path(new_root)/"runtime/reims-ctl/install.toml"));
+   // An existing LSM root is used as-is; VM data is detected.
+   fs::create_directories(fs::path(new_root)/"runtime/reims-ctl/vms/vm1");
+   {std::ofstream(fs::path(new_root)/"runtime/reims-ctl/vms/vm1/disk.qcow2")<<"x";}
+   CHECK(prepare_storage_root(new_root,current.string(),again,info,e));
+   CHECK(again==new_root);
+   CHECK(inspect_storage_path(new_root,info,e));
+   CHECK(info.has_existing_data&&info.has_vm);
+   CHECK(inspect_storage_path(selected.string(),info,e));
+   CHECK(info.has_existing_data&&info.has_vm);  // via LSM-Runtime child
+
+   // boot-args config read/set: absent, set, Delete entry, empty,
+   // XML escaping, csr + SMBIOS identity untouched.
+   fs::path cfgp=root/"boot-args-config.plist";
+   {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n"
+     "\t<key>PlatformInfo</key>\n\t<dict>\n\t\t<key>Generic</key>\n\t\t<dict>\n"
+     "\t\t\t<key>SystemProductName</key>\n\t\t\t<string>iMac20,1</string>\n"
+     "\t\t\t<key>SystemSerialNumber</key>\n\t\t\t<string>C02ABC123PN5</string>\n"
+     "\t\t</dict>\n\t</dict>\n</dict>\n</plist>\n";}
+   std::string args="unset",backup;bool present=true;
+   CHECK(opencore_config_read_boot_args(cfgp.string(),args,present,e));
+   CHECK(!present&&args.empty());
+   CHECK(opencore_config_set_csr(cfgp.string(),0x02,backup,e));
+   CHECK(opencore_config_set_boot_args(cfgp.string(),"-v keepsyms=1",backup,e));
+   CHECK(fs::exists(backup));
+   CHECK(opencore_config_read_boot_args(cfgp.string(),args,present,e));
+   CHECK(present&&args=="-v keepsyms=1");
+   {std::ifstream f(cfgp);std::string xml((std::istreambuf_iterator<char>(f)),
+        std::istreambuf_iterator<char>());
+    CHECK(xml.find("<string>boot-args</string>")!=std::string::npos);
+    CHECK(xml.find("<string>csr-active-config</string>")!=std::string::npos);
+    CHECK(xml.find("C02ABC123PN5")!=std::string::npos);}
+   uint32_t csr=0;CHECK(opencore_config_read_csr(cfgp.string(),csr,present,e));
+   CHECK(present&&csr==0x02);
+   CHECK(opencore_config_set_boot_args(cfgp.string(),"a=1&b=<2>",backup,e));
+   CHECK(opencore_config_read_boot_args(cfgp.string(),args,present,e));
+   CHECK(present&&args=="a=1&b=<2>");
+   CHECK(opencore_config_set_boot_args(cfgp.string(),"",backup,e));
+   CHECK(opencore_config_read_boot_args(cfgp.string(),args,present,e));
+   CHECK(present&&args.empty());
+   CHECK(!opencore_config_set_boot_args(cfgp.string(),"-v\nfoo",backup,e));
+
+   // Temporary CSR state file round-trip (apply/restore need a real
+   // qcow2 and are covered by the config-level checks above).
+   TemporaryCsrState st,back;
+   st.vm_name="lsm-default";
+   st.opencore_qcow2=(root/"vm/opencore.qcow2").string();
+   st.original_csr=0;st.original_present=false;st.applied_csr=0xFFF;
+   st.original_boot_args="";st.applied_boot_args="-v keepsyms=1 debug=0x100";
+   st.temporary=true;st.boot_seen=true;
+   CHECK(save_temporary_csr_state(new_root,st,e));
+   CHECK(fs::exists(fs::path(new_root)/"runtime/config/temporary-csr.conf"));
+   CHECK(load_temporary_csr_state(new_root,back));
+   CHECK(back.vm_name==st.vm_name&&back.opencore_qcow2==st.opencore_qcow2);
+   CHECK(back.original_csr==0&&!back.original_present&&back.applied_csr==0xFFF);
+   CHECK(back.original_boot_args.empty());
+   CHECK(back.applied_boot_args=="-v keepsyms=1 debug=0x100");
+   CHECK(back.temporary&&back.boot_seen);
+   clear_temporary_csr_state(new_root);
+   CHECK(!load_temporary_csr_state(new_root,back));
+   bool restored=true;
+   CHECK(restore_temporary_csr(new_root,e,restored));  // no state: no-op
+   CHECK(!restored);
+   st.temporary=false;
+   CHECK(save_temporary_csr_state(new_root,st,e));
+   CHECK(restore_temporary_csr(new_root,e,restored));  // permanent: clear only
+   CHECK(!restored);
+   CHECK(!load_temporary_csr_state(new_root,back));
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

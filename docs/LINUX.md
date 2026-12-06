@@ -174,6 +174,38 @@ Daemon: `GET /api/smbios/models`, `GET /api/smbios/generate?model=iMac20,1`,
 `board_product`). Generated serials/MLBs are format-consistent for the
 model, not Apple-registered identifiers.
 
+## Setup screen: storage, import, OpenCore csr options
+
+The Manager setup wizard offers both a fresh install and importing an
+existing disk image. On the review screen:
+
+- **Storage location**: "Choose storage location…" opens the Qt
+  Manager's native folder dialog; a path can also be typed. Free space,
+  writability and existing LSM data are checked before switching, and
+  the chosen folder becomes the runtime root immediately (an
+  `LSM-Runtime` subfolder is created unless the folder already is an LSM
+  root). Existing data in the previous location is kept, never moved or
+  deleted. Daemon: `POST /api/setup/storage/validate`,
+  `POST /api/setup/storage` (`{"path": ...}`).
+- **Import**: choose a raw/img/img.gz/VMDK/VDI/qcow2/VHD/VHDX image,
+  inspect it, and set VM name, CPUs, memory, display mode and whether
+  the guest-agent ISO is built and mounted for first boot. Progress,
+  failure and resume go through the same `/api/setup/progress` as a
+  fresh install (`mode: "import"`). Daemon:
+  `POST /api/setup/import/inspect`, `POST /api/setup/import`.
+- **OpenCore csr options**: SIP enabled (`0x0`, recommended), minimal
+  relaxation (`0x2`, unrestricted filesystem only), strong
+  root-patched/OCLP relaxation (`0xFFF`), or a custom
+  `csr-active-config` value. Boot-args are a separate field and need
+  their own confirmation (e.g. `amfi=0x80` for OCLP systems; it is
+  never added silently). By default the choice is **temporary**: the
+  original csr/boot-args are recorded and restored after a fresh
+  install finishes, or after an imported VM's first boot ends. Keeping
+  a relaxed value requires explicitly choosing "keep". Options apply
+  only to the newly created/imported VM's `opencore.qcow2`; existing
+  VMs are never modified. `POST /api/setup/csr/restore` restores early
+  while the VM is stopped.
+
 ## Importing existing disk images
 
 Hackintosh-era images import without modifying the source: format,

@@ -6,16 +6,25 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QPixmap>
 #include <QProcess>
+#include <QScreen>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
+#include <QWebEnginePage>
 #include <QWebEngineView>
 #include <cstdio>
+#include <memory>
 
 namespace {
 int manager_port() {
@@ -49,18 +58,130 @@ bool ensure_daemon(int port) {
     }
     return false;
 }
+
+// Native file/folder picker bridge. The daemon has no GUI environment, so
+// shelling out to zenity/kdialog from lsmd looks like no response at all;
+// the picker must open here, in the Manager process. Contract with the
+// page JS: it navigates to
+//   lsm-dialog://pick?kind=directory|file&token=<token>&title=<enc>
+//                     &filter=<enc>&start=<enc>
+// and receives the outcome (including cancellation) as
+//   window.dispatchEvent(new CustomEvent('lsm-dialog-result',
+//       {detail:{token,kind,path,cancelled,error}}))
+class LsmWebEnginePage : public QWebEnginePage {
+public:
+    explicit LsmWebEnginePage(QObject* parent = nullptr)
+        : QWebEnginePage(parent) {}
+
+    void pick_path(const QString& kind, const QString& token,
+                   const QString& title, const QString& filter,
+                   const QString& start) {
+        if (kind != "directory" && kind != "file") {
+            dispatch_result(token, kind, QString(), false,
+                            QString("unsupported kind: ") + kind);
+            return;
+        }
+        if (dialog_open_) {
+            dispatch_result(token, kind, QString(), false,
+                            "a file dialog is already open");
+            return;
+        }
+        QString start_dir;
+        if (!start.isEmpty()) {
+            QFileInfo info(start);
+            if (info.isDir()) start_dir = info.absoluteFilePath();
+        }
+        auto* host = qobject_cast<QWidget*>(parent());
+        QWidget* parent = host ? host->window() : nullptr;
+        dialog_open_ = true;
+        QString path;
+        if (kind == "directory") {
+            path = QFileDialog::getExistingDirectory(
+                parent, title.isEmpty() ? QString("Choose folder") : title,
+                start_dir);
+        } else {
+            path = QFileDialog::getOpenFileName(
+                parent, title.isEmpty() ? QString("Choose file") : title,
+                start_dir, filter);
+        }
+        dialog_open_ = false;
+        dispatch_result(token, kind, path, path.isEmpty(), QString());
+    }
+
+protected:
+    bool acceptNavigationRequest(const QUrl& url, NavigationType type,
+                                 bool isMainFrame) override {
+        if (url.scheme() != "lsm-dialog")
+            return QWebEnginePage::acceptNavigationRequest(url, type,
+                                                           isMainFrame);
+        QUrlQuery query(url);
+        QString kind = query_value(query, "kind");
+        QString token = query_value(query, "token");
+        if (url.host() != "pick") {
+            dispatch_result(token, kind, QString(), false,
+                            "unsupported lsm-dialog request");
+            return false;
+        }
+        QString title = query_value(query, "title");
+        QString filter = query_value(query, "filter");
+        QString start = query_value(query, "start");
+        // Defer out of the navigation callback: opening a modal dialog
+        // from inside it would re-enter WebEngine mid-navigation.
+        QTimer::singleShot(0, this, [this, kind, token, title, filter, start] {
+            pick_path(kind, token, title, filter, start);
+        });
+        return false;
+    }
+
+private:
+    // Values arrive percent-encoded (encodeURIComponent) or form-encoded
+    // (URLSearchParams, space as '+'); accept both without corrupting a
+    // literal '+' in a path, which percent-encoding carries as %2B.
+    static QString query_value(const QUrlQuery& query, const QString& key) {
+        for (const auto& item : query.queryItems(QUrl::FullyEncoded)) {
+            if (item.first == key)
+                return QUrl::fromPercentEncoding(
+                    item.second.toUtf8().replace('+', ' '));
+        }
+        return QString();
+    }
+    void dispatch_result(const QString& token, const QString& kind,
+                         const QString& path, bool cancelled,
+                         const QString& error) {
+        QJsonObject detail{{"token", token},
+                           {"kind", kind},
+                           {"path", path},
+                           {"cancelled", cancelled},
+                           {"error", error}};
+        QString json = QString::fromUtf8(
+            QJsonDocument(detail).toJson(QJsonDocument::Compact));
+        runJavaScript(QString("window.dispatchEvent(new CustomEvent("
+                              "'lsm-dialog-result',{detail:") +
+                      json + "}));");
+    }
+    bool dialog_open_ = false;
+};
 }  // namespace
 
 int main(int argc, char** argv) {
     bool smoke = false, setup = false, setup_account = false, vm_settings = false;
-    QString screenshot_path;
+    bool setup_review = false, setup_import = false;
+    QString screenshot_path, dialog_test;
     for (int i = 1; i < argc; ++i) {
         QString a = argv[i];
         if (a == "--smoke") smoke = true;
         else if (a == "--setup") setup = true;
         else if (a == "--setup-account") { setup = true; setup_account = true; }
+        else if (a == "--setup-review") { setup = true; setup_review = true; }
+        else if (a == "--setup-import") { setup = true; setup_import = true; }
         else if (a == "--vm-settings") vm_settings = true;
         else if (a.startsWith("--screenshot=")) screenshot_path = a.mid(13);
+        else if (a.startsWith("--dialog-test=")) dialog_test = a.mid(14);
+    }
+    if (!dialog_test.isEmpty() && dialog_test != "directory" &&
+        dialog_test != "file") {
+        std::fprintf(stderr, "--dialog-test must be directory or file\n");
+        return 2;
     }
     QCoreApplication::setOrganizationName("Linux Subsystem for macOS");
     QCoreApplication::setApplicationName("LsmManager");
@@ -92,21 +213,52 @@ int main(int argc, char** argv) {
     int win_h = qEnvironmentVariableIntValue("LSM_MANAGER_HEIGHT");
     window.resize(win_w >= 420 ? win_w : 1180, win_h >= 480 ? win_h : 800);
     auto* view = new QWebEngineView(&window);
+    auto* page = new LsmWebEnginePage(view);
+    view->setPage(page);
     window.setCentralWidget(view);
-    QString path = setup_account ? "/setup#account" : setup ? "/setup" : (vm_settings ? "/#vm-settings" : "/");
+    QString path = setup_account ? "/setup#account"
+                   : setup_review ? "/setup#review"
+                   : setup_import ? "/setup#import"
+                   : setup ? "/setup"
+                   : (vm_settings ? "/#vm-settings" : "/");
     // If setup is running or no VM exists, the setup page resumes progress.
     view->load(QUrl(QString("http://127.0.0.1:%1%2").arg(port).arg(path)));
     window.show();
     if (!screenshot_path.isEmpty()) {
         QObject::connect(view, &QWebEngineView::loadFinished, &window,
-                         [&window, screenshot_path](bool ok) {
-            QTimer::singleShot(2500, &window, [&window, screenshot_path, ok] {
-                bool saved = ok && window.grab().save(screenshot_path, "PNG");
+                         [&window, screenshot_path, dialog_test](bool ok) {
+            QTimer::singleShot(2500, &window,
+                               [&window, screenshot_path, dialog_test, ok] {
+                QPixmap shot;
+                // The picker is a separate top-level window, so a plain
+                // window grab would miss it; capture the screen instead
+                // (falling back to the window where that is unavailable).
+                if (!dialog_test.isEmpty() && QGuiApplication::primaryScreen())
+                    shot = QGuiApplication::primaryScreen()->grabWindow(0);
+                if (shot.isNull()) shot = window.grab();
+                bool saved = ok && shot.save(screenshot_path, "PNG");
                 std::printf("LsmManager screenshot: %s %s\n",
                             saved ? "saved" : "failed",
                             qPrintable(screenshot_path));
                 QCoreApplication::exit(saved ? 0 : 1);
             });
+        });
+    }
+    if (!dialog_test.isEmpty()) {
+        // Verification only: open the same native picker once the page is
+        // up, so a screenshot can show it without driving the setup UI.
+        // Connected after the screenshot handler so its timer is armed
+        // before this modal dialog blocks the loadFinished emission.
+        auto fired = std::make_shared<bool>(false);
+        QObject::connect(view, &QWebEngineView::loadFinished, &window,
+                         [page, dialog_test, fired](bool ok) {
+            if (!ok || *fired) return;
+            *fired = true;
+            page->pick_path(dialog_test, "dialog-test",
+                            dialog_test == "directory"
+                                ? "Choose storage location"
+                                : "Choose file",
+                            QString(), QDir::homePath());
         });
     }
     return app.exec();

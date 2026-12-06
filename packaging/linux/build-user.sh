@@ -36,6 +36,7 @@ else
     $SRC_DIR/src/lsm-runtime/src/provisioner_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/fresh_install_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/setup_assistant.cpp \
+    $SRC_DIR/src/lsm-runtime/src/setup_options_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/smbios.cpp \
     $SRC_DIR/src/lsm-runtime/src/tcc_grant_linux.cpp \
     $SRC_DIR/src/lsm-runtime/src/disk_import.cpp \

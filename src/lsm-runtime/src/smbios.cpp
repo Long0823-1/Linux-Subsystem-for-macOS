@@ -9,6 +9,7 @@
 #include <random>
 #include <sstream>
 #include <cstring>
+#include <functional>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -728,7 +729,7 @@ bool smbios_restore_opencore_qcow2(const std::string& qcow2_path,
 namespace {
 const char* kNvramGuid = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
 // Bounds of NVRAM>Add>GUID dict. False when any level is absent.
-bool csr_dict_bounds(const std::string& xml, size_t& begin, size_t& end) {
+bool nvram_add_bounds(const std::string& xml, size_t& begin, size_t& end) {
   size_t nb, ne, ab, ae;
   if (!dict_bounds(xml, "NVRAM", 0, nb, ne)) return false;
   if (!dict_bounds(xml, "Add", nb, ab, ae) || ab >= ne) return false;
@@ -745,7 +746,7 @@ bool csr_from_xml(const std::string& xml, uint32_t& value, bool& present,
                   std::string& error) {
   present = false; value = 0;
   size_t begin, end;
-  if (!csr_dict_bounds(xml, begin, end)) return true;  // absent == csr 0
+  if (!nvram_add_bounds(xml, begin, end)) return true;  // absent == csr 0
   size_t vb, ve; std::string tag;
   if (!value_span(xml, "csr-active-config", begin, end, vb, ve, tag))
     return true;
@@ -765,6 +766,175 @@ bool csr_from_xml(const std::string& xml, uint32_t& value, bool& present,
   present = true;
   return true;
 }
+bool boot_args_from_xml(const std::string& xml, std::string& value,
+                        bool& present, std::string& error) {
+  present = false; value.clear();
+  size_t begin, end;
+  if (!nvram_add_bounds(xml, begin, end)) return true;  // absent == no args
+  size_t vb, ve; std::string tag;
+  if (!value_span(xml, "boot-args", begin, end, vb, ve, tag)) return true;
+  if (tag != "string") {
+    error = "boot-args is not <string> in config.plist";
+    return false;
+  }
+  value = value_text(xml, vb, ve, tag);
+  present = true;
+  return true;
+}
+bool valid_boot_args(const std::string& value, std::string& error) {
+  if (value.size() > 4096) {
+    error = "boot-args is too long (max 4096 characters)";
+    return false;
+  }
+  for (unsigned char c : value)
+    if (c < 0x20 || c == 0x7F) {
+      error = "boot-args must not contain control characters or newlines";
+      return false;
+    }
+  return true;
+}
+
+// Set NVRAM>Add>GUID>key to value_xml, creating whichever level is
+// missing and ensuring Delete>GUID lists key (otherwise OpenCore keeps
+// the stale NVRAM variable and the Add value never takes effect).
+// verify_xml must confirm the new value in the edited document; it runs
+// before the write and again on the re-read file. Backup + atomic
+// replace, and the SMBIOS identity (when readable) must not change.
+bool config_set_nvram(
+    const std::string& config_path, const std::string& key,
+    const std::string& value_xml, std::string& backup_path,
+    std::string& error,
+    const std::function<bool(const std::string&, std::string&)>& verify_xml) {
+  std::string xml;
+  if (!read_file(config_path, xml)) {
+    error = "cannot read " + config_path;
+    return false;
+  }
+  if (xml.find("<plist") == std::string::npos) {
+    error = config_path + " is not an XML plist";
+    return false;
+  }
+  // Remember the SMBIOS identity (in memory only, never printed) so the
+  // re-read can prove the NVRAM edit changed nothing else.
+  SmbiosIdentity identity_before;
+  std::string identity_error;
+  bool have_identity =
+      smbios_read_config(config_path, identity_before, identity_error);
+  const std::string guid = kNvramGuid;
+  size_t nb, ne;
+  if (!dict_bounds(xml, "NVRAM", 0, nb, ne)) {
+    size_t root_close = xml.rfind("</dict>");
+    if (root_close == std::string::npos) {
+      error = "no root dict in " + config_path;
+      return false;
+    }
+    xml.insert(root_close,
+               "\t<key>NVRAM</key>\n\t<dict>\n\t\t<key>Add</key>\n\t\t<dict>\n"
+               "\t\t\t<key>" + guid + "</key>\n\t\t\t<dict>\n"
+               "\t\t\t\t<key>" + key + "</key>\n\t\t\t\t" + value_xml + "\n"
+               "\t\t\t</dict>\n\t\t</dict>\n"
+               "\t\t<key>Delete</key>\n\t\t<dict>\n"
+               "\t\t\t<key>" + guid + "</key>\n"
+               "\t\t\t<array>\n\t\t\t\t<string>" + key + "</string>\n"
+               "\t\t\t</array>\n\t\t</dict>\n\t</dict>\n");
+  } else {
+    size_t ab, ae;
+    if (!dict_bounds(xml, "Add", nb, ab, ae) || ab >= ne) {
+      xml.insert(nb + 6,
+                 "\n\t\t<key>Add</key>\n\t\t<dict>\n\t\t\t<key>" + guid +
+                     "</key>\n\t\t\t<dict>\n\t\t\t\t<key>" + key + "</key>\n"
+                     "\t\t\t\t" + value_xml + "\n\t\t\t</dict>\n\t\t</dict>");
+    } else {
+      size_t gb, ge;
+      if (!dict_bounds(xml, guid, ab, gb, ge) || gb >= ae) {
+        size_t close = xml.rfind("</dict>", ae);
+        xml.insert(close,
+                   "\t\t\t<key>" + guid + "</key>\n\t\t\t<dict>\n"
+                   "\t\t\t\t<key>" + key + "</key>\n\t\t\t\t" + value_xml +
+                       "\n\t\t\t</dict>\n\t\t");
+      } else {
+        size_t vb, ve; std::string tag;
+        if (value_span(xml, key, gb, ge, vb, ve, tag)) {
+          xml.replace(vb, ve - vb, value_xml);
+        } else {
+          size_t close = xml.rfind("</dict>", ge);
+          xml.insert(close, "\t\t\t\t<key>" + key + "</key>\n\t\t\t\t" +
+                                value_xml + "\n\t\t\t");
+        }
+      }
+    }
+    if (!dict_bounds(xml, "NVRAM", 0, nb, ne)) {
+      error = "config structure broke while editing NVRAM";
+      return false;
+    }
+    size_t db, de;
+    if (!dict_bounds(xml, "Delete", nb, db, de) || db >= ne) {
+      size_t close = xml.rfind("</dict>", ne);
+      xml.insert(close,
+                 "\t\t<key>Delete</key>\n\t\t<dict>\n\t\t\t<key>" + guid +
+                     "</key>\n\t\t\t<array>\n"
+                     "\t\t\t\t<string>" + key + "</string>\n"
+                     "\t\t\t</array>\n\t\t</dict>\n\t");
+    } else {
+      std::string needle = "<key>" + guid + "</key>";
+      size_t k = xml.find(needle, db);
+      size_t arr = (k == std::string::npos || k >= de)
+                       ? std::string::npos
+                       : xml.find("<array>", k + needle.size());
+      if (arr == std::string::npos || arr >= de) {
+        size_t close = xml.rfind("</dict>", de);
+        xml.insert(close,
+                   "\t\t\t<key>" + guid + "</key>\n\t\t\t<array>\n"
+                   "\t\t\t\t<string>" + key + "</string>\n"
+                   "\t\t\t</array>\n\t\t");
+      } else {
+        size_t arr_close = xml.find("</array>", arr);
+        if (arr_close == std::string::npos) {
+          error = "unterminated NVRAM Delete array in config.plist";
+          return false;
+        }
+        if (xml.substr(arr, arr_close - arr)
+                .find("<string>" + key + "</string>") == std::string::npos)
+          xml.insert(arr_close,
+                     "\t\t\t\t<string>" + key + "</string>\n\t\t\t");
+      }
+    }
+  }
+  if (!verify_xml(xml, error)) {
+    if (error.empty()) error = key + " edit did not verify";
+    return false;
+  }
+  // Backup, then atomic replace via a sibling temp file (same discipline
+  // as smbios_apply_config).
+  backup_path = timestamped_backup(config_path);
+  std::error_code ec;
+  fs::copy_file(config_path, backup_path, fs::copy_options::none, ec);
+  if (ec) { error = "backup failed: " + ec.message(); return false; }
+  std::string tmp = config_path + ".lsm-tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) { error = "cannot write " + tmp; return false; }
+    f << xml;
+    if (!f) { error = "write failed: " + tmp; return false; }
+  }
+  fs::rename(tmp, config_path, ec);
+  if (ec) { error = "replace failed: " + ec.message(); return false; }
+  std::string back_xml;
+  if (!read_file(config_path, back_xml) || !verify_xml(back_xml, error)) {
+    if (error.empty()) error = key + " re-read verification failed";
+    return false;
+  }
+  if (have_identity) {
+    SmbiosIdentity identity_after;
+    if (!smbios_read_config(config_path, identity_after, error) ||
+        !identity_matches(identity_before, identity_after)) {
+      error = "SMBIOS identity changed during " + key +
+              " edit (values not printed); backup kept at " + backup_path;
+      return false;
+    }
+  }
+  return true;
+}
 }  // namespace
 
 bool opencore_config_read_csr(const std::string& config_path,
@@ -780,133 +950,39 @@ bool opencore_config_read_csr(const std::string& config_path,
 
 bool opencore_config_set_csr(const std::string& config_path, uint32_t value,
                              std::string& backup_path, std::string& error) {
+  return config_set_nvram(
+      config_path, "csr-active-config", csr_data_xml(value), backup_path,
+      error, [value](const std::string& xml, std::string& err) {
+        uint32_t check = 0; bool present = false;
+        return csr_from_xml(xml, check, present, err) && present &&
+               check == value;
+      });
+}
+
+bool opencore_config_read_boot_args(const std::string& config_path,
+                                    std::string& value_out,
+                                    bool& present_out, std::string& error) {
   std::string xml;
   if (!read_file(config_path, xml)) {
     error = "cannot read " + config_path;
     return false;
   }
-  if (xml.find("<plist") == std::string::npos) {
-    error = config_path + " is not an XML plist";
-    return false;
-  }
-  const std::string guid = kNvramGuid;
-  const std::string data = csr_data_xml(value);
-  size_t nb, ne;
-  if (!dict_bounds(xml, "NVRAM", 0, nb, ne)) {
-    size_t root_close = xml.rfind("</dict>");
-    if (root_close == std::string::npos) {
-      error = "no root dict in " + config_path;
-      return false;
-    }
-    xml.insert(root_close,
-               "\t<key>NVRAM</key>\n\t<dict>\n\t\t<key>Add</key>\n\t\t<dict>\n"
-               "\t\t\t<key>" + guid + "</key>\n\t\t\t<dict>\n"
-               "\t\t\t\t<key>csr-active-config</key>\n\t\t\t\t" + data + "\n"
-               "\t\t\t</dict>\n\t\t</dict>\n"
-               "\t\t<key>Delete</key>\n\t\t<dict>\n"
-               "\t\t\t<key>" + guid + "</key>\n"
-               "\t\t\t<array>\n\t\t\t\t<string>csr-active-config</string>\n"
-               "\t\t\t</array>\n\t\t</dict>\n\t</dict>\n");
-  } else {
-    // Add>GUID>csr-active-config, creating whichever level is missing.
-    size_t ab, ae;
-    if (!dict_bounds(xml, "Add", nb, ab, ae) || ab >= ne) {
-      xml.insert(nb + 6,
-                 "\n\t\t<key>Add</key>\n\t\t<dict>\n\t\t\t<key>" + guid +
-                     "</key>\n\t\t\t<dict>\n\t\t\t\t<key>csr-active-config</key>\n"
-                     "\t\t\t\t" + data + "\n\t\t\t</dict>\n\t\t</dict>");
-    } else {
-      size_t gb, ge;
-      if (!dict_bounds(xml, guid, ab, gb, ge) || gb >= ae) {
-        size_t close = xml.rfind("</dict>", ae);
-        xml.insert(close,
-                   "\t\t\t<key>" + guid + "</key>\n\t\t\t<dict>\n"
-                   "\t\t\t\t<key>csr-active-config</key>\n\t\t\t\t" + data +
-                       "\n\t\t\t</dict>\n\t\t");
-      } else {
-        size_t vb, ve; std::string tag;
-        if (value_span(xml, "csr-active-config", gb, ge, vb, ve, tag)) {
-          xml.replace(vb, ve - vb, data);
-        } else {
-          size_t close = xml.rfind("</dict>", ge);
-          xml.insert(close, "\t\t\t\t<key>csr-active-config</key>\n\t\t\t\t" +
-                                data + "\n\t\t\t");
-        }
-      }
-    }
-    // Delete>GUID must list csr-active-config or OpenCore keeps the stale
-    // NVRAM variable and the Add value above never takes effect.
-    if (!dict_bounds(xml, "NVRAM", 0, nb, ne)) {
-      error = "config structure broke while editing NVRAM";
-      return false;
-    }
-    size_t db, de;
-    if (!dict_bounds(xml, "Delete", nb, db, de) || db >= ne) {
-      size_t close = xml.rfind("</dict>", ne);
-      xml.insert(close,
-                 "\t\t<key>Delete</key>\n\t\t<dict>\n\t\t\t<key>" + guid +
-                     "</key>\n\t\t\t<array>\n"
-                     "\t\t\t\t<string>csr-active-config</string>\n"
-                     "\t\t\t</array>\n\t\t</dict>\n\t");
-    } else {
-      std::string needle = "<key>" + guid + "</key>";
-      size_t k = xml.find(needle, db);
-      size_t arr = (k == std::string::npos || k >= de)
-                       ? std::string::npos
-                       : xml.find("<array>", k + needle.size());
-      if (arr == std::string::npos || arr >= de) {
-        size_t close = xml.rfind("</dict>", de);
-        xml.insert(close,
-                   "\t\t\t<key>" + guid + "</key>\n\t\t\t<array>\n"
-                   "\t\t\t\t<string>csr-active-config</string>\n"
-                   "\t\t\t</array>\n\t\t");
-      } else {
-        size_t arr_close = xml.find("</array>", arr);
-        if (arr_close == std::string::npos) {
-          error = "unterminated NVRAM Delete array in config.plist";
-          return false;
-        }
-        if (xml.substr(arr, arr_close - arr)
-                .find("<string>csr-active-config</string>") ==
-            std::string::npos)
-          xml.insert(arr_close,
-                     "\t\t\t\t<string>csr-active-config</string>\n\t\t\t");
-      }
-    }
-  }
-  uint32_t check = 0; bool present = false;
-  if (!csr_from_xml(xml, check, present, error) || !present ||
-      check != value) {
-    if (error.empty()) error = "csr-active-config edit did not verify";
-    return false;
-  }
-  // Backup, then atomic replace via a sibling temp file (same discipline
-  // as smbios_apply_config).
-  auto stamp = std::chrono::system_clock::now().time_since_epoch();
-  backup_path = config_path + ".bak-" +
-                std::to_string(
-                    std::chrono::duration_cast<std::chrono::seconds>(stamp)
-                        .count());
-  std::error_code ec;
-  for (int i = 1; fs::exists(backup_path); ++i)
-    backup_path = config_path + ".bak-" +
-                  std::to_string(
-                      std::chrono::duration_cast<std::chrono::seconds>(stamp)
-                          .count()) +
-                  "-" + std::to_string(i);
-  fs::copy_file(config_path, backup_path, fs::copy_options::none, ec);
-  if (ec) { error = "backup failed: " + ec.message(); return false; }
-  std::string tmp = config_path + ".lsm-tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) { error = "cannot write " + tmp; return false; }
-    f << xml;
-    if (!f) { error = "write failed: " + tmp; return false; }
-  }
-  fs::rename(tmp, config_path, ec);
-  if (ec) { error = "replace failed: " + ec.message(); return false; }
-  return opencore_config_read_csr(config_path, check, present, error) &&
-         present && check == value;
+  return boot_args_from_xml(xml, value_out, present_out, error);
+}
+
+bool opencore_config_set_boot_args(const std::string& config_path,
+                                   const std::string& value,
+                                   std::string& backup_path,
+                                   std::string& error) {
+  if (!valid_boot_args(value, error)) return false;
+  return config_set_nvram(
+      config_path, "boot-args",
+      "<string>" + xml_escape(value) + "</string>", backup_path, error,
+      [value](const std::string& xml, std::string& err) {
+        std::string check; bool present = false;
+        return boot_args_from_xml(xml, check, present, err) && present &&
+               check == value;
+      });
 }
 
 bool opencore_read_csr_qcow2(const std::string& qcow2_path,
@@ -921,9 +997,29 @@ bool opencore_read_csr_qcow2(const std::string& qcow2_path,
                                   error);
 }
 
-bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
-                            std::string& backup_path, std::string& error,
-                            bool allow_running_replace) {
+bool opencore_read_boot_args_qcow2(const std::string& qcow2_path,
+                                   std::string& value_out, bool& present_out,
+                                   std::string& error) {
+  TempDir tmp;
+  if (tmp.path.empty()) { error = "could not create a temporary directory"; return false; }
+  fs::path raw, config; uint64_t offset = 0;
+  if (!extract_config(qcow2_path, tmp, raw, offset, config, error))
+    return false;
+  return opencore_config_read_boot_args(config.string(), value_out,
+                                        present_out, error);
+}
+
+namespace {
+// Edit EFI/OC/config.plist inside a copy of the OpenCore image, verify
+// the new image by re-reading it (verify_new_qcow2) and proving the
+// SMBIOS identity unchanged, then back up and atomically replace the
+// original. The original is untouched until every check has passed.
+bool modify_opencore_qcow2(
+    const std::string& qcow2_path, std::string& backup_path,
+    std::string& error, bool allow_running_replace,
+    const std::function<bool(const std::string&, std::string&)>& edit_config,
+    const std::function<bool(const std::string&, std::string&)>&
+        verify_new_qcow2) {
   if (!allow_running_replace && vm_running_beside(qcow2_path)) {
     error = "VM is running beside this OpenCore image; stop it first or pass "
             "--allow-running-replace (new image then applies at next start)";
@@ -934,14 +1030,10 @@ bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
   fs::path raw, config; uint64_t offset = 0;
   if (!extract_config(qcow2_path, tmp, raw, offset, config, error))
     return false;
-  // Remember the SMBIOS identity (in memory only, never printed) so the
-  // re-read can prove the csr edit changed nothing else.
   SmbiosIdentity before;
   bool have_identity = smbios_read_config(config.string(), before, error);
   error.clear();
-  std::string config_backup;
-  if (!opencore_config_set_csr(config.string(), value, config_backup, error))
-    return false;
+  if (!edit_config(config.string(), error)) return false;
   std::string image = raw.string() + "@@" + std::to_string(offset);
   std::string out;
   if (run_tool({"mcopy", "-o", "-i", image, config.string(),
@@ -955,20 +1047,12 @@ bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
     error = "qemu-img convert back to qcow2 failed: " + out;
     return false;
   }
-  uint32_t back_value = 0; bool back_present = false;
-  if (!opencore_read_csr_qcow2(new_qcow2.string(), back_value, back_present,
-                               error))
-    return false;
-  if (!back_present || back_value != value) {
-    error = "ESP re-read verification failed for csr-active-config; "
-            "original untouched";
-    return false;
-  }
+  if (!verify_new_qcow2(new_qcow2.string(), error)) return false;
   if (have_identity) {
     SmbiosIdentity after;
     if (!smbios_read_opencore_qcow2(new_qcow2.string(), after, error) ||
         !identity_matches(before, after)) {
-      error = "SMBIOS identity changed during csr edit (values not "
+      error = "SMBIOS identity changed during OpenCore edit (values not "
               "printed); original untouched";
       return false;
     }
@@ -989,6 +1073,56 @@ bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
   }
   return true;
 }
+}  // namespace
 
+bool opencore_set_csr_qcow2(const std::string& qcow2_path, uint32_t value,
+                            std::string& backup_path, std::string& error,
+                            bool allow_running_replace) {
+  return modify_opencore_qcow2(
+      qcow2_path, backup_path, error, allow_running_replace,
+      [value](const std::string& config, std::string& err) {
+        std::string config_backup;
+        return opencore_config_set_csr(config, value, config_backup, err);
+      },
+      [value](const std::string& new_qcow2, std::string& err) {
+        uint32_t back_value = 0; bool back_present = false;
+        if (!opencore_read_csr_qcow2(new_qcow2, back_value, back_present,
+                                     err))
+          return false;
+        if (!back_present || back_value != value) {
+          err = "ESP re-read verification failed for csr-active-config; "
+                "original untouched";
+          return false;
+        }
+        return true;
+      });
+}
+
+bool opencore_set_boot_args_qcow2(const std::string& qcow2_path,
+                                  const std::string& value,
+                                  std::string& backup_path,
+                                  std::string& error,
+                                  bool allow_running_replace) {
+  if (!valid_boot_args(value, error)) return false;
+  return modify_opencore_qcow2(
+      qcow2_path, backup_path, error, allow_running_replace,
+      [value](const std::string& config, std::string& err) {
+        std::string config_backup;
+        return opencore_config_set_boot_args(config, value, config_backup,
+                                             err);
+      },
+      [value](const std::string& new_qcow2, std::string& err) {
+        std::string back_value; bool back_present = false;
+        if (!opencore_read_boot_args_qcow2(new_qcow2, back_value,
+                                           back_present, err))
+          return false;
+        if (!back_present || back_value != value) {
+          err = "ESP re-read verification failed for boot-args; "
+                "original untouched";
+          return false;
+        }
+        return true;
+      });
+}
 
 }  // namespace lsm::runtime

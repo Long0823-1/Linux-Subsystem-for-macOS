@@ -7,6 +7,7 @@
 #include "lsm/recovery_script.hpp"
 #include "lsm/setup_assistant.hpp"
 #include "lsm/shell_integration.hpp"
+#include "lsm/setup_options.hpp"
 #include "lsm/tcc_grant.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -134,6 +135,31 @@ Provisioner::Provisioner(std::string root):root_(std::move(root)){
  }
 }
 Provisioner::~Provisioner(){if(worker_.joinable())worker_.join();}
+void Provisioner::set_vm_name(std::string vm){
+ if(running_.load()||vm.empty())return;
+ vm_=std::move(vm);vm_dir_=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_;
+}
+void Provisioner::set_root(std::string root){
+ if(running_.load()||root.empty())return;
+ root_=std::move(root);
+ vm_dir_=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_;
+ std::vector<fs::path> candidates={fs::path(root_)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root_)/"runtime"/"reims-ctl"/"bin"/"reims-ctl",fs::path(root_)/"bin"/"reims-ctl"};
+ if(const char* home=std::getenv("HOME");home&&*home){candidates.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");candidates.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
+ reims_ctl_.clear();
+ for(auto&c:candidates)if(executable(c)){reims_ctl_=c.string();break;}
+ if(reims_ctl_.empty())reims_ctl_=find_in_path("reims-ctl");
+ share_dir_=root_+"/fs";
+ bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
+ FreshInstallState st;
+ if(disk&&load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
+   snap_.state=ProvState::Failed;snap_.title="macOS setup needs your settings again";
+   snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
+   snap_.error=snap_.detail;
+ }else if(disk){snap_.state=ProvState::Ready;snap_.title="macOS is ready";snap_.detail.clear();snap_.error.clear();}
+ else{snap_.state=ProvState::Idle;snap_.title="macOS setup required";
+   snap_.detail=reims_ctl_.empty()?"Linux reims-ctl runtime component is missing":"Enter your macOS account and locale settings to install";
+   snap_.error.clear();}
+}
 void Provisioner::log(const std::string& line) const {
  std::error_code ec;fs::create_directories(fs::path(root_)/"logs",ec);
  std::ofstream f(fs::path(root_)/"logs"/"provisioner.log",std::ios::app);f<<line<<"\n";
@@ -213,7 +239,9 @@ std::string Provisioner::to_json() const {
   <<"\",\"busy\":"<<(busy()?"true":"false")<<",\"running\":"<<(busy()?"true":"false")
   <<",\"vm_exists\":"<<(vm_exists?"true":"false")
   <<",\"platform\":\"linux\",\"reims_ctl\":\""<<esc(reims_ctl_)<<"\",\"vm_dir\":\""<<esc(vm_dir_)
-  <<"\",\"origin\":\""<<(have?esc(st.origin):"")<<"\",\"phase\":\""<<(have?esc(st.phase):"")<<"\"}";
+  <<"\",\"origin\":\""<<(have?esc(st.origin):"")<<"\",\"phase\":\""<<(have?esc(st.phase):"")
+  <<"\",\"mode\":\"fresh\",\"csr_pending_restore\":"
+  <<([this]{TemporaryCsrState c;return load_temporary_csr_state(root_,c)&&c.temporary;}()?"true":"false")<<"}";
  return o.str();
 }
 uint64_t Provisioner::runtime_free_bytes() const {
@@ -363,6 +391,9 @@ bool Provisioner::begin(bool license_accepted,std::string& err){
  return false;
 }
 bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,std::string& err){
+ return begin(license_accepted,std::move(settings),CsrOptions{},err);
+}
+bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,CsrOptions csr,std::string& err){
  if(!license_accepted){settings.wipe_password();err="Apple's license must be accepted before macOS can be installed.";return false;}
  if(!validate_fresh_install_settings(settings,err)){settings.wipe_password();return false;}
  FreshInstallState st;bool have=load_fresh_install_state(root_,st);
@@ -377,7 +408,7 @@ bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,std:
  }
  if(running_.exchange(true)){settings.wipe_password();err="macOS setup is already running";return false;}
  if(worker_.joinable())worker_.join();
- fresh_settings_=std::move(settings);has_fresh_settings_=true;
+ fresh_settings_=std::move(settings);csr_options_=std::move(csr);has_fresh_settings_=true;
  {std::lock_guard<std::mutex> lk(mu_);
   snap_.started_epoch=static_cast<int64_t>(std::time(nullptr));
   snap_.stage_started_epoch=snap_.started_epoch;snap_.resumable=false;}
@@ -418,7 +449,17 @@ bool ssh_desktop_ready(const std::string& root,const std::string& user,int port)
 }
 void Provisioner::run(){
  std::string grant_status;
+ auto restore_csr=[&](const char* why)->bool{
+   TemporaryCsrState st;
+   if(!load_temporary_csr_state(root_,st)||!st.temporary)return true;
+   if(vm_running()){reims("stop "+vm_+" --force");for(int i=0;i<30&&vm_running();++i)sleep_s(1);}
+   std::string e;bool restored=false;
+   bool ok=restore_temporary_csr(root_,e,restored);
+   log(std::string("temporary csr restore (")+why+"): "+(ok?(restored?"restored":"kept by explicit choice"):"FAILED "+e));
+   return ok;
+ };
  auto finish_fail=[&](const std::string& why,const std::string& phase){
+   restore_csr("setup failed");
    erase_fresh_install_payload(root_);
    if(has_fresh_settings_)fresh_settings_.wipe_password();
    FreshInstallState st;st.origin="fresh";st.phase=phase;
@@ -453,6 +494,22 @@ void Provisioner::run(){
      "--cpus",std::to_string(cpus),"--ssh-port",std::to_string(ssh_port_),
      "--network","false","--audio","false"},&out);
    if(rc!=0){finish_fail("reims-ctl create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.","needs-password");return;}
+ }
+ // OpenCore csr/boot-args options chosen in the Manager. Applied only to
+ // this fresh VM's OpenCore (never an existing VM), before the installer
+ // boots. Temporary choices are restored after setup (or on failure);
+ // keeping a relaxed value requires the explicit csr_temporary=false.
+ {
+   std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
+   if(fs::exists(oc)){
+     if(vm_running()){reims("stop "+vm_+" --force");for(int i=0;i<30&&vm_running();++i)sleep_s(1);}
+     TemporaryCsrState cst;std::string cerr;
+     if(!apply_temporary_csr(root_,vm_,oc,csr_options_,cst,cerr)){
+       finish_fail("Could not apply the selected OpenCore csr options: "+cerr,"needs-password");return;
+     }
+     log("csr options applied: profile="+csr_options_.profile+
+         (csr_options_.temporary?" (temporary; restored after setup)":" (kept by explicit choice)"));
+   }
  }
  bool need_install=resume_phase.empty()||resume_phase=="prepared"||resume_phase=="installing"||resume_phase=="failed"||resume_phase=="needs-password";
  if(need_install){
@@ -676,6 +733,39 @@ void Provisioner::run(){
      log("desktop shortcut: "+shortcut);
    else
      log("desktop shortcut deferred: "+shortcut_err);
+ }
+ {
+   TemporaryCsrState cst;
+   if(load_temporary_csr_state(root_,cst)&&cst.temporary&&
+      (cst.applied_csr!=cst.original_csr||cst.applied_boot_args!=cst.original_boot_args)){
+     set(ProvState::Finishing,99,"Restoring OpenCore security settings",
+         "Returning csr-active-config and boot-args to their original values");
+     std::string user=fresh_settings_.username,out;
+     ssh_run(root_,user,ssh_port_,"sudo -n shutdown -h now",out);
+     for(int t=0;t<120&&vm_running();++t)sleep_s(1);
+     if(vm_running()){reims("stop "+vm_+" --force");for(int t=0;t<30&&vm_running();++t)sleep_s(1);}
+     if(!restore_csr("setup complete")){
+       finish_fail("Setup completed but restoring the original csr-active-config failed. The relaxed value is still applied; restore it from VM Settings before trusting this VM.","failed");
+       return;
+     }
+     if(reims("start --headless "+vm_)!=0){
+       finish_fail("macOS did not restart after restoring the original csr-active-config.","failed");return;
+     }
+     bool desktop2=false;
+     for(int t=0;t<900;t+=10){
+       hostfwd_add(vm_dir_,ssh_port_);
+       if(ssh_desktop_ready(root_,user,ssh_port_)){desktop2=true;break;}
+       if(!vm_running())reims("start --headless "+vm_);
+       sleep_s(10);
+     }
+     if(!desktop2){
+       finish_fail("macOS did not return to the desktop after restoring the original csr-active-config.","failed");
+       return;
+     }
+   }else if(load_temporary_csr_state(root_,cst)&&!cst.temporary){
+     std::string e;bool restored=false;restore_temporary_csr(root_,e,restored);
+     log("csr options kept by explicit choice");
+   }
  }
  {
    FreshInstallState st;st.origin="fresh";st.phase="ready";
