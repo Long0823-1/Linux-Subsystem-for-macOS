@@ -87,6 +87,12 @@ if [ -f "$PREFIX/bin/LsmManager" ] && [ -f "$PREFIX/bin/lsm" ] && \
 fi
 MANAGER_OK=0
 [ -x "$PREFIX/bin/LsmManager" ] && MANAGER_OK=1
+# VERSION feeds agent-iso.sh VERSION.txt; write it on both build paths
+# (the CMake path previously skipped it and ISOs reported "dev").
+mkdir -p "$PREFIX/share/lsm"
+sed -n 's/.*kLsmVersion = "\([^"]*\)".*/\1/p' \
+  "$SRC_DIR/src/lsm-runtime/include/lsm/version.hpp" \
+  > "$PREFIX/share/lsm/VERSION"
 
 # LSM names are primary; wsm/wsmd/wsmlaunch/WsmManager stay as compat aliases.
 for pair in "wsm lsm" "wsmd lsmd" "wsmlaunch lsmlaunch" "WsmManager LsmManager"; do
