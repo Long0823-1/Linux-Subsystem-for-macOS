@@ -92,7 +92,7 @@ Do not treat unverified items as finished features.
   session, X11 otherwise), X11/Xwayland, or native Wayland (xdg-shell
   surfaces, no Xwayland). Switching applies immediately without stopping
   the VM. On Wayland the compositor owns window position, so host-side
-  moves are visual only; clipboard uses wl-copy/wl-paste or Klipper.
+  moves are visual only; clipboard uses wl-copy/wl-paste or Klipper. Rootless display scale is Auto (host monitor DPI: fractional scale per monitor on Wayland, Xft.dpi on X11) or a manual 100-200% multiplier in VM Settings / `lsm display-scale`, applied immediately and preserved across reinstall; the guest agent captures at the macOS display backing scale, so a HiDPI guest display renders sharp instead of being upscaled.
 - **Integration**: Linux `.desktop` shortcuts launch macOS apps; the
   daemon wakes the VM and verifies a logged-in Finder session first.
 

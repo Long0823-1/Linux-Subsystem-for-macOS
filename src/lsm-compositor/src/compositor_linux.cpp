@@ -53,6 +53,7 @@ struct XApi{
  int (*set_wm_protocols)(Display*,Window,Atom*,int)=nullptr; KeySym (*lookup_keysym)(XKeyEvent*,int)=nullptr;
  int (*connection_number)(Display*)=nullptr;
  int (*change_property)(Display*,Window,Atom,Atom,int,int,const unsigned char*,int)=nullptr;
+ char* (*get_default)(Display*,const char*,const char*)=nullptr;
  template<typename T> bool sym(T& fn,const char* n){fn=reinterpret_cast<T>(dlsym(lib,n));return fn!=nullptr;}
  bool load(std::string& err){
    lib=dlopen("libX11.so.6",RTLD_NOW|RTLD_LOCAL); if(!lib){err=dlerror()?dlerror():"libX11.so.6 not found";return false;}
@@ -64,6 +65,7 @@ struct XApi{
      &&sym(destroy_image,"XDestroyImage")&&sym(flush,"XFlush")&&sym(pending,"XPending")&&sym(next_event,"XNextEvent")
      &&sym(intern_atom,"XInternAtom")&&sym(set_wm_protocols,"XSetWMProtocols")&&sym(lookup_keysym,"XLookupKeysym")
      &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
+   sym(get_default,"XGetDefault");  // optional: Xft.dpi scale detection
    if(!ok)err="libX11 missing required symbols"; return ok;
  }
 };
@@ -111,7 +113,7 @@ struct WlApi{
  void (*proxy_destroy)(WlProxy*)=nullptr;
  const WlInterface *compositor_i=nullptr,*shm_i=nullptr,*seat_i=nullptr,
    *surface_i=nullptr,*buffer_i=nullptr,*callback_i=nullptr,*registry_i=nullptr,
-   *pointer_i=nullptr,*keyboard_i=nullptr,*shm_pool_i=nullptr;
+   *pointer_i=nullptr,*keyboard_i=nullptr,*shm_pool_i=nullptr,*output_i=nullptr;
  template<typename T> bool sym(T& fn,const char* n){fn=reinterpret_cast<T>(dlsym(lib,n));return fn!=nullptr;}
  bool load(std::string& err){
    lib=dlopen("libwayland-client.so.0",RTLD_NOW|RTLD_LOCAL);
@@ -130,6 +132,7 @@ struct WlApi{
      &&iface(buffer_i,"wl_buffer_interface")&&iface(callback_i,"wl_callback_interface")
      &&iface(registry_i,"wl_registry_interface")&&iface(pointer_i,"wl_pointer_interface")
      &&iface(keyboard_i,"wl_keyboard_interface")&&iface(shm_pool_i,"wl_shm_pool_interface");
+   iface(output_i,"wl_output_interface");  // optional: per-monitor scale
    if(!ok)err="libwayland-client missing required symbols/interfaces";
    return ok;
  }
@@ -145,6 +148,13 @@ struct XdgInterfaces{
  WlInterface wm_base{"xdg_wm_base",2,4,nullptr,1,nullptr};
  WlInterface surface{"xdg_surface",2,5,nullptr,1,nullptr};
  WlInterface toplevel{"xdg_toplevel",2,14,nullptr,2,nullptr};
+ WlInterface frac_mgr{"wp_fractional_scale_manager_v1",1,2,nullptr,0,nullptr};
+ WlInterface frac{"wp_fractional_scale_v1",1,1,nullptr,1,nullptr};
+ WlInterface viewporter{"wp_viewporter",1,2,nullptr,0,nullptr};
+ WlInterface viewport{"wp_viewport",1,3,nullptr,0,nullptr};
+ WlMessage frac_mgr_methods[2]; WlMessage frac_methods[1]; WlMessage frac_events[1];
+ WlMessage viewporter_methods[2]; WlMessage viewport_methods[3];
+ const WlInterface* t_frac[4]; const WlInterface* t_viewport[4];
  WlMessage wm_base_methods[4]; WlMessage wm_base_events[1];
  WlMessage surface_methods[5]; WlMessage surface_events[1];
  WlMessage toplevel_methods[14]; WlMessage toplevel_events[2];
@@ -161,6 +171,20 @@ struct XdgInterfaces{
    wm_base_methods[3]={"pong","u",wl_no_types};
    wm_base_events[0]={"ping","u",wl_no_types};
    wm_base.methods=wm_base_methods;wm_base.events=wm_base_events;
+   t_frac[0]=&frac;t_frac[1]=t_frac[2]=t_frac[3]=nullptr;
+   t_viewport[0]=&viewport;t_viewport[1]=t_viewport[2]=t_viewport[3]=nullptr;
+   frac_mgr_methods[0]={"destroy","",wl_no_types};
+   frac_mgr_methods[1]={"get_fractional_scale","no",t_frac};
+   frac_mgr.methods=frac_mgr_methods;
+   frac_methods[0]={"destroy","",wl_no_types};frac.methods=frac_methods;
+   frac_events[0]={"preferred_scale","u",wl_no_types};frac.events=frac_events;
+   viewporter_methods[0]={"destroy","",wl_no_types};
+   viewporter_methods[1]={"get_viewport","no",t_viewport};
+   viewporter.methods=viewporter_methods;
+   viewport_methods[0]={"destroy","",wl_no_types};
+   viewport_methods[1]={"set_source","ffff",wl_no_types};
+   viewport_methods[2]={"set_destination","ii",wl_no_types};
+   viewport.methods=viewport_methods;
    surface_methods[0]={"destroy","",wl_no_types};
    surface_methods[1]={"get_toplevel","n",t_toplevel};
    surface_methods[2]={"get_popup","noo",t_surface};
@@ -238,6 +262,8 @@ struct RootlessCompositor::Impl{
    int client_x=0,client_y=0,requested_x=0,requested_y=0;
    std::chrono::steady_clock::time_point move_sent{};
    WlProxy *wl_surface=nullptr,*xdg_surface=nullptr,*xdg_toplevel=nullptr;
+   WlProxy *wl_fractional=nullptr,*wl_viewport=nullptr;
+   double host_scale=0,zoom=1;
    bool wl_configured=false,wl_activated=false;
  };
  InputCallbacks cb; XApi x; Display* dpy=nullptr; int screen=0; Atom wm_delete=0,wm_protocols=0;
@@ -246,18 +272,55 @@ struct RootlessCompositor::Impl{
  std::atomic<float> scale{1.0f},density{1.0f};
  void draw_locked(Entry& e){
    if(!dpy||!e.win||e.pixels.empty()||e.pw==0||e.ph==0)return;
-   // XImage takes ownership of data in XDestroyImage; give it a copy.
-   char* copy=static_cast<char*>(std::malloc(e.pixels.size())); if(!copy)return; std::memcpy(copy,e.pixels.data(),e.pixels.size());
-   XImage* img=x.create_image(dpy,x.default_visual(dpy,screen),static_cast<unsigned>(x.default_depth(dpy,screen)),ZPixmap,0,copy,e.pw,e.ph,32,static_cast<int>(e.stride));
+   // Scale the guest frame to the host window size (manual scale / guest
+   // density mismatch); nearest-neighbour keeps text edges crisp.
+   int tw=e.client_w>0?e.client_w:static_cast<int>(e.pw);
+   int th=e.client_h>0?e.client_h:static_cast<int>(e.ph);
+   char* copy=nullptr;uint32_t iw=e.pw,ih=e.ph;int istride=static_cast<int>(e.stride);
+   if(tw==static_cast<int>(e.pw)&&th==static_cast<int>(e.ph)){
+     copy=static_cast<char*>(std::malloc(e.pixels.size())); if(!copy)return;
+     std::memcpy(copy,e.pixels.data(),e.pixels.size());
+   }else{
+     copy=static_cast<char*>(std::malloc(static_cast<size_t>(tw)*th*4)); if(!copy)return;
+     for(int y=0;y<th;++y){
+       const uint8_t* src=&e.pixels[static_cast<size_t>(std::min<int>(e.ph-1,y*static_cast<int>(e.ph)/th))*e.stride];
+       uint32_t* dst=reinterpret_cast<uint32_t*>(copy+static_cast<size_t>(y)*tw*4);
+       for(int xx=0;xx<tw;++xx)
+         dst[xx]=reinterpret_cast<const uint32_t*>(src)[std::min<int>(e.pw-1,xx*static_cast<int>(e.pw)/tw)];
+     }
+     iw=tw;ih=th;istride=tw*4;
+   }
+   XImage* img=x.create_image(dpy,x.default_visual(dpy,screen),static_cast<unsigned>(x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
    if(!img){std::free(copy);return;}
-   x.put_image(dpy,e.win,e.gc,img,0,0,0,0,e.pw,e.ph); x.destroy_image(img); x.flush(dpy);
+   x.put_image(dpy,e.win,e.gc,img,0,0,0,0,iw,ih); x.destroy_image(img); x.flush(dpy);
  }
  // ---- Native Wayland backend state/methods ----
  std::string backend_pref="auto",active_backend,started_pref,backend_note;
+ std::string scale_pref="auto";
+ std::atomic<double> detected_host_scale{1.0},guest_density_v{1.0};
+ double manual_scale() const {
+   if(scale_pref=="auto")return 0;
+   double v=std::atof(scale_pref.c_str());
+   return v>=0.5&&v<=3.0?v:0;
+ }
+ double entry_host_scale(const Entry& e) const {
+   return e.host_scale>0?e.host_scale:detected_host_scale.load();
+ }
+ // Host logical pixels per macOS point. Auto: 1 (window keeps point size,
+ // compositor scales to the monitor; frame density matches via guest
+ // HiDPI capture). Manual: window sized as if the monitor had that scale.
+ double entry_zoom(Entry& e){
+   double host=entry_host_scale(e),manual=manual_scale();
+   e.zoom=manual>0?manual/host:1.0;
+   return e.zoom;
+ }
  WlApi wl; std::unique_ptr<XdgInterfaces> xdg;
  WlDisplay* wl_dpy=nullptr;
  WlProxy *wl_registry=nullptr,*wl_compositor=nullptr,*wl_shm=nullptr,
    *wl_seat=nullptr,*xdg_wm=nullptr,*wl_pointer=nullptr,*wl_keyboard=nullptr;
+ WlProxy *wl_frac_mgr=nullptr,*wl_viewporter=nullptr;
+ std::unordered_map<WlProxy*,double> wl_output_scales;
+ std::unordered_map<WlProxy*,uint64_t> by_fractional;
  uint32_t wl_compositor_version=0,wl_seat_version=0,wl_wm_version=0;
  uint32_t wl_last_serial=0,wl_mods=0;
  uint64_t wl_pointer_window=0,wl_keyboard_window=0;
@@ -286,6 +349,20 @@ struct RootlessCompositor::Impl{
        reinterpret_cast<void(*)(void)>(&Impl::wl_seat_caps),
        reinterpret_cast<void(*)(void)>(&Impl::wl_seat_name)};
      self->wl.proxy_add_listener(self->wl_seat,seat_listener,self);
+   }else if(in=="wl_output"&&self->wl.output_i){
+     WlProxy* out=bind(self->wl.output_i,std::min<uint32_t>(version,2));
+     self->wl_output_scales[out]=1.0;
+     static void (*out_listener[])(void)={
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_geometry),
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_mode),
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_scale),
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_name),
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_name)};
+     self->wl.proxy_add_listener(out,out_listener,self);
+   }else if(in=="wp_fractional_scale_manager_v1"&&!self->wl_frac_mgr){
+     self->wl_frac_mgr=bind(&self->xdg->frac_mgr,1);
+   }else if(in=="wp_viewporter"&&!self->wl_viewporter){
+     self->wl_viewporter=bind(&self->xdg->viewporter,1);
    }else if(in=="xdg_wm_base"&&!self->xdg_wm){
      self->wl_wm_version=std::min<uint32_t>(version,2);
      self->xdg_wm=bind(&self->xdg->wm_base,self->wl_wm_version);
@@ -295,6 +372,41 @@ struct RootlessCompositor::Impl{
    }
  }
  static void wl_registry_remove(void*,WlProxy*,uint32_t){}
+ static void wl_output_geometry(void*,WlProxy*,int32_t,int32_t,int32_t,int32_t,int32_t,const char*,const char*,int32_t){}
+ static void wl_output_mode(void*,WlProxy*,uint32_t,int32_t,int32_t,int32_t){}
+ static void wl_output_name(void*,WlProxy*,const char*){}
+ static void wl_output_scale(void* data,WlProxy* out,int32_t scale){
+   auto* self=static_cast<Impl*>(data);
+   if(scale>0){self->wl_output_scales[out]=scale;
+     // Until a window reports its own output/fractional scale, the first
+     // output's scale is the detected host scale.
+     if(self->detected_host_scale.load()==1.0)self->detected_host_scale=scale;}
+ }
+ static void wl_fractional_preferred(void* data,WlProxy* frac,uint32_t scale120){
+   auto* self=static_cast<Impl*>(data);
+   auto it=self->by_fractional.find(frac);if(it==self->by_fractional.end())return;
+   auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
+   double host=scale120/120.0;
+   if(host<=0)return;
+   wi->second.host_scale=host;self->detected_host_scale=host;
+   self->entry_zoom(wi->second);
+   int w=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.width*wi->second.zoom)));
+   int h=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.height*wi->second.zoom)));
+   if(wi->second.xdg_surface)
+     self->wl.proxy_marshal_flags(wi->second.xdg_surface,3,nullptr,self->wl_wm_version,0,0,0,w,h);
+   self->wl_present_locked(wi->second);
+ }
+ static void wl_surface_enter(void* data,WlProxy* surface,WlProxy* out){
+   auto* self=static_cast<Impl*>(data);
+   auto it=self->by_surface.find(surface);if(it==self->by_surface.end())return;
+   auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
+   auto oi=self->wl_output_scales.find(out);
+   if(oi!=self->wl_output_scales.end()&&wi->second.host_scale==0){
+     wi->second.host_scale=oi->second;self->detected_host_scale=oi->second;
+     self->entry_zoom(wi->second);
+   }
+ }
+ static void wl_surface_leave(void*,WlProxy*,WlProxy*){}
  static void wl_wm_ping(void* data,WlProxy* wm,uint32_t serial){
    auto* self=static_cast<Impl*>(data);
    self->wl.proxy_marshal_flags(wm,3,nullptr,self->wl_wm_version,0,serial);
@@ -355,8 +467,9 @@ struct RootlessCompositor::Impl{
    auto wi=self->wins.find(me.window_id);
    int ox=wi==self->wins.end()?0:wi->second.desc.bounds.x;
    int oy=wi==self->wins.end()?0:wi->second.desc.bounds.y;
-   me.x=ox+static_cast<int>(self->wl_pointer_x);
-   me.y=oy+static_cast<int>(self->wl_pointer_y);
+   double zoom=wi==self->wins.end()?1.0:self->entry_zoom(wi->second);
+   me.x=ox+static_cast<int>(self->wl_pointer_x/zoom);
+   me.y=oy+static_cast<int>(self->wl_pointer_y/zoom);
    me.modifiers=self->wl_mods;self->cb.on_mouse_move(me);
  }
  static void wl_pointer_button(void* data,WlProxy*,uint32_t serial,uint32_t,
@@ -379,7 +492,8 @@ struct RootlessCompositor::Impl{
                                     self->wl_seat,serial,edge);
        self->wl.display_flush(self->wl_dpy);return;
      }
-     if(ly<34&&lx>84&&lx<w-10){
+     double zoom=self->entry_zoom(e);
+     if(ly<34*zoom&&lx>84*zoom&&lx<w-10){
        self->wl.proxy_marshal_flags(e.xdg_toplevel,5,nullptr,self->wl_wm_version,0,
                                     self->wl_seat,serial);
        self->wl.display_flush(self->wl_dpy);return;
@@ -387,7 +501,8 @@ struct RootlessCompositor::Impl{
    }
    if(!self->cb.on_mouse_button)return;
    proto::InputMouseButtonEvent be{};be.window_id=id;
-   be.x=e.desc.bounds.x+lx;be.y=e.desc.bounds.y+ly;
+   double zoom=self->entry_zoom(e);
+   be.x=e.desc.bounds.x+static_cast<int>(lx/zoom);be.y=e.desc.bounds.y+static_cast<int>(ly/zoom);
    be.button=button==0x110?0:(button==0x111?1:(button==0x112?2:0));
    be.pressed=state==1;be.modifiers=self->wl_mods;self->cb.on_mouse_button(be);
  }
@@ -398,8 +513,9 @@ struct RootlessCompositor::Impl{
    auto wi=self->wins.find(se.window_id);
    int ox=wi==self->wins.end()?0:wi->second.desc.bounds.x;
    int oy=wi==self->wins.end()?0:wi->second.desc.bounds.y;
-   se.x=ox+static_cast<int>(self->wl_pointer_x);
-   se.y=oy+static_cast<int>(self->wl_pointer_y);
+   double zoom=wi==self->wins.end()?1.0:self->entry_zoom(wi->second);
+   se.x=ox+static_cast<int>(self->wl_pointer_x/zoom);
+   se.y=oy+static_cast<int>(self->wl_pointer_y/zoom);
    double delta=-(value/256.0)/10.0;
    if(axis==0)se.delta_y=static_cast<float>(delta);
    else se.delta_x=static_cast<float>(delta);
@@ -520,6 +636,7 @@ struct RootlessCompositor::Impl{
    // teardown is disconnect-only; tracked guest windows survive.
    for(auto&kv:wins){
      kv.second.xdg_toplevel=nullptr;kv.second.xdg_surface=nullptr;
+     kv.second.wl_fractional=nullptr;kv.second.wl_viewport=nullptr;
      kv.second.wl_surface=nullptr;kv.second.wl_configured=false;
      kv.second.wl_activated=false;
    }
@@ -527,6 +644,8 @@ struct RootlessCompositor::Impl{
      if(kv.second.map&&kv.second.map!=MAP_FAILED)::munmap(kv.second.map,kv.second.size);
    }
    wl_buffers.clear();by_surface.clear();by_xdg_surface.clear();by_toplevel.clear();
+   by_fractional.clear();wl_output_scales.clear();
+   wl_frac_mgr=nullptr;wl_viewporter=nullptr;
    if(wl_dpy){
      wl.display_flush(wl_dpy);
      wl.display_disconnect(wl_dpy);
@@ -552,6 +671,24 @@ struct RootlessCompositor::Impl{
    wl.proxy_add_listener(e.xdg_toplevel,tl_listener,this);
    by_surface[e.wl_surface]=id;by_xdg_surface[e.xdg_surface]=id;
    by_toplevel[e.xdg_toplevel]=id;
+   {static void (*surf_listener[])(void)={
+      reinterpret_cast<void(*)(void)>(&Impl::wl_surface_enter),
+      reinterpret_cast<void(*)(void)>(&Impl::wl_surface_leave)};
+    wl.proxy_add_listener(e.wl_surface,surf_listener,this);}
+   if(wl_frac_mgr){
+     e.wl_fractional=wl.proxy_marshal_flags(wl_frac_mgr,1,&xdg->frac,1,0,
+                                            nullptr,e.wl_surface);
+     if(e.wl_fractional){
+       by_fractional[e.wl_fractional]=id;
+       static void (*frac_listener[])(void)={
+         reinterpret_cast<void(*)(void)>(&Impl::wl_fractional_preferred)};
+       wl.proxy_add_listener(e.wl_fractional,frac_listener,this);
+     }
+   }
+   if(wl_viewporter){
+     e.wl_viewport=wl.proxy_marshal_flags(wl_viewporter,1,&xdg->viewport,1,0,
+                                          nullptr,e.wl_surface);
+   }
    e.client_w=w;e.client_h=h;e.client_x=e.desc.bounds.x;e.client_y=e.desc.bounds.y;
    e.requested_x=e.desc.bounds.x;e.requested_y=e.desc.bounds.y;
    std::string title=e.title.empty()?"LSM":e.title;
@@ -585,12 +722,21 @@ struct RootlessCompositor::Impl{
      reinterpret_cast<void(*)(void)>(&Impl::wl_buffer_release)};
    wl.proxy_add_listener(buffer,buffer_listener,this);
    wl_buffers[buffer]={map,size};
-   int scale=1;
-   if(e.client_w>0&&e.pw>static_cast<uint32_t>(e.client_w))
-     scale=std::clamp(static_cast<int>(std::lround(
-       static_cast<double>(e.pw)/e.client_w)),1,3);
-   if(wl_compositor_version>=3)
-     wl.proxy_marshal_flags(e.wl_surface,8,nullptr,wl_compositor_version,0,scale);
+   entry_zoom(e);
+   int logical_w=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*e.zoom)));
+   int logical_h=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*e.zoom)));
+   if(e.wl_viewport){
+     // Fractional-scale path: buffer stays at guest density, viewport
+     // maps it to the exact logical size for this monitor's scale.
+     wl.proxy_marshal_flags(e.wl_viewport,2,nullptr,1,0,logical_w,logical_h);
+     if(wl_compositor_version>=3)
+       wl.proxy_marshal_flags(e.wl_surface,8,nullptr,wl_compositor_version,0,1);
+   }else{
+     int scale=std::clamp(static_cast<int>(std::lround(
+       static_cast<double>(e.pw)/logical_w)),1,3);
+     if(wl_compositor_version>=3)
+       wl.proxy_marshal_flags(e.wl_surface,8,nullptr,wl_compositor_version,0,scale);
+   }
    wl.proxy_marshal_flags(e.wl_surface,1,nullptr,wl_compositor_version,0,buffer,0,0);
    if(wl_compositor_version>=4)
      wl.proxy_marshal_flags(e.wl_surface,9,nullptr,wl_compositor_version,0,
@@ -614,7 +760,7 @@ struct RootlessCompositor::Impl{
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;
          ae.action=static_cast<uint32_t>(proto::WindowActionKind::Resize);
-         ae.arg1=e.client_w;ae.arg2=e.client_h;cb.on_window_action(ae);}}}}
+         double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_w/zoom);ae.arg2=static_cast<int>(e.client_h/zoom);cb.on_window_action(ae);}}}}
      if(!wl_dpy)break;
      while(wl.display_prepare_read(wl_dpy)!=0){
        std::lock_guard<std::recursive_mutex> lk(mu);
@@ -644,13 +790,13 @@ struct RootlessCompositor::Impl{
            now-e.move_sent>std::chrono::milliseconds(250)){
          e.requested_x=e.client_x;e.requested_y=e.client_y;e.move_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Move);
-         ae.arg1=e.client_x;ae.arg2=e.client_y;cb.on_window_action(ae);}
+         double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_x/zoom);ae.arg2=static_cast<int>(e.client_y/zoom);cb.on_window_action(ae);}
         if(e.client_w>0&&e.client_h>0&&(e.client_w!=e.requested_w||e.client_h!=e.requested_h)&&
            (std::abs(e.client_w-e.desc.bounds.width)>2||std::abs(e.client_h-e.desc.bounds.height)>2)&&
            now-e.resize_sent>std::chrono::milliseconds(250)){
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Resize);
-         ae.arg1=e.client_w;ae.arg2=e.client_h;cb.on_window_action(ae);}}}
+         double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_w/zoom);ae.arg2=static_cast<int>(e.client_h/zoom);cb.on_window_action(ae);}}}
       while(dpy&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
@@ -659,11 +805,11 @@ struct RootlessCompositor::Impl{
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;cb.on_key(ke);
        } else if(ev.type==MotionNotify&&cb.on_mouse_move){
-         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;me.x=ox+ev.xmotion.x;me.y=oy+ev.xmotion.y;}me.modifiers=mods(ev.xmotion.state);cb.on_mouse_move(me);
+         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);me.x=ox+static_cast<int>(ev.xmotion.x/zoom);me.y=oy+static_cast<int>(ev.xmotion.y/zoom);}me.modifiers=mods(ev.xmotion.state);cb.on_mouse_move(me);
        } else if((ev.type==ButtonPress||ev.type==ButtonRelease)){
          unsigned b=ev.xbutton.button;
-         if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;se.x=ox+ev.xbutton.x;se.y=oy+ev.xbutton.y;}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
-         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+ev.xbutton.x;be.y=oy+ev.xbutton.y;}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+         if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);se.x=ox+static_cast<int>(ev.xbutton.x/zoom);se.y=oy+static_cast<int>(ev.xbutton.y/zoom);}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
+         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);be.x=ox+static_cast<int>(ev.xbutton.x/zoom);be.y=oy+static_cast<int>(ev.xbutton.y/zoom);}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
        } else if(ev.type==ClientMessage&&static_cast<Atom>(ev.xclient.data.l[0])==wm_delete&&cb.on_window_action){
          proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Close);cb.on_window_action(ae);
        } else if(ev.type==FocusIn&&cb.on_window_action){
@@ -703,6 +849,12 @@ bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
  impl_->dpy=impl_->x.open_display(nullptr);
  if(!impl_->dpy){err="XOpenDisplay failed (DISPLAY/Xwayland unavailable)";return false;}
  impl_->active_backend="x11";
+ if(impl_->x.get_default){
+   if(char* dpi=impl_->x.get_default(impl_->dpy,"Xft","dpi")){
+     double v=std::atof(dpi)/96.0;
+     if(v>=0.5&&v<=4)impl_->detected_host_scale=v;
+   }
+ }
  impl_->screen=impl_->x.default_screen(impl_->dpy);
  impl_->wm_protocols=impl_->x.intern_atom(impl_->dpy,"WM_PROTOCOLS",0);
  impl_->wm_delete=impl_->x.intern_atom(impl_->dpy,"WM_DELETE_WINDOW",0);
@@ -749,6 +901,26 @@ std::string RootlessCompositor::started_pref() const {
 std::string RootlessCompositor::backend_note() const {
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);return impl_->backend_note;
 }
+void RootlessCompositor::set_scale_pref(const std::string& pref){
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ impl_->scale_pref=(pref=="auto"||std::atof(pref.c_str())>=0.5)?pref:"auto";
+}
+std::string RootlessCompositor::scale_pref() const {
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);return impl_->scale_pref;
+}
+double RootlessCompositor::host_scale() const {return impl_->detected_host_scale.load();}
+double RootlessCompositor::effective_scale() const {
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ double manual=impl_->manual_scale();
+ return manual>0?manual:impl_->detected_host_scale.load();
+}
+double RootlessCompositor::guest_density() const {return impl_->guest_density_v.load();}
+void RootlessCompositor::refresh_windows(){
+ std::vector<std::pair<proto::WindowDescriptor,std::string>> existing;
+ {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+  for(auto&kv:impl_->wins)existing.push_back({kv.second.desc,kv.second.title});}
+ for(auto&item:existing)create_or_update_window(item.first,item.second);
+}
 bool RootlessCompositor::is_running() const noexcept {return impl_->running.load();}
 std::string RootlessCompositor::gpu_adapter_name() const {
  if(impl_->active_backend=="wayland")return "Wayland native (xdg-shell, wl_shm present)";
@@ -759,7 +931,8 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
  auto& e=impl_->wins[desc.window_id];
  bool is_new=impl_->use_wayland()?e.wl_surface==nullptr:e.win==0;
  e.desc=desc;e.title=title;
- int w=std::max(1,static_cast<int>(desc.bounds.width*impl_->scale.load()));int h=std::max(1,static_cast<int>(desc.bounds.height*impl_->scale.load()));
+ double zoom=impl_->entry_zoom(e)*impl_->scale.load();
+ int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
  if(impl_->use_wayland()){
    if(is_new){
      if(!impl_->wl_create_window_locked(desc.window_id,e,w,h)){
@@ -846,6 +1019,7 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  if(dx==0&&dy==0&&cw==w&&ch==h)std::memcpy(e.pixels.data(),pixels,static_cast<size_t>(stride)*h);
  else for(uint32_t y=0;y<ch;++y)std::memcpy(&e.pixels[static_cast<size_t>(y0+y)*stride+x0*4],pixels+static_cast<size_t>(y0+y)*stride+x0*4,static_cast<size_t>(cw)*4);
  ++e.frames;
+ if(e.desc.bounds.width>0)impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
  if(impl_->use_wayland())impl_->wl_present_locked(e);
  else impl_->draw_locked(e);
  return true;

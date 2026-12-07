@@ -260,7 +260,7 @@ Like Parallels' Coherence vs full-screen desktop:
   window backend (`auto`/`x11`/`wayland`) is chosen in VM Settings or
   `lsm display-backend`, saved as `rootless_backend=` in
   `runtime/config/linux-settings.txt`, preserved across reinstall, and
-  applied immediately by recreating host windows on the new backend.
+  applied immediately by recreating host windows on the new backend. Display scale (`rootless_scale=`, Auto/manual) follows the host monitor DPI per window (wp_fractional_scale + wp_viewport on Wayland, wl_output scale fallback, Xft.dpi on X11), converts input/resize coordinates by the resulting zoom, and is shown with host/effective/guest-density values in VM Settings.
 - `desktop` mode: the whole macOS desktop in one window
   (`reims-ctl start` with its display window).
 

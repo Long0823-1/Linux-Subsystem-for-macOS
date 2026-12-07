@@ -187,6 +187,7 @@ void usage(){
   <<"  lsm vm sip restore <name> [--queue]  Restore the original SIP setting (backup kept)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm display-backend [auto|x11|wayland]  Rootless window backend (Wayland = native xdg-shell)\n"
+  <<"  lsm display-scale [auto|1|1.25|1.5|1.75|2]  Rootless display scale (auto = host monitor DPI)\n"
   <<"  lsm guest-agent offline-repair [--user USER]  Recovery repair: grant Accessibility/PostEvent, enable Remote Login, update agent, sync apps (no macOS password)\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
   <<"  lsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
@@ -1117,6 +1118,15 @@ int main(int argc,char** argv){
      return resp.find("\"ok\":true")!=std::string::npos?0:1;
    }
    std::cout<<http_request("GET","/api/settings/display-backend")<<"\n";return 0;
+ }
+ if(cmd=="display-scale"){
+   if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
+   if(argc>=3){
+     std::string resp=http_request("POST","/api/settings/display-scale",argv[2]);
+     std::cout<<resp<<"\n";
+     return resp.find("\"ok\":true")!=std::string::npos?0:1;
+   }
+   std::cout<<http_request("GET","/api/settings/display-scale")<<"\n";return 0;
  }
  usage();return cmd=="--help"||cmd=="-h"||cmd=="help"?0:2;
 }

@@ -21,7 +21,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.2.7"
+#define LSM_AGENT_VERSION "0.2.8"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -344,7 +344,7 @@ static void sync_visible_windows(int fd) {
             CGRectNull,
             kCGWindowListOptionIncludingWindow,
             (CGWindowID)wid,
-            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution
+            kCGWindowImageBoundsIgnoreFraming | (1u << 3) /* kCGWindowImageBestResolution: capture at the guest display backing scale so HiDPI guests render sharp on high-DPI host monitors */
         ) : NULL;
         if (img) {
             uint32_t w = (uint32_t)CGImageGetWidth(img);

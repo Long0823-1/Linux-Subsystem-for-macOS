@@ -73,6 +73,15 @@ public:
     std::string active_backend() const;   // "x11", "wayland", or "" stopped
     std::string started_pref() const;     // pref the running backend used
     std::string backend_note() const;     // fallback reason, if any
+    // Rootless display scale: "auto" follows the host monitor the window
+    // is on (Wayland fractional-scale/wl_output, X11 Xft.dpi), or a manual
+    // multiplier ("1", "1.25", "1.5", "1.75", "2"). Applies immediately.
+    void set_scale_pref(const std::string& pref);
+    std::string scale_pref() const;
+    double host_scale() const;       // detected host monitor scale
+    double effective_scale() const;  // manual value, or host scale in auto
+    double guest_density() const;    // frame pixels per macOS point
+    void refresh_windows();          // re-apply size/scale to host windows
 
     // Guest -> Host window lifecycle & frame submission
     bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title);

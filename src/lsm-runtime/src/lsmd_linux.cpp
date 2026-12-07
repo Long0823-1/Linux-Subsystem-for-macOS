@@ -130,6 +130,7 @@ struct Settings{
  uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
  std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
  std::string rootless_backend="auto"; // auto, x11, wayland (native)
+ std::string rootless_scale="auto"; // auto (host monitor DPI) or manual multiplier
  std::string current_vm; // imported VM chosen in setup; empty = env/default
  std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
@@ -173,6 +174,7 @@ struct Daemon{
      else if(k=="auto_start")settings.auto_start=(v=="on");
      else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;
      else if(k=="rootless_backend"&&(v=="auto"||v=="x11"||v=="wayland"))settings.rootless_backend=v;
+     else if(k=="rootless_scale"&&(v=="auto"||(std::atof(v.c_str())>=0.5&&std::atof(v.c_str())<=3)))settings.rootless_scale=v;
      else if(k=="current_vm")settings.current_vm=v;
      else if(k=="settings_version"){}
      else known=false;}catch(...){known=false;}
@@ -197,6 +199,7 @@ struct Daemon{
      <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
      <<"\ndisplay_mode="<<settings.display_mode
      <<"\nrootless_backend="<<settings.rootless_backend
+     <<"\nrootless_scale="<<settings.rootless_scale
      <<"\ncurrent_vm="<<settings.current_vm<<"\n";
     for(auto&line:settings.preserved_lines)f<<line<<"\n";
     f.close();if(!f){fs::remove(tmp,ec);return;}}
@@ -273,8 +276,9 @@ struct Daemon{
  bool ensure_compositor(){
    recover_graphical_env();
    compositor.set_backend_pref(settings.rootless_backend);
+   compositor.set_scale_pref(settings.rootless_scale);
    if(compositor.is_running()){
-     if(compositor.started_pref()==settings.rootless_backend)return true;
+     if(compositor.started_pref()==settings.rootless_backend){compositor.refresh_windows();return true;}
      // Backend switch applies immediately: host windows are recreated on
      // the new backend from the tracked guest windows; the VM is untouched.
      daemon_log("compositor: switching rootless backend to "+settings.rootless_backend);
@@ -750,6 +754,10 @@ struct Daemon{
     <<",\"rootless_backend\":\""<<settings.rootless_backend<<"\""
     <<",\"rootless_backend_active\":\""<<compositor.active_backend()<<"\""
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
+    <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
+    <<",\"host_scale\":"<<compositor.host_scale()
+    <<",\"effective_scale\":"<<compositor.effective_scale()
+    <<",\"guest_density\":"<<compositor.guest_density()
     <<",\"cpus\":"<<cpus<<",\"memory_mib\":"<<memory
     <<",\"disk_path\":\""<<esc((dir/"disk.qcow2").string())<<"\""
     <<",\"disk_virtual_bytes\":"<<(disk_ok?disk.virtual_bytes:0)
@@ -769,7 +777,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
     <<"}";
    return o.str();
  }
@@ -1473,6 +1481,13 @@ struct Daemon{
        settings.rootless_backend=backend;save_settings();
        if(settings.display_mode=="window")ensure_compositor();
      }
+     if(kv.count("rootless_scale")){
+       std::string scale=kv["rootless_scale"];
+       double v=std::atof(scale.c_str());
+       if(scale!="auto"&&(v<0.5||v>3)){code=400;return err_json("rootless scale must be auto or 0.5-3");}
+       settings.rootless_scale=scale;save_settings();
+       compositor.set_scale_pref(scale);compositor.refresh_windows();
+     }
      if(kv.count("cpus")||kv.count("memory_mib")){
        std::string toml=read_file(dir/"vm.toml");
        auto toml_ll=[&](const std::string& k,long long fallback){
@@ -2021,6 +2036,25 @@ struct Daemon{
        "\",\"note\":\""+esc(compositor.backend_note())+
        "\",\"backends\":[\"auto\",\"x11\",\"wayland\"]}";
    }
+   if(path=="/api/settings/display-scale"){
+     if(method=="POST"){
+       std::string scale=body;
+       while(!scale.empty()&&(scale.back()=='\n'||scale.back()=='\r'||scale.back()==' '))scale.pop_back();
+       double v=std::atof(scale.c_str());
+       if(scale!="auto"&&(v<0.5||v>3)){code=400;return err_json("rootless scale must be auto or 0.5-3");}
+       settings.rootless_scale=scale;save_settings();
+       compositor.set_scale_pref(scale);compositor.refresh_windows();
+       return ok_json(true,",\"rootless_scale\":\""+scale+
+         "\",\"host_scale\":"+std::to_string(compositor.host_scale())+
+         ",\"effective_scale\":"+std::to_string(compositor.effective_scale())+
+         ",\"guest_density\":"+std::to_string(compositor.guest_density())+
+         ",\"applies\":\"immediately\"");
+     }
+     return "{\"rootless_scale\":\""+settings.rootless_scale+
+       "\",\"host_scale\":"+std::to_string(compositor.host_scale())+
+       ",\"effective_scale\":"+std::to_string(compositor.effective_scale())+
+       ",\"guest_density\":"+std::to_string(compositor.guest_density())+"}";
+   }
    if(path=="/api/settings/ui-scale"){
      if(method=="POST"){settings.ui_scale=body.empty()?"auto":body;save_settings();
        float scale=1.0f;try{if(settings.ui_scale!="auto")scale=std::stof(settings.ui_scale)/100.0f;}catch(...){}
@@ -2240,7 +2274,7 @@ struct Daemon{
      if(!lsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
      return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
    }
-   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
+   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
    code=404;return err_json("unknown route: "+method+" "+path);
  }
  void idle_loop(){

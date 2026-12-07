@@ -653,6 +653,10 @@ function renderVmSettings(r) {
   $("vm-state").textContent = `${r.name} · ${vmStateLabel(r.state)}${r.current ? " · current VM" : ""}`;
   $("vm-display-mode").value = r.display_mode || "window";
   $("vm-rootless-backend").value = r.rootless_backend || "auto";
+  $("vm-rootless-scale").value = r.rootless_scale || "auto";
+  $("vm-scale-note").textContent =
+    `Host monitor scale ${Number(r.host_scale || 1).toFixed(2)}x - effective ${Number(r.effective_scale || 1).toFixed(2)}x - guest frame density ${Number(r.guest_density || 1).toFixed(2)}x. ` +
+    "Auto follows the monitor the window is on (fractional scale on Wayland, Xft.dpi on X11); manual sizes windows as if the monitor had that scale. Applies immediately.";
   $("vm-backend-note").textContent =
     `Rootless windows via ${r.rootless_backend_active || "not started"}${r.rootless_backend_note ? " · " + r.rootless_backend_note : ""}. ` +
     "Auto uses native Wayland in a Wayland session, X11 otherwise. Applies immediately; the VM keeps running. " +
@@ -673,6 +677,17 @@ function renderVmSettings(r) {
   }).catch(() => ({ ok: false }));
   if (!r.ok) { toast(r.error || "Couldn't save the window backend.", "bad"); await refreshVmSettings(name); return; }
   toast(`Window backend: ${r.rootless_backend_active || backend}${r.rootless_backend_note ? " (" + r.rootless_backend_note + ")" : ""}. Applied immediately.`);
+  await refreshVmSettings(name);
+};
+
+$(vm-rootless-scale).onchange = async () => {
+  const name = $("vm-select").value;
+  const scale = $("vm-rootless-scale").value;
+  const r = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`, {
+    method: "POST", body: `rootless_scale=${scale}\n`,
+  }).catch(() => ({ ok: false }));
+  if (!r.ok) { toast(r.error || "Couldn't save the display scale.", "bad"); await refreshVmSettings(name); return; }
+  toast(`Display scale: ${scale === "auto" ? "Auto (host DPI)" : Math.round(scale * 100) + "%"}. Applied immediately.`);
   await refreshVmSettings(name);
 };
 
