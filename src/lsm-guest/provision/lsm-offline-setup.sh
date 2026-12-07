@@ -186,6 +186,36 @@ for mpdir in "$MP" "$MP/$U"; do
               "$mpdir/com.apple.servicemanagement.plist" 2>/dev/null || true
 done
 log "BTM advisory suppression written (managed preferences)"
+
+# User-level notification prefs (see install-in-guest-linux.sh):
+# usernoted honours com.apple.ncprefs per-bundle flags, and flags
+# must be an INTEGER 0; a string "0" is ignored (measured on Tahoe).
+NCPREFS="$H/Library/Preferences/com.apple.ncprefs.plist"
+mkdir -p "$(dirname "$NCPREFS")"
+[ -f "$NCPREFS" ] || /usr/libexec/PlistBuddy -c "Add :apps array" "$NCPREFS" 2>/dev/null || true
+for btm_id in com.apple.btmnotificationagent com.apple.BTMNotificationAgent; do
+    idx=0; found=""
+    while bid=$(/usr/libexec/PlistBuddy -c "Print :apps:$idx:bundle-id" "$NCPREFS" 2>/dev/null); do
+        if [ "$bid" = "$btm_id" ]; then found=$idx; break; fi
+        idx=$((idx+1))
+    done
+    if [ -n "$found" ]; then
+        /usr/libexec/PlistBuddy -c "Delete :apps:$found" "$NCPREFS" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :apps:$found dict" "$NCPREFS" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :apps:$found:bundle-id string $btm_id" "$NCPREFS" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :apps:$found:flags integer 0" "$NCPREFS" 2>/dev/null || true
+    else
+        last=0
+        while /usr/libexec/PlistBuddy -c "Print :apps:$last:bundle-id" "$NCPREFS" >/dev/null 2>&1; do
+            last=$((last+1))
+        done
+        /usr/libexec/PlistBuddy -c "Add :apps:$last dict" "$NCPREFS" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :apps:$last:bundle-id string $btm_id" "$NCPREFS" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Add :apps:$last:flags integer 0" "$NCPREFS" 2>/dev/null || true
+    fi
+done
+chown "$UID_:20" "$NCPREFS" 2>/dev/null || true
+chmod 600 "$NCPREFS" 2>/dev/null || true
 touch "$H/.skipbuddy"
 log "setup assistant skip keys written"
 

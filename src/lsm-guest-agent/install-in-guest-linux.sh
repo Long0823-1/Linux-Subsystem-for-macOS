@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.7</string>
+<key>CFBundleShortVersionString</key><string>0.3.8</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>
@@ -129,6 +129,36 @@ for mpdir in "/Library/Managed Preferences" \
     '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}' \
     2>/dev/null || true
 done
+# User-level notification prefs: usernoted honours com.apple.ncprefs
+# per-bundle flags. flags must be an INTEGER 0 (a string "0" written by
+# defaults is ignored and the BTM banner still shows; measured on
+# Tahoe 2026-12-07). Rewrite the two BTM entries with PlistBuddy so
+# the type is exact, preserving every other app entry.
+NCPREFS="$HOME/Library/Preferences/com.apple.ncprefs.plist"
+mkdir -p "$(dirname "$NCPREFS")"
+[ -f "$NCPREFS" ] || /usr/libexec/PlistBuddy -c "Add :apps array" "$NCPREFS" 2>/dev/null || true
+for btm_id in com.apple.btmnotificationagent com.apple.BTMNotificationAgent; do
+  idx=0; found=""
+  while bid=$(/usr/libexec/PlistBuddy -c "Print :apps:$idx:bundle-id" "$NCPREFS" 2>/dev/null); do
+    if [ "$bid" = "$btm_id" ]; then found=$idx; break; fi
+    idx=$((idx+1))
+  done
+  if [ -n "$found" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :apps:$found" "$NCPREFS" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :apps:$found dict" "$NCPREFS" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :apps:$found:bundle-id string $btm_id" "$NCPREFS" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :apps:$found:flags integer 0" "$NCPREFS" 2>/dev/null || true
+  else
+    last=0
+    while /usr/libexec/PlistBuddy -c "Print :apps:$last:bundle-id" "$NCPREFS" >/dev/null 2>&1; do
+      last=$((last+1))
+    done
+    /usr/libexec/PlistBuddy -c "Add :apps:$last dict" "$NCPREFS" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :apps:$last:bundle-id string $btm_id" "$NCPREFS" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :apps:$last:flags integer 0" "$NCPREFS" 2>/dev/null || true
+  fi
+done
+killall usernoted NotificationCenter 2>/dev/null || true
 mkdir -p "$HOME/Library/LaunchAgents"
 # BTM advisory notification: rewriting the LaunchAgent plist (even with
 # identical content) or bootout/bootstrap on every update invalidates the
