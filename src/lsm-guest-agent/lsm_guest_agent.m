@@ -665,11 +665,17 @@ static void sync_visible_windows(int fd) {
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
         g_stat_capture_ms = 0; g_stat_captures = 0;
     }
-    CFArrayRef list = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID
-    );
-    if (!list) return;
+    // Window enumeration (CGWindowList + descriptor diffing) costs
+    // several ms; at 60 Hz pacing it caps the frame rate. Reuse the
+    // last enumeration for 50 ms: descriptors/destroy detection lag
+    // by at most that, frames keep flowing from the stream.
+    static NSMutableArray<NSDictionary *> *cachedQueue = nil;
+    static NSMutableSet<NSNumber *> *cachedCurrent = nil;
+    static NSDate *lastEnumAt = nil;
+    static uint64_t cachedFocusedWid = 0;
+    static CGRect cachedFocusedRect;
+    BOOL freshEnum = !cachedQueue || !lastEnumAt ||
+        [syncStart timeIntervalSinceDate:lastEnumAt] >= 0.05;
     if (!g_known_windows) g_known_windows = [NSMutableSet set];
     NSMutableSet<NSNumber *> *current = [NSMutableSet set];
     // CGWindowList is front-to-back; its first normal window is the
@@ -683,7 +689,13 @@ static void sync_visible_windows(int fd) {
     syncTick++;
     uint64_t focusedWid = 0;
     CGRect focusedRect = CGRectZero;
-
+    CFArrayRef list = NULL;
+    if (freshEnum) {
+    list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!list) return;
     CFIndex count = CFArrayGetCount(list);
     for (CFIndex i = 0; i < count; i++) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
@@ -795,6 +807,17 @@ static void sync_visible_windows(int fd) {
         }];
     }
 
+    cachedQueue = [captureQueue copy];
+    cachedCurrent = [current copy];
+    cachedFocusedWid = focusedWid;
+    cachedFocusedRect = focusedRect;
+    lastEnumAt = syncStart;
+    } else {
+        captureQueue = [cachedQueue mutableCopy];
+        current = [cachedCurrent mutableCopy];
+        focusedWid = cachedFocusedWid;
+        focusedRect = cachedFocusedRect;
+    }
 #if LSM_HAVE_SCK
     CGRect unionRect = focusedRect;
     for (NSDictionary *job in captureQueue) {
@@ -810,13 +833,11 @@ static void sync_visible_windows(int fd) {
         NSDate *last = nil;
         @synchronized (g_focus_stream) { last = g_focus_stream.lastCallbackAt; }
         streamLive = last && [last timeIntervalSinceNow] > -1.2;
-        if (!streamLive && !g_focus_stream.failed &&
-            [g_focus_stream.startedAt timeIntervalSinceNow] < -3.0) {
-            NSLog(@"[lsm-guest-agent] display stream silent; polling fallback");
-            [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
-            g_focus_stream.failed = YES;
-            g_stream_last_fail = [NSDate date];
-        }
+        // Silence is normal when nothing on screen changes (idle
+        // callbacks stop on this guest). Do NOT stop/restart the
+        // stream: restart churn left it dead when scrolling began.
+        // Polling below supplements while silent; the stream resumes
+        // delivering complete frames as soon as content changes.
     }
     if (streamLive) {
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
@@ -838,6 +859,10 @@ static void sync_visible_windows(int fd) {
             const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
             size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
             for (NSDictionary *job in captureQueue) {
+                // Unfocused windows every 10th tick: cropping/diffing
+                // every window every tick starves the focused one.
+                if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
+                    continue;
                 CGRect r = [job[@"rect"] rectValue];
                 float d = streamDensity;
                 int32_t x = (int32_t)lround((r.origin.x - streamSrc.origin.x) * d);
@@ -977,7 +1002,7 @@ static void sync_visible_windows(int fd) {
         }
     }
     [g_known_windows setSet:current];
-    CFRelease(list);
+    if (list) CFRelease(list);
 }
 
 // Drain every queued host input frame. The old loop read one frame per
