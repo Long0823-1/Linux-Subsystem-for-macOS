@@ -187,6 +187,7 @@ static double g_stat_proc_ms = 0;
 static double g_stat_send_ms = 0;
 static uint64_t g_frames_sent_total = 0;
 static double g_last_frame_sent_at = 0; // mach seconds
+static double g_last_input_at = 0; // mach seconds, button/key/scroll/text
 
 typedef struct {
     uint32_t y, h, len, flags;
@@ -1027,8 +1028,39 @@ static void sync_visible_windows(int fd) {
     BOOL streamLive = NO;
     if (g_focus_stream && g_focus_stream.frameCount > 0) {
         NSDate *last = nil;
-        @synchronized (g_focus_stream) { last = g_focus_stream.lastCallbackAt; }
+        NSDate *lastComplete = nil;
+        @synchronized (g_focus_stream) {
+            last = g_focus_stream.lastCallbackAt;
+            lastComplete = g_focus_stream.lastCompleteAt;
+        }
         streamLive = last && [last timeIntervalSinceNow] > -1.2;
+        // Idle callbacks can keep arriving while complete frames
+        // stop for good (measured: idle count climbing, complete
+        // frozen, scroll produced no frames and the old restart
+        // check never fired because polling frames were identical
+        // and dropped). If the user is actively inputting but no
+        // complete frame has arrived for over a second, treat the
+        // stream as dead: polling supplements this tick and the
+        // stream restarts (at most every 4 s).
+        static NSDate *lastDeadRestart = nil;
+        BOOL recentInput = CACurrentMediaTime() - g_last_input_at < 2.0;
+        if (streamLive && recentInput && lastComplete &&
+            [lastComplete timeIntervalSinceNow] < -1.0 &&
+            [g_focus_stream.startedAt timeIntervalSinceNow] < -2.0) {
+            streamLive = NO;
+            if (!lastDeadRestart ||
+                [lastDeadRestart timeIntervalSinceNow] < -4.0) {
+                NSLog(@"[lsm-guest-agent] display stream complete frames "
+                      "stopped %.1fs ago during input; restarting",
+                      -[lastComplete timeIntervalSinceNow]);
+                [g_focus_stream.stream
+                    stopCaptureWithCompletionHandler:nil];
+                g_focus_stream.failed = YES;
+                g_stream_last_fail =
+                    [NSDate dateWithTimeIntervalSinceNow:-1.5];
+                lastDeadRestart = [NSDate date];
+            }
+        }
         // Silence is normal when nothing on screen changes (idle
         // callbacks stop on this guest), and polling below supplements
         // while silent. But this guest's stream also dies permanently
@@ -1266,6 +1298,7 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
             pendingMove = *(const LsmInputMouseMoveEvent *)payload;
             haveMove = YES;
         } else {
+            g_last_input_at = CACurrentMediaTime();
             if (haveMove) { inject_mouse_move(&pendingMove); haveMove = NO; }
             if (hdr.type == 0x0120 && hdr.payload_size == sizeof(LsmInputKeyEvent)) {
                 inject_key_event((const LsmInputKeyEvent *)payload);
