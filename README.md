@@ -87,37 +87,92 @@ terminal. Re-running updates in place and preserves existing VM data:
 
 ### Installation requirements
 
-- Linux x86_64 with KVM available (`/dev/kvm` accessible to your user)
-- `bash`, `curl`, and `git`
-- A C++ compiler (`g++` / GCC)
-- **CMake** (required for the full install, including the Manager)
-- Ninja (recommended; CMake can use another generator when Ninja is absent)
-- Qt6 Widgets and Qt6 WebEngine development files for the Manager and
-  install dialog. Without a GUI dialog backend (Qt6 Widgets, `zenity`,
-  or `kdialog`), the installer falls back to the terminal.
-- `sudo` access if missing dependencies must be installed automatically
+Host: Linux x86_64 with KVM (`/dev/kvm` accessible to your user), a
+Vulkan-capable GPU with a working Vulkan ICD (reims-vgpu renders through
+Vulkan), and a graphical session (Wayland/Xwayland or X11) for the
+Manager, full-desktop mode and rootless windows. ARM64 is out of scope;
+QEMU is x86_64 only.
 
-The one-line installer checks these tools before building. For example,
-if it reports `Missing dependencies: cmake`, install CMake and the other
-requirements first, or approve the installer's dependency-install step.
+#### Required software
+
+| Software | Used for |
+|---|---|
+| `bash`, `sh`, coreutils, `tar`, `gzip` | installer and packaging scripts; `.img.gz` disk import; supplying QEMU host libraries |
+| `curl` | one-line installer, macOS/reims downloads, automatic repair downloads |
+| `git` | fetching LSM and reims-vgpu sources |
+| C++ compiler (`g++` / GCC) | building LSM (`lsm`, `lsmd`, Manager glue) |
+| **CMake** | full install including the Manager (without it only an explicit CLI-only fallback build is possible) |
+| Qt6 Widgets + Qt6 WebEngine + Qt6 Network (development files) | Manager app and install dialog |
+| OpenSSH client (`ssh`, `scp`, `ssh-keygen`) | guest provisioning, guest-agent install, apps-sync, session policy |
+| `qemu-img` | disk-image inspect/import/resize, OpenCore ESP (SMBIOS) editing |
+| `mtools` (`mcopy`) | reading/writing `config.plist` in the OpenCore ESP |
+| `bsdtar` (libarchive) **or** `xorriso` | building the guest-agent ISO (`bsdtar` also extracts `.dmg`/app archives) |
+| QEMU host libraries: SPICE server, libslirp, libcacard | the custom reims QEMU binary links them; on Arch LSM can also supply them user-locally under `<LSM root>/deps` automatically |
+| Vulkan loader + GPU ICD (e.g. Mesa RADV/ANV) | reims-vgpu GPU rendering |
+| `libX11.so.6` (runtime library) | rootless (window mode) compositor and X11/Xwayland clipboard, loaded dynamically |
+| `sudo` (or `pkexec` in GUI installs) | only when the installer must install missing dependencies for you |
+
+#### Recommended / optional
+
+| Software | Used for |
+|---|---|
+| Ninja | faster CMake builds (CMake falls back to another generator) |
+| `pkg-config` | Qt6 detection in the install dialog build |
+| PipeWire (`pw-cat`) or PulseAudio (`pacat`) | guest audio playback (first found wins) |
+| `wl-copy`/`wl-paste` (wl-clipboard), `xclip`, `xsel`, or KDE Klipper via `qdbus6` | clipboard sync fallbacks (native X11 clipboard works without them) |
+| `zenity` or `kdialog` | installer dialog fallback when the Qt dialog cannot be built; otherwise the installer uses the terminal |
+| `7z`/`7zz` (7-Zip) | extracting app archives when `bsdtar` is absent |
+| systemd (user session) | optional `lsmd.service` autostart; LSM also runs without it |
+| `sha256sum` (coreutils) | agent-ISO manifest checksums |
+
+#### Fetched / built automatically (not pre-installed by you)
+
+- **reims-vgpu runtime**: `reims-ctl`, the custom QEMU
+  (`qemu-system-x86_64`), GPU library, prebuilt ROM/kexts and ambrosia
+  are built by `packaging/linux/install-reims.sh` (upstream
+  `scripts/install-ctl.sh`, which may itself ask to install distro
+  packages / Rust via sudo/rustup — Rust/`cargo` is therefore needed
+  only for that build, not for LSM itself). If an import destination is
+  missing these components, LSM repairs them automatically from another
+  LSM root on the machine, or by running that script.
+- **macOS installer/recovery image**: downloaded from Apple during
+  fresh installation.
+- **Guest-side tools** (`codesign`, `csreq`, `sqlite3`, `launchctl`,
+  `defaults`, `pmset`, `caffeinate`, …) are part of macOS itself; the
+  prebuilt `lsm-guest-agent` ships with LSM, so no Xcode/Command Line
+  Tools are needed in the guest.
+
+The one-line installer checks the required tools before building and
+offers to install the missing ones. For example, if it reports
+`Missing dependencies: cmake`, install CMake and the other requirements
+first, or approve the installer's dependency-install step.
 
 Arch Linux:
 
 ```sh
-sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine
+sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine \
+  tar openssh qemu-img mtools libarchive spice libslirp libcacard \
+  vulkan-icd-loader libx11
+# optional: pipewire wl-clipboard xclip zenity 7zip
 ```
 
 Debian / Ubuntu:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev libqt6webenginewidgets6-dev
+sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev \
+  libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools \
+  libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6
+# optional: pipewire-bin wl-clipboard xclip zenity 7zip
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtwebengine-devel
+sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel \
+  qt6-qtwebengine-devel tar openssh-clients qemu-img mtools bsdtar \
+  spice-server libslirp libcacard vulkan-loader libX11
+# optional: pipewire-utils wl-clipboard xclip zenity 7zip
 ```
 
 ## Build and install (Arch Linux, manual)
