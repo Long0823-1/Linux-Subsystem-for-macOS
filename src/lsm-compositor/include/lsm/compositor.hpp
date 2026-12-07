@@ -118,7 +118,9 @@ public:
                             uint32_t dirty_x = 0, uint32_t dirty_y = 0,
                             uint32_t dirty_w = 0, uint32_t dirty_h = 0,
                             bool dirty_payload = false,
-                            bool count_frame = true);
+                            bool count_frame = true,
+                            bool defer_present = false,
+                            bool full_frame = false);
     uint64_t presented_total() const;  // frames presented, all windows
     uint64_t present_rejected_total() const; // stale-geometry drops
     bool ime_active() const;           // host text-input-v3 bound+enabled

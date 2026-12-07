@@ -34,7 +34,7 @@ else
   echo "==> Building lsm-guest-agent..."
   clang -O2 -Wall -fobjc-arc "$SCRIPT_DIR/lsm_guest_agent.m" \
     -o "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent" \
-    -framework Foundation -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -lz
+    -framework Foundation -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework QuartzCore -lz
 fi
 chmod 755 "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
 
@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.6</string>
+<key>CFBundleShortVersionString</key><string>0.3.7</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>

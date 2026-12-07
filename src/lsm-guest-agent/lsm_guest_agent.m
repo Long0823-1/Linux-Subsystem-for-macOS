@@ -30,7 +30,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.6"
+#define LSM_AGENT_VERSION "0.3.7"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -194,9 +194,10 @@ typedef struct {
     uint8_t *data; // malloc'd, freed by caller after send
 } LsmBand;
 
-static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
+static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                                       uint32_t h, const uint8_t *pixels,
-                                      size_t srcStride) {
+                                      size_t srcStride,
+                                      uint64_t capturedUs) {
     if (!w || !h || !pixels) return YES;
     NSDate *procStart = [NSDate date];
     uint32_t stride = w * 4;
@@ -391,6 +392,12 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
     fh.dirty_x = 0; fh.dirty_y = minY; fh.dirty_w = w;
     fh.dirty_h = maxY - minY;
     fh.iosurface_id = (uint64_t)payloadBytes;
+    // Capture time (not send time): the host drops frames that were
+    // captured before a newer frame it already presented. Polling
+    // captures finishing late otherwise reverted rows in the retained
+    // frame and repeated text vertically.
+    fh.timestamp_us = capturedUs ? capturedUs :
+        (uint64_t)([NSDate date].timeIntervalSince1970 * 1000000.0);
     LsmFrameHeader hdr = {.magic = LSM_MAGIC,
         .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
         .flags = 0, .seq = g_seq++,
@@ -418,9 +425,19 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
     return ok;
 }
 
+static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
+                                      uint32_t h, const uint8_t *pixels,
+                                      size_t srcStride) {
+    return send_window_frame_strided_ts(fd, wid, w, h, pixels, srcStride, 0);
+}
+static BOOL send_window_frame_ts(int fd, uint64_t wid, uint32_t w, uint32_t h,
+                              const uint8_t *pixels, uint64_t capturedUs) {
+    return send_window_frame_strided_ts(fd, wid, w, h, pixels,
+                                        (size_t)w * 4, capturedUs);
+}
 static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
                               const uint8_t *pixels) {
-    return send_window_frame_strided(fd, wid, w, h, pixels, (size_t)w * 4);
+    return send_window_frame_ts(fd, wid, w, h, pixels, 0);
 }
 
 static void inject_key_event(const LsmInputKeyEvent *ev) {
@@ -794,6 +811,8 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
                                error:&err])
             return;
         ws.stream = stream; ws.startedAt = [NSDate date];
+        NSLog(@"[lsm-guest-agent] display stream density=%.2f size=%zux%zu",
+              density, cfg.width, cfg.height);
         g_focus_stream = ws;
         [stream startCaptureWithCompletionHandler:^(NSError *e) {
             NSLog(@"[lsm-guest-agent] display stream start error=%@", e);
@@ -840,6 +859,7 @@ static void sync_visible_windows(int fd) {
     // last enumeration for 50 ms: descriptors/destroy detection lag
     // by at most that, frames keep flowing from the stream.
     static NSMutableArray<NSDictionary *> *cachedQueue = nil;
+    static NSMutableArray<NSValue *> *cachedOverlays = nil;
     static NSMutableSet<NSNumber *> *cachedCurrent = nil;
     static NSDate *lastEnumAt = nil;
     static uint64_t cachedFocusedWid = 0;
@@ -855,6 +875,7 @@ static void sync_visible_windows(int fd) {
     // Capture queue: descriptors go out first, then windows are captured
     // in parallel (serial SCK capture of 3 windows ran at ~2 fps).
     NSMutableArray<NSDictionary *> *captureQueue = [NSMutableArray array];
+    NSMutableArray<NSValue *> *overlayRects = [NSMutableArray array];
     static uint64_t syncTick = 0;
     syncTick++;
     uint64_t focusedWid = 0;
@@ -871,6 +892,25 @@ static void sync_visible_windows(int fd) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
         NSNumber *layer = info[(id)kCGWindowLayer];
         int layerValue = layer ? layer.intValue : 0;
+        {
+            NSString *o = info[(id)kCGWindowOwnerName] ?: @"";
+            if ([o isEqualToString:@"universalAccessAuthWarn"] ||
+                [o containsString:@"Notification"] ||
+                [o containsString:@"通知"]) {
+                NSDictionary *bd = info[(id)kCGWindowBounds];
+                CGRect br = CGRectZero;
+                if (bd) CGRectMakeWithDictionaryRepresentation(
+                    (__bridge CFDictionaryRef)bd, &br);
+                // Notification Center owns a full-display layer-21
+                // container even with no banner; only banner-sized
+                // overlays count, or every window would be treated
+                // as overlapped forever.
+                if (br.size.width >= 16 && br.size.height >= 16 &&
+                    br.size.width < 1000 && br.size.height < 400)
+                    [overlayRects addObject:
+                        [NSValue valueWithRect:NSRectFromCGRect(br)]];
+            }
+        }
         // Normal windows plus the transient surfaces apps open from
         // Finder and elsewhere: floating panels (3), modal dialogs (8),
         // status/popover windows (25) and context menus (101). Each
@@ -921,7 +961,8 @@ static void sync_visible_windows(int fd) {
         // Wi-Fi, ...) are not app windows: never show them rootless.
         // Right-click menus (101), dialogs, sheets and popovers below
         // the menu bar still pass.
-        if (layerValue == 25 && rect.origin.y <= 0 && rect.size.height <= 32) continue;
+        if (layerValue == 25 && rect.origin.y < 48 && rect.size.height <= 40) continue;
+        if ([winName isEqualToString:@"AudioVideoModule"]) continue;
         if (layerValue == 24) continue; // menu bar itself
         // Title-bar-height fragments (screen-sharing/status pills that
         // some apps own at layer 0) are not usable app windows.
@@ -980,6 +1021,13 @@ static void sync_visible_windows(int fd) {
             desc.style_flags, desc.scale_factor, titleUtf8);
         NSString *sig = [NSString stringWithUTF8String:sigBuf];
         BOOL isNewWindow = ![g_known_windows containsObject:@(wid)];
+        if (isNewWindow) {
+            // Window-id reuse: a stale prev frame would make the
+            // first frame a dirty span the host cannot apply to its
+            // empty retained frame.
+            [g_prev_frames removeObjectForKey:@(wid)];
+            [g_prev_dims removeObjectForKey:@(wid)];
+        }
         if (isNewWindow)
             NSLog(@"[lsm-guest-agent] window appeared wid=%llu owner=%@ title=%@ layer=%d rect=%@",
                   wid, owner, name, layerValue, NSStringFromRect(NSRectFromCGRect(rect)));
@@ -1000,17 +1048,20 @@ static void sync_visible_windows(int fd) {
             @"wid": @(wid),
             @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
             @"urgent": @(urgent),
+            @"new": @(isNewWindow),
             @"layer": @(layerValue),
         }];
     }
 
     cachedQueue = [captureQueue copy];
+    cachedOverlays = [overlayRects copy];
     cachedCurrent = [current copy];
     cachedFocusedWid = focusedWid;
     cachedFocusedRect = focusedRect;
     lastEnumAt = syncStart;
     } else {
         captureQueue = [cachedQueue mutableCopy];
+        overlayRects = [cachedOverlays mutableCopy] ?: [NSMutableArray array];
         current = [cachedCurrent mutableCopy];
         focusedWid = cachedFocusedWid;
         focusedRect = cachedFocusedRect;
@@ -1048,8 +1099,15 @@ static void sync_visible_windows(int fd) {
             [lastComplete timeIntervalSinceNow] < -1.0 &&
             [g_focus_stream.startedAt timeIntervalSinceNow] < -2.0) {
             streamLive = NO;
-            if (!lastDeadRestart ||
-                [lastDeadRestart timeIntervalSinceNow] < -4.0) {
+            // Restarting the stream re-asks the private-window-
+            // picker bypass prompt until it is granted for this
+            // binary; restarting every 4 s stacked dozens of
+            // dialogs over the desktop and blocked input. Restart
+            // at most once a minute, and never while a system
+            // overlay dialog is already on screen.
+            if (overlayRects.count == 0 &&
+                (!lastDeadRestart ||
+                 [lastDeadRestart timeIntervalSinceNow] < -60.0)) {
                 NSLog(@"[lsm-guest-agent] display stream complete frames "
                       "stopped %.1fs ago during input; restarting",
                       -[lastComplete timeIntervalSinceNow]);
@@ -1071,8 +1129,9 @@ static void sync_visible_windows(int fd) {
         static uint64_t sentAtLastCheck = 0;
         static NSDate *sentCheckAt = nil;
         if (!streamLive && last && [last timeIntervalSinceNow] < -4.0 &&
+            overlayRects.count == 0 &&
             (!lastStreamRestart ||
-             [lastStreamRestart timeIntervalSinceNow] < -4.0)) {
+             [lastStreamRestart timeIntervalSinceNow] < -60.0)) {
             uint64_t sentNow = g_frames_sent_total;
             BOOL changing = sentCheckAt &&
                 [sentCheckAt timeIntervalSinceNow] < -3.0 &&
@@ -1104,16 +1163,25 @@ static void sync_visible_windows(int fd) {
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
         float streamDensity = g_focus_stream.density;
         CGRect streamSrc = g_focus_stream.sourceRect;
+        uint64_t streamCapturedUs = 0;
         @synchronized (g_focus_stream) {
             if (g_focus_stream.dirty && g_focus_stream.latestBuffer) {
                 pb = CVPixelBufferRetain(g_focus_stream.latestBuffer);
                 fw = g_focus_stream.frameW; fh2 = g_focus_stream.frameH;
                 g_focus_stream.dirty = NO;
+                if (g_focus_stream.lastCompleteAt)
+                    streamCapturedUs = (uint64_t)(
+                        g_focus_stream.lastCompleteAt.timeIntervalSince1970 *
+                        1000000.0);
             }
         }
         NSMutableArray *transientJobs = [NSMutableArray array];
         for (NSDictionary *job in captureQueue)
-            if ([job[@"layer"] intValue] != 0)
+            if ([job[@"layer"] intValue] != 0 &&
+                ([job[@"new"] boolValue] ||
+                 ([job[@"layer"] intValue] >= 100 &&
+                  (syncTick % 6) == 0) ||
+                 (syncTick % 30) == 0))
                 [transientJobs addObject:job];
         if (pb) {
             // Crop every window from the streamed region. Crop math
@@ -1130,6 +1198,31 @@ static void sync_visible_windows(int fd) {
                 // transparent margins showed the black/desktop behind
                 // them as a huge reflected background.
                 if ([job[@"layer"] intValue] != 0) continue;
+                // A system overlay (private-window-picker dialog,
+                // notification) lying over this window would be baked
+                // into every cropped window beneath it, duplicating
+                // the dialog across rootless windows. Capture those
+                // windows per-window instead (alpha, no overlay).
+                {
+                    CGRect jr = [job[@"rect"] rectValue];
+                    BOOL overlapped = NO;
+                    for (NSValue *ov in overlayRects)
+                        if (CGRectIntersectsRect(jr, ov.rectValue)) {
+                            overlapped = YES; break;
+                        }
+                    if (overlapped) {
+                        // Unfocused overlapped windows capture at
+                        // the unfocused rate; per-window capture of
+                        // every overlapped window every tick filled
+                        // the pipeline and capped scroll at ~8 fps.
+                        if (![job[@"urgent"] boolValue] &&
+                            (syncTick % 30) != 0) continue;
+                        NSMutableDictionary *forced = [job mutableCopy];
+                        forced[@"layer"] = @1; // per-window capture, do not drop as stale stream frame
+                        [transientJobs addObject:forced];
+                        continue;
+                    }
+                }
                 // Unfocused windows every 10th tick: cropping/diffing
                 // every window every tick starves the focused one.
                 if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
@@ -1148,9 +1241,10 @@ static void sync_visible_windows(int fd) {
                 if (w == 0 || h == 0) continue;
                 // No crop copy: band workers read strided display
                 // rows directly and pack only the changed spans.
-                send_window_frame_strided(
+                send_window_frame_strided_ts(
                     fd, [job[@"wid"] unsignedLongLongValue], w, h,
-                    src + (size_t)y * srcStride + (size_t)x * 4, srcStride);
+                    src + (size_t)y * srcStride + (size_t)x * 4, srcStride,
+                    streamCapturedUs);
             }
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             CVPixelBufferRelease(pb);
@@ -1179,16 +1273,26 @@ static void sync_visible_windows(int fd) {
     {
         static NSMutableArray *pending = nil; // @{group, frames}
         if (!pending) pending = [NSMutableArray array];
-        while (pending.count >= 6) {
+        while (pending.count >= 2) {
             NSDictionary *slot = pending[0];
+            // At most two captures in flight: six concurrent
+            // per-window captures saturated WindowServer (latency
+            // 150 ms -> 1.6 s) and starved the display stream.
             dispatch_group_wait(slot[@"group"], DISPATCH_TIME_FOREVER);
             for (id frame in slot[@"frames"]) {
                 if (frame == [NSNull null]) continue;
                 NSDictionary *f = frame;
-                send_window_frame(fd, [f[@"wid"] unsignedLongLongValue],
+#if LSM_HAVE_SCK
+                // A polling capture of a normal window that finished
+                // after the display stream took over is stale by
+                // construction; sending it reverted streamed rows.
+                if (streamLive && [f[@"layer"] intValue] == 0) continue;
+#endif
+                send_window_frame_ts(fd, [f[@"wid"] unsignedLongLongValue],
                                   [f[@"w"] unsignedIntValue],
                                   [f[@"h"] unsignedIntValue],
-                                  ((NSData *)f[@"pixels"]).bytes);
+                                  ((NSData *)f[@"pixels"]).bytes,
+                                  [f[@"capturedUs"] unsignedLongLongValue]);
             }
             [pending removeObjectAtIndex:0];
         }
@@ -1215,11 +1319,13 @@ static void sync_visible_windows(int fd) {
                         if (cg) create_image = (CreateImageFn)dlsym(cg, "CGWindowListCreateImage");
                     });
                     CGImageRef img = NULL;
-#if LSM_HAVE_SCK
-                    if (g_capture_density > 1.01f)
-                        img = sck_capture_window(wid, rect, g_capture_density);
-#endif
-                    if (!img && create_image) img = create_image(
+                    // No SCScreenshotManager here: even with Screen
+                    // Recording granted it re-asked for private
+                    // window-picker bypass on this guest, and the
+                    // dialog then appeared inside every rootless
+                    // window. HiDPI comes from the display stream;
+                    // per-window polling is the nominal fallback.
+                    if (create_image) img = create_image(
                         CGRectNull, kCGWindowListOptionIncludingWindow, (CGWindowID)wid,
                         kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution);
                     if (!img) return;
@@ -1237,7 +1343,11 @@ static void sync_visible_windows(int fd) {
                             CGContextRelease(ctx);
                             @synchronized (frames) {
                                 frames[idx] = @{@"wid": @(wid), @"w": @(w),
-                                                @"h": @(h), @"pixels": pixels};
+                                                @"h": @(h), @"pixels": pixels,
+                                                @"layer": job[@"layer"],
+                                                @"capturedUs": @((uint64_t)(
+                                                    [NSDate date].timeIntervalSince1970 *
+                                                    1000000.0))};
                             }
                         }
                         CGColorSpaceRelease(cs);
@@ -1315,7 +1425,16 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                 inject_window_action((const LsmWindowActionEvent *)payload);
             } else if (hdr.type == 0x0126 && hdr.payload_size >= sizeof(float)) {
                 float d = *(const float *)payload;
-                if (d >= 1.0f && d <= 2.0f) g_capture_density = d;
+                if (d >= 1.0f && d <= 2.0f &&
+                    fabsf(d - g_capture_density) > 0.01f) {
+                    g_capture_density = d;
+                    NSLog(@"[lsm-guest-agent] capture density -> %.2f", d);
+                    // Next frames are at a new geometry; force full
+                    // frames so the host retained frame is replaced
+                    // atomically instead of patched with dirty spans.
+                    [g_prev_frames removeAllObjects];
+                    [g_prev_dims removeAllObjects];
+                }
             } else if (hdr.type == 0x0124 && hdr.payload_size > 0) {
                 // InputText: UTF-8 text (host IME commit) as unicode key events.
                 NSString *text = [[NSString alloc] initWithBytes:payload

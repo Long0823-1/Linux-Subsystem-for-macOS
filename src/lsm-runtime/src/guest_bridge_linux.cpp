@@ -1,5 +1,6 @@
 #include "lsm/guest_bridge.hpp"
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 namespace lsm::runtime {
 namespace {
@@ -41,6 +43,7 @@ bool GuestBridge::send_frame(proto::Channel ch,proto::MsgType type,const void* p
 }
 void GuestBridge::io_loop(){
  std::vector<uint8_t> payload;
+ std::unordered_map<uint64_t,uint64_t> last_frame_ts;
  while(running_){
   int s=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
   if(s<0){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
@@ -57,6 +60,7 @@ void GuestBridge::io_loop(){
   {std::lock_guard<std::mutex> lk(send_mutex_);sock_=static_cast<uintptr_t>(s);}
   // New guest session: window ids from a previous boot are meaningless.
   compositor_.clear_windows();
+  last_frame_ts.clear();
   connected_=true;
   while(running_){
    proto::FrameHeader hdr{};if(!recv_exact(s,&hdr,sizeof(hdr))||!proto::validate_header(hdr))break;
@@ -70,9 +74,20 @@ void GuestBridge::io_loop(){
          title=full.substr(0,nl);identity=full.substr(nl+1);}
        compositor_.create_or_update_window(d,title,identity);}
    }else if(type==proto::MsgType::WindowDestroyed){
-     if(payload.size()>=sizeof(uint64_t)){uint64_t id=0;std::memcpy(&id,payload.data(),sizeof(id));compositor_.destroy_window(id);}
+     if(payload.size()>=sizeof(uint64_t)){uint64_t id=0;std::memcpy(&id,payload.data(),sizeof(id));last_frame_ts.erase(id);compositor_.destroy_window(id);}
    }else if(type==proto::MsgType::WindowFrame){
      if(payload.size()>sizeof(proto::WindowFrameHeader)){proto::WindowFrameHeader fh{};std::memcpy(&fh,payload.data(),sizeof(fh));size_t avail=payload.size()-sizeof(fh);size_t need=static_cast<size_t>(fh.stride)*fh.height;
+       // Capture-time ordering: polling captures can finish after a
+       // newer streamed frame was already presented. Applying the
+       // older diff reverted rows and repeated text; drop it.
+       bool stale_frame=false;
+       if(fh.timestamp_us){
+         auto it=last_frame_ts.find(fh.window_id);
+         if(it!=last_frame_ts.end()&&fh.timestamp_us<=it->second)stale_frame=true;
+         else last_frame_ts[fh.window_id]=fh.timestamp_us;
+       }
+       if(stale_frame){}
+       else
        if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);
        else if(fh.pixel_format==4&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
                static_cast<size_t>(fh.stride)*fh.dirty_h<=avail)
@@ -122,11 +137,24 @@ void GuestBridge::io_loop(){
             // spans are unchanged and must keep the retained frame.
             // (Assembling one union span zero-filled those gaps and
             // showed a black band across the window.)
-            thread_local std::vector<uint8_t> raw;
-            bool first=true;
+            // Decode and validate every band before touching the
+            // retained frame, then present once. Presenting band by
+            // band exposed partial frames; a failed later band left
+            // mixed old/new rows (repeated text) on screen.
+            std::sort(bands.begin(),bands.end(),
+                      [](const Band&a,const Band&b){return a.y<b.y;});
+            bool tiling=true;uint32_t expect_y=fh.dirty_y;
+            for(auto&b:bands){
+              if(b.y!=expect_y)tiling=false;
+              expect_y=b.y+b.h;
+            }
+            if(expect_y!=fh.dirty_y+fh.dirty_h)tiling=false;
+            std::vector<std::vector<uint8_t>> decoded;
+            decoded.reserve(bands.size());
+            bool all_ok=tiling;
             for(auto&b:bands){
               size_t band_need=static_cast<size_t>(fh.stride)*b.h;
-              raw.assign(band_need,0);
+              std::vector<uint8_t> raw(band_need,0);
               bool ok=true;
               if(b.flags&2){
                 // RLE band (guest agent 0.3.6+): {uint32 count,
@@ -159,8 +187,18 @@ void GuestBridge::io_loop(){
                 else{unsigned long raw_len=band_need;
                   if(uncompress_fn(raw.data(),&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;}
               }
-              if(ok)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,b.y,fh.width,b.h,true,first);
-              first=false;
+              if(!ok)all_ok=false;
+              decoded.push_back(std::move(raw));
+            }
+            if(all_ok){
+              for(size_t i=0;i<bands.size();++i){
+                bool last=i+1==bands.size();
+                compositor_.present_bgra_frame(
+                    fh.window_id,fh.width,fh.height,fh.stride,
+                    decoded[i].data(),0,bands[i].y,fh.width,bands[i].h,
+                    true,i==0,!last,
+                    fh.dirty_y==0&&fh.dirty_h>=fh.height);
+              }
             }
           }
         }

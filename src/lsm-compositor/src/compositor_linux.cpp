@@ -454,6 +454,8 @@ struct RootlessCompositor::Impl{
      uint32_t pend_y=0,pend_h=0;bool pend_valid=false;};
    WlBuf wl_bufs[2]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
+   bool needs_full_frame=true;
+   bool host_placed=false;
    uint32_t wl_damage_y=0,wl_damage_h=0;
    // Double-click tracking + coalesced mouse-move (latest only, flushed
    // at ~125 Hz and before any button/key/scroll so clicks never queue
@@ -1041,7 +1043,8 @@ struct RootlessCompositor::Impl{
    auto it=self->by_toplevel.find(tl);if(it==self->by_toplevel.end())return;
    auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
    Entry& e=wi->second;
-   if(w>0&&h>0){e.client_w=w;e.client_h=h;}
+   if(w>0&&h>0){e.client_w=w;e.client_h=h;
+     if(!e.host_placed){e.host_placed=true;e.requested_w=w;e.requested_h=h;}}
    bool activated=false;
    if(states&&states->data){
      auto* arr=static_cast<uint32_t*>(states->data);
@@ -1095,6 +1098,10 @@ struct RootlessCompositor::Impl{
    return true;
  }
  void wl_destroy_window_locked(Entry& e){
+   if(e.wl_fractional){by_fractional.erase(e.wl_fractional);
+     wl.proxy_marshal_flags(e.wl_fractional,0,nullptr,1,1);e.wl_fractional=nullptr;}
+   if(e.wl_viewport){
+     wl.proxy_marshal_flags(e.wl_viewport,0,nullptr,1,1);e.wl_viewport=nullptr;}
    if(e.xdg_toplevel){by_toplevel.erase(e.xdg_toplevel);
      wl.proxy_marshal_flags(e.xdg_toplevel,0,nullptr,wl_wm_version,1);e.xdg_toplevel=nullptr;}
    if(e.xdg_surface){by_xdg_surface.erase(e.xdg_surface);
@@ -1139,6 +1146,7 @@ struct RootlessCompositor::Impl{
    wl_pointer=wl_keyboard=nullptr;wl_pointer_window=wl_keyboard_window=0;
  }
  bool wl_create_window_locked(uint64_t id,Entry& e,int w,int h){
+   e.host_placed=false;
    e.wl_surface=wl_marshal(wl_compositor,0,wl.surface_i,wl_compositor_version);
    if(!e.wl_surface)return false;
    e.xdg_surface=wl.proxy_marshal_flags(xdg_wm,2,&xdg->surface,wl_wm_version,0,
@@ -1187,6 +1195,7 @@ struct RootlessCompositor::Impl{
    }
    e.client_w=w;e.client_h=h;e.client_x=e.desc.bounds.x;e.client_y=e.desc.bounds.y;
    e.requested_x=e.desc.bounds.x;e.requested_y=e.desc.bounds.y;
+   e.requested_w=w;e.requested_h=h;e.resize_sent=std::chrono::steady_clock::now();
    std::string title=e.title.empty()?"LSM":e.title;
    wl.proxy_marshal_flags(e.xdg_toplevel,2,nullptr,wl_wm_version,0,title.c_str());
    wl.proxy_marshal_flags(e.xdg_toplevel,3,nullptr,wl_wm_version,0,e.app_id.c_str());
@@ -1203,7 +1212,13 @@ struct RootlessCompositor::Impl{
    int idx=-1;
    for(int i=0;i<2;++i){int c=(e.wl_buf_next+i)%2;
      if(!e.wl_bufs[c].busy){idx=c;break;}}
-   if(idx<0)return;
+   if(idx<0){
+     // Retained frame advanced while both buffers are compositor-held.
+     // Mark both buffers fully pending or the next reuse copies only a
+     // later dirty span and stale/repeated rows remain on screen.
+     for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
+     return;
+   }
    e.wl_buf_next=(idx+1)%2;
    auto&b=e.wl_bufs[idx];
    if(b.buffer&&(b.pw!=e.pw||b.ph!=e.ph||b.stride!=e.stride)){
@@ -1564,7 +1579,13 @@ struct RootlessCompositor::Impl{
        if(x.filter_event&&x.filter_event(&ev,0))continue; // IM consumed it
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
-       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()&&(wi->second.client_w!=ev.xconfigure.width||wi->second.client_h!=ev.xconfigure.height||wi->second.client_x!=ev.xconfigure.x||wi->second.client_y!=ev.xconfigure.y)){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;x_assign_monitors_locked(true);}}
+       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()&&(wi->second.client_w!=ev.xconfigure.width||wi->second.client_h!=ev.xconfigure.height||wi->second.client_x!=ev.xconfigure.x||wi->second.client_y!=ev.xconfigure.y)){auto&e=wi->second;e.client_w=ev.xconfigure.width;e.client_h=ev.xconfigure.height;e.client_x=ev.xconfigure.x;e.client_y=ev.xconfigure.y;
+         // First configure is compositor placement (often on the
+         // second monitor), not a user drag: adopt it as requested
+         // or the move sync sends the guest window to host coords
+         // (x=1820+, mostly off the guest display).
+         if(!e.host_placed){e.host_placed=true;e.requested_x=e.client_x;e.requested_y=e.client_y;e.requested_w=e.client_w;e.requested_h=e.client_h;}
+         x_assign_monitors_locked(true);}}
        else if(ev.type==KeyPress&&cb.on_input_text&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&wi->second.xic!=nullptr;}()){
          auto wi=wins.find(id);char buf[256];KeySym ks=0;int status=0;
          int n=x.utf8_lookup_string(wi->second.xic,&ev.xkey,buf,sizeof(buf)-1,&ks,&status);
@@ -1700,6 +1721,13 @@ void RootlessCompositor::stop(){
    if(impl_->dpy)impl_->x.close_display(impl_->dpy);impl_->dpy=nullptr;
  }
  impl_->active_backend.clear();
+ for(auto&kv:impl_->wins){
+   auto&e=kv.second;
+   e.client_w=e.client_h=e.client_x=e.client_y=0;
+   e.requested_w=e.requested_h=e.requested_x=e.requested_y=0;
+   e.needs_full_frame=true;e.host_placed=false;
+   for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
+ }
  // Tracked guest windows survive stop(): clear_windows() is the explicit
  // drop, and a backend switch recreates host windows from these entries.
 }
@@ -1737,10 +1765,11 @@ uint64_t RootlessCompositor::presented_total() const {return impl_->presented_to
 uint64_t RootlessCompositor::present_rejected_total() const {return impl_->present_rejected_v.load();}
 bool RootlessCompositor::ime_active() const {return impl_->ime_active_v.load();}
 void RootlessCompositor::refresh_windows(){
- std::vector<std::pair<proto::WindowDescriptor,std::string>> existing;
+ struct Existing{proto::WindowDescriptor desc;std::string title,identity;};
+ std::vector<Existing> existing;
  {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-  for(auto&kv:impl_->wins)existing.push_back({kv.second.desc,kv.second.title});}
- for(auto&item:existing)create_or_update_window(item.first,item.second);
+  for(auto&kv:impl_->wins)existing.push_back({kv.second.desc,kv.second.title,kv.second.identity});}
+ for(auto&item:existing)create_or_update_window(item.desc,item.title,item.identity);
 }
 bool RootlessCompositor::is_running() const noexcept {return impl_->running.load();}
 std::string RootlessCompositor::gpu_adapter_name() const {
@@ -1754,6 +1783,11 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
  e.app_id=app_id_for(e.identity);
  bool is_new=impl_->use_wayland()?e.wl_surface==nullptr:e.win==0;
  int old_x=e.desc.bounds.x,old_y=e.desc.bounds.y;
+ bool was_focused=e.desc.focused!=0;
+ // Only bounds changes clear the retained frame. A scale_factor
+ // change alone (host density request) does not change the frame
+ // geometry until the guest stream restarts; clearing here made
+ // every following dirty span reject forever (black windows).
  bool size_changed=e.desc.bounds.width!=desc.bounds.width||
                    e.desc.bounds.height!=desc.bounds.height;
  e.desc=desc;e.title=title;
@@ -1761,7 +1795,10 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    // Geometry and frame must apply atomically: drop the old frame so
    // neither backend stretches it into the new size. The next guest
    // capture (urgent for focused/transient) repaints at the new size.
-   e.pixels.clear();e.pw=0;e.ph=0;e.stride=0;
+   // A dirty-span frame must not be applied to the cleared retained
+   // frame: that mixed old/new rows and repeated text vertically.
+   e.pixels.clear();e.pw=0;e.ph=0;e.stride=0;e.needs_full_frame=true;
+   for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=0;b.pend_valid=true;}
  }
  double zoom=impl_->entry_zoom(e)*impl_->scale.load();
  int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
@@ -1774,6 +1811,8 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      std::string name=title.empty()?"LSM":title;
      impl_->wl.proxy_marshal_flags(e.xdg_toplevel,2,nullptr,impl_->wl_wm_version,0,name.c_str());
      impl_->wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,impl_->wl_wm_version,0,0,0,w,h);
+     e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
+     e.resize_sent=std::chrono::steady_clock::now();
      impl_->wl_present_locked(e);
    }
    impl_->wl.display_flush(impl_->wl_dpy);return true;
@@ -1787,6 +1826,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    }
    int host_x=static_cast<int>(std::lround(desc.bounds.x*zoom));
    int host_y=static_cast<int>(std::lround(desc.bounds.y*zoom));
+   e.host_placed=false;
    if(impl_->x_argb_visual){
      // XSetWindowAttributes subset; CWBackPixel|CWBorderPixel|CWColormap.
      struct Attrs{unsigned long background_pixmap,background_pixel,border_pixmap,border_pixel;
@@ -1807,6 +1847,8 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    impl_->by_win[e.win]=desc.window_id;e.client_w=w;e.client_h=h;
    e.client_x=host_x;e.client_y=host_y;
    e.requested_x=host_x;e.requested_y=host_y;
+   e.requested_w=w;e.requested_h=h;e.resize_sent=std::chrono::steady_clock::now();
+   e.move_sent=std::chrono::steady_clock::now();
    impl_->x_assign_monitors_locked(false);
    // No Linux WM decoration: the macOS window keeps its own title bar and
    // traffic lights; move/resize/close happen through guest input on that
@@ -1864,10 +1906,19 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
                       std::chrono::steady_clock::now()-e.move_sent<std::chrono::seconds(3));
    int target_x=move_pending?e.client_x:host_x;
    int target_y=move_pending?e.client_y:host_y;
-   if(!resize_pending)impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
-   else impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
+   if(!resize_pending){
+     impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
+     e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
+     e.resize_sent=std::chrono::steady_clock::now();
+   }else impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
+   e.client_x=target_x;e.client_y=target_y;
+   if(!move_pending){e.requested_x=target_x;e.requested_y=target_y;
+     e.move_sent=std::chrono::steady_clock::now();}
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
-   if((desc.focused||(desc.style_flags&0x20))&&impl_->x.raise_window)
+   // Descriptor heartbeats (~2 s) and refresh_windows() must not
+   // raise every window again: that restacked/duplicated windows
+   // over the user's work. Raise only on a focus transition.
+   if(((desc.focused&&!was_focused))&&impl_->x.raise_window)
      impl_->x.raise_window(impl_->dpy,e.win);
  }
  {
@@ -1894,7 +1945,7 @@ bool RootlessCompositor::destroy_window(uint64_t id){
  if(it->second.gc)impl_->x.free_gc(impl_->dpy,it->second.gc);if(it->second.win){impl_->by_win.erase(it->second.win);impl_->x.destroy_window(impl_->dpy,it->second.win);}
  impl_->wins.erase(it);if(impl_->dpy)impl_->x.flush(impl_->dpy);return true;
 }
-bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,uint32_t stride,const uint8_t* pixels,uint32_t dx,uint32_t dy,uint32_t dw,uint32_t dh,bool dirty_payload,bool count_frame){
+bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,uint32_t stride,const uint8_t* pixels,uint32_t dx,uint32_t dy,uint32_t dw,uint32_t dh,bool dirty_payload,bool count_frame,bool defer_present,bool full_frame){
  if(!pixels||w==0||h==0||stride<w*4)return false;
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);auto it=impl_->wins.find(id);
  if(it==impl_->wins.end())return false; // descriptor first; see above
@@ -1910,7 +1961,26 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
      return false; // stale-geometry frame; next capture matches
    }
  }
- if(e.pw!=w||e.ph!=h||e.stride!=stride){e.pw=w;e.ph=h;e.stride=stride;e.pixels.assign(static_cast<size_t>(stride)*h,0);}
+ bool full_span=!dirty_payload||(dy==0&&dh>=h);
+ // Banded frames arrive as several present calls; full_frame says
+ // the bands together cover every row, so the first band must not
+ // be rejected as a partial frame.
+ if(e.needs_full_frame&&!full_span&&!full_frame){
+   if(count_frame)++impl_->present_rejected_v;
+   return false;
+ }
+ if(e.pw!=w||e.ph!=h||e.stride!=stride){
+   if(!full_span&&!full_frame){
+     // Geometry changed but this is only a dirty span: applying it to
+     // a zeroed retained frame leaves the rest stale/blank/repeated.
+     e.needs_full_frame=true;
+     if(count_frame)++impl_->present_rejected_v;
+     return false;
+   }
+   e.pw=w;e.ph=h;e.stride=stride;e.pixels.assign(static_cast<size_t>(stride)*h,0);
+   for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=h;b.pend_valid=true;}
+ }
+ if(full_span||full_frame)e.needs_full_frame=false;
  uint32_t x0=std::min(dx,w),y0=std::min(dy,h);uint32_t cw=dw?std::min(dw,w-x0):w-x0;uint32_t ch=dh?std::min(dh,h-y0):h-y0;
  if(dirty_payload){
    // Payload holds only rows [dy, dy+dh) of the full frame.
@@ -1948,8 +2018,10 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  // guest_density to 0.055 and with it the capture-density request.
  if(e.desc.bounds.width>=200&&!(e.desc.style_flags&0x20))
    impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
- if(impl_->use_wayland())impl_->wl_present_locked(e);
- else impl_->draw_locked(e);
+ if(!defer_present){
+   if(impl_->use_wayland())impl_->wl_present_locked(e);
+   else impl_->draw_locked(e);
+ }
  return true;
 }
 RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w,uint32_t h,uint32_t frame_count,bool){
