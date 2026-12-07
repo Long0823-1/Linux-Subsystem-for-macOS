@@ -97,6 +97,7 @@ int run_reims(const std::string& root,const std::vector<std::string>& args,std::
  if(xdg)old_xdg=xdg;
  ::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);
  ::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
+ ::setenv("XDG_CONFIG_HOME",(root+"/xdg-config").c_str(),1);
  int rc=spawn_capture(argv,captured);
  if(xdg)::setenv("XDG_DATA_HOME",old_xdg.c_str(),1);else ::unsetenv("XDG_DATA_HOME");
  if(out)*out=captured;
@@ -124,6 +125,11 @@ fs::path find_agent_iso_script(const std::string& root){
  return {};
 }
 int run_agent_iso(const std::string& sub,const std::string& root){
+ lsm::runtime::RuntimeAssetsStatus status;std::string repair_error;
+ if(!lsm::runtime::ensure_reims_runtime_assets(
+      root,"",[](const std::string& line){std::cout<<line<<"\n";},
+      status,repair_error)){
+   std::cerr<<"Error: "<<repair_error<<"\n";return 1;}
  fs::path script=find_agent_iso_script(root);
  if(script.empty()){
    std::cerr<<"Error: agent-iso.sh is not installed; reinstall LSM.\n";return 1;}

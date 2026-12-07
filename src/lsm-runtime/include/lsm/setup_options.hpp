@@ -37,7 +37,8 @@ struct CsrOptions {
 //   boot_args           string, <=512 chars, no control characters
 //   boot_args_set       bool; true sets boot-args exactly (empty clears),
 //                       false (default) leaves them unchanged when empty
-//   boot_args_confirmed bool; required true when boot_args is non-empty
+//   boot_args_confirmed bool; required true only when applying would
+//                       change the boot-args already in OpenCore
 // Wrong types / malformed values are errors, never silently defaulted.
 bool parse_csr_options_json(const std::string& body, CsrOptions& out,
                             std::string& error);

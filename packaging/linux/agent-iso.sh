@@ -34,10 +34,32 @@ if [ -z "$REIMS" ]; then
   done
   [ -n "$REIMS" ] || REIMS=$(command -v reims-ctl || true)
 fi
-# reims-ctl locates VMs under XDG_DATA_HOME; LSM keeps them in $ROOT/runtime.
+# reims-ctl locates VMs under XDG_DATA_HOME and its registry under
+# XDG_CONFIG_HOME; LSM keeps both inside $ROOT. Set them explicitly so a
+# stale daemon environment cannot point at another LSM root.
 XDG_DATA_HOME="$ROOT/runtime"
 XDG_CACHE_HOME="$ROOT/cache"
-export XDG_DATA_HOME XDG_CACHE_HOME
+XDG_CONFIG_HOME="$ROOT/xdg-config"
+export XDG_DATA_HOME XDG_CACHE_HOME XDG_CONFIG_HOME
+
+# Register this VM folder if the registry is missing it (for example after
+# importing/copying a VM folder by hand). The daemon/CLI repair stale
+# same-name entries before invoking this script; this keeps standalone
+# use working for the common missing-entry case.
+register_vm() {
+  vm_dir="$ROOT/runtime/reims-ctl/vms/$VM"
+  [ -f "$vm_dir/vm.toml" ] || return 0
+  registry="$XDG_CONFIG_HOME/reims-ctl/vms.toml"
+  mkdir -p "$(dirname "$registry")"
+  touch "$registry"
+  grep -Fq "\"$vm_dir\"" "$registry" && return 0
+  {
+    printf '[[vm]]\n'
+    printf 'name = "%s"\n' "$VM"
+    printf 'dir = "%s"\n' "$vm_dir"
+  } >> "$registry"
+}
+register_vm
 require_reims() {
   [ -n "$REIMS" ] && [ -x "$REIMS" ] && return 0
   echo "reims-ctl runtime component is missing in $ROOT (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again." >&2

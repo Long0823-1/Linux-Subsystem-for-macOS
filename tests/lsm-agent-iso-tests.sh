@@ -45,6 +45,15 @@ cat > "$TMP/bin/reims-ctl" <<'EOF'
 #!/bin/sh
 state=${FAKE_REIMS_STATE:?}
 log=${FAKE_REIMS_LOG:?}
+[ "$XDG_CONFIG_HOME" = "$LSM_ROOT/xdg-config" ] || {
+  echo "reims-ctl: no VM named $2 (wrong XDG_CONFIG_HOME: $XDG_CONFIG_HOME)" >&2
+  exit 1
+}
+grep -Fq "\"$LSM_ROOT/runtime/reims-ctl/vms/$2\"" \
+  "$XDG_CONFIG_HOME/reims-ctl/vms.toml" || {
+  echo "reims-ctl: no VM named $2 (not registered)" >&2
+  exit 1
+}
 case "$1" in
   show)
     echo "name: $2"
@@ -71,6 +80,7 @@ export PATH="$TMP/bin:$PATH"
 export LSM_ROOT="$TMP/root" LSM_VM_NAME=testvm
 export LSM_AGENT_SHARE="$SHARE" LSM_REIMS_CTL="$TMP/bin/reims-ctl"
 export FAKE_REIMS_STATE="$TMP/reims.state" FAKE_REIMS_LOG="$TMP/reims.log"
+export XDG_CONFIG_HOME="$TMP/stale-config"
 export FAKE_VM_TOML="$TMP/root/runtime/reims-ctl/vms/testvm/vm.toml"
 mkdir -p "$(dirname "$FAKE_VM_TOML")"
 printf 'installer = "/images/original-installer.img"\n' > "$FAKE_VM_TOML"

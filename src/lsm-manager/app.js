@@ -549,8 +549,15 @@ function syncVmSipForm() {
   $("vm-sip-desc").textContent = VM_SIP_DESCRIPTIONS[profile] || "";
   const boot = $("vm-sip-boot-args").value.trim();
   const currentBoot = (vmSettingsState?.sip?.boot_args || "").trim();
-  $("vm-sip-boot-confirm-row").hidden = !boot || boot === currentBoot;
-  if (!boot) $("vm-sip-boot-confirmed").checked = false;
+  const changed = boot !== currentBoot;
+  $("vm-sip-boot-confirm-row").hidden = !changed;
+  if (!changed) $("vm-sip-boot-confirmed").checked = false;
+  if (changed) {
+    $("vm-sip-boot-confirm-text").textContent =
+      `Boot arguments will change from ${currentBoot ? `"${currentBoot}"` : "(empty)"} ` +
+      `to ${boot ? `"${boot}"` : "(empty)"}. ` +
+      "I understand this can change macOS security behaviour and want it applied.";
+  }
 }
 function renderVmSip(r) {
   const sip = r.sip || {};
@@ -839,8 +846,8 @@ $("vm-sip-apply").onclick = async () => {
   const bootArgs = $("vm-sip-boot-args").value.trim();
   const currentBoot = (vmSettingsState.sip?.boot_args || "").trim();
   const bootChanged = bootArgs !== currentBoot;
-  if (bootArgs && bootChanged && !$("vm-sip-boot-confirmed").checked) {
-    toast("Tick the boot-arguments confirmation box, or restore the current value.", "bad");
+  if (bootChanged && !$("vm-sip-boot-confirmed").checked) {
+    toast(`Boot arguments would change from ${currentBoot ? `"${currentBoot}"` : "(empty)"} to ${bootArgs ? `"${bootArgs}"` : "(empty)"}. Tick the confirmation box below the field, or restore the current value.`, "bad");
     $("vm-sip-boot-confirmed").focus();
     return;
   }
@@ -852,7 +859,7 @@ $("vm-sip-apply").onclick = async () => {
     (temporary
       ? "Temporary only: the original csr-active-config and boot-args are restored automatically after the next boot ends.\n"
       : "This will be kept permanently until you change it here.\n") +
-    (bootChanged ? `Boot arguments will become: ${bootArgs || "(empty)"}\n` : "") +
+    (bootChanged ? `Boot arguments will change from ${currentBoot ? `"${currentBoot}"` : "(empty)"} to ${bootArgs ? `"${bootArgs}"` : "(empty)"}.\n` : "") +
     (vmSettingsState.running
       ? "The VM is running, so this is queued for the next start.\n"
       : "It applies at the next VM start.\n") +
@@ -864,8 +871,8 @@ $("vm-sip-apply").onclick = async () => {
       method: "POST",
       body: JSON.stringify({
         csr_profile: profile, csr_custom: custom, csr_temporary: temporary,
-        boot_args: bootArgs, boot_args_set: true,
-        boot_args_confirmed: !!bootArgs && $("vm-sip-boot-confirmed").checked,
+        boot_args: bootArgs, boot_args_set: bootChanged,
+        boot_args_confirmed: bootChanged && $("vm-sip-boot-confirmed").checked,
         apply_when: "next_start",
       }),
     });

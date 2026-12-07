@@ -598,8 +598,21 @@ int main(){
      fs::create_symlink(root/"does-not-exist",broken_root/"cache/cargo/bin/reims-ctl",ec);
      CHECK(!missing_reims_runtime_assets(broken_root.string()).empty());
      RuntimeAssetsStatus status;
+     // Stale same-name registry entry (VM moved/re-imported) is repaired.
+     fs::create_directories(broken_root/"runtime/reims-ctl/vms/Tahoe");
+     {std::ofstream(broken_root/"runtime/reims-ctl/vms/Tahoe/vm.toml")<<"name = \"Tahoe\"\n";}
+     fs::create_directories(broken_root/"xdg-config/reims-ctl");
+     {std::ofstream reg(broken_root/"xdg-config/reims-ctl/vms.toml");
+      reg<<"[[vm]]\nname = \"Tahoe\"\ndir = \"/old/root/runtime/reims-ctl/vms/Tahoe\"\n"
+         <<"[[vm]]\nname = \"elsewhere\"\ndir = \"/other/root/runtime/reims-ctl/vms/elsewhere\"\n";}
      CHECK(ensure_reims_runtime_assets(broken_root.string(),src_root.string(),nullptr,status,e));
      CHECK(status.ready);CHECK(status.source_root==src_root.string());
+     {std::ifstream reg(broken_root/"xdg-config/reims-ctl/vms.toml");
+      std::string text((std::istreambuf_iterator<char>(reg)),
+                       std::istreambuf_iterator<char>());
+      CHECK(text.find("/old/root")==std::string::npos);
+      CHECK(text.find((broken_root/"runtime/reims-ctl/vms/Tahoe").string())!=std::string::npos);
+      CHECK(text.find("/other/root/runtime/reims-ctl/vms/elsewhere")!=std::string::npos);}
      CHECK(missing_reims_runtime_assets(broken_root.string()).empty());
      CHECK(fs::exists(broken_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"));
    }
@@ -785,9 +798,11 @@ int main(){
      "{\"csr_profile\":\"sip\"} trailing"}){
      CsrOptions b;CHECK(!parse_csr_options_json(bad,b,e));CHECK(!e.empty());
    }
-   // boot-args need explicit confirmation and reject control characters.
-   CHECK(!parse_csr_options_json("{\"boot_args\":\"-v\"}",o,e));
-   CHECK(e.find("confirmation")!=std::string::npos);
+   // Parsing records boot-args without demanding confirmation: whether
+   // confirmation is required depends on the value already in OpenCore
+   // and is enforced when applying. Control characters are rejected.
+   CHECK(parse_csr_options_json("{\"boot_args\":\"-v\"}",o,e));
+   CHECK(o.boot_args=="-v"&&!o.boot_args_confirmed);
    CHECK(parse_csr_options_json(
      "{\"boot_args\":\"-v keepsyms=1\",\"boot_args_confirmed\":true}",o,e));
    CHECK(o.boot_args=="-v keepsyms=1"&&o.boot_args_confirmed);

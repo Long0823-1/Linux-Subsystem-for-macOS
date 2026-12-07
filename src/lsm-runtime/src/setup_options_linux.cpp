@@ -493,11 +493,9 @@ bool parse_csr_options_json(const std::string& body, CsrOptions& out,
     }
     options.boot_args_confirmed = v->boolean;
   }
-  if (!options.boot_args.empty() && !options.boot_args_confirmed) {
-    error = "boot_args requires explicit confirmation "
-            "(boot_args_confirmed=true)";
-    return false;
-  }
+  // Confirmation is enforced when applying, where the current value is
+  // known: re-applying the boot-args already in OpenCore is not a change
+  // and must not demand confirmation.
   out = options;
   error.clear();
   return true;
@@ -841,7 +839,15 @@ bool register_reims_vms(const fs::path& dest) {
     existing.assign(std::istreambuf_iterator<char>(f),
                     std::istreambuf_iterator<char>());
   }
-  std::string additions;
+  auto esc = [](const std::string& s) {
+    std::string o;
+    for (char c : s) {
+      if (c == '"' || c == '\\') o += '\\';
+      o += c;
+    }
+    return o;
+  };
+  std::map<std::string, std::string> discovered;
   for (auto& e : fs::directory_iterator(vms, ec)) {
     if (!e.is_directory(ec) ||
         !fs::is_regular_file(e.path() / "vm.toml", ec))
@@ -876,23 +882,84 @@ bool register_reims_vms(const fs::path& dest) {
     }
     std::string name = e.path().filename().string();
     fs::path dir = fs::weakly_canonical(fs::absolute(e.path(), ec), ec);
-    if (existing.find("\"" + dir.string() + "\"") != std::string::npos)
-      continue;
-    auto esc = [](const std::string& s) {
-      std::string o;
-      for (char c : s) {
-        if (c == '"' || c == '\\') o += '\\';
-        o += c;
-      }
-      return o;
-    };
-    additions += "[[vm]]\nname = \"" + esc(name) + "\"\ndir = \"" +
-                 esc(dir.string()) + "\"\n";
+    discovered[name] = dir.string();
   }
-  if (additions.empty()) return true;
+
+  // Drop stale [[vm]] entries: a same-name entry pointing elsewhere (the
+  // VM was moved/re-imported) makes reims-ctl report "no VM named ..."
+  // or open the wrong folder, and entries for vanished folders under
+  // this root are dead weight. Entries for other roots are preserved.
+  auto quoted_value = [](const std::string& block, const std::string& key) {
+    std::istringstream lines(block);
+    std::string line;
+    while (std::getline(lines, line)) {
+      size_t a = line.find_first_not_of(" \t");
+      if (a == std::string::npos) continue;
+      std::string t = line.substr(a);
+      if (t.rfind(key, 0) != 0) continue;
+      size_t q1 = t.find('"');
+      size_t q2 = q1 == std::string::npos ? q1 : t.find('"', q1 + 1);
+      if (q1 != std::string::npos && q2 != std::string::npos)
+        return t.substr(q1 + 1, q2 - q1 - 1);
+    }
+    return std::string();
+  };
+  std::string kept;
+  std::set<std::string> registered;
+  {
+    std::istringstream lines(existing);
+    std::string line, block;
+    bool in_vm = false;
+    auto flush = [&]() {
+      if (block.empty()) return;
+      if (!in_vm) {
+        kept += block;
+        block.clear();
+        return;
+      }
+      std::string name = quoted_value(block, "name");
+      std::string dir = quoted_value(block, "dir");
+      auto found = discovered.find(name);
+      bool stale = false;
+      if (found != discovered.end() && dir != found->second) stale = true;
+      std::string vms_prefix =
+          fs::weakly_canonical(fs::absolute(vms, ec), ec).string() + "/";
+      if (dir.rfind(vms_prefix, 0) == 0 &&
+          (found == discovered.end() || dir != found->second))
+        stale = true;
+      if (!stale) {
+        kept += block;
+        if (found != discovered.end() && dir == found->second)
+          registered.insert(name);
+      }
+      block.clear();
+    };
+    while (std::getline(lines, line)) {
+      std::string t = line;
+      size_t a = t.find_first_not_of(" \t");
+      if (a != std::string::npos) t = t.substr(a);
+      if (t == "[[vm]]") {
+        flush();
+        in_vm = true;
+      } else if (!t.empty() && t.front() == '[') {
+        flush();
+        in_vm = false;
+      }
+      block += line + "\n";
+    }
+    flush();
+  }
+  std::string additions;
+  for (auto& [name, dir] : discovered) {
+    if (registered.count(name)) continue;
+    additions += "[[vm]]\nname = \"" + esc(name) + "\"\ndir = \"" +
+                 esc(dir) + "\"\n";
+  }
+  if (additions.empty() && kept == existing) return true;
   fs::create_directories(registry.parent_path(), ec);
-  std::ofstream f(registry, std::ios::app);
-  if (!existing.empty() && existing.back() != '\n') f << "\n";
+  std::ofstream f(registry, std::ios::trunc);
+  f << kept;
+  if (!kept.empty() && kept.back() != '\n') f << "\n";
   f << additions;
   return static_cast<bool>(f);
 }
@@ -1453,16 +1520,28 @@ void seed_originals(const std::string& root, const std::string& vm_name,
 }
 }  // namespace
 
+namespace {
+std::string boot_args_display(const std::string& value) {
+  return value.empty() ? "(empty)" : "\"" + value + "\"";
+}
+bool boot_args_change_confirmed(const CsrOptions& options,
+                                const std::string& current,
+                                const std::string& target,
+                                std::string& error) {
+  if (current == target || options.boot_args_confirmed) return true;
+  error = "Boot arguments would change from " + boot_args_display(current) +
+          " to " + boot_args_display(target) +
+          ". Tick the boot-arguments confirmation box to apply this change, "
+          "or restore the current value.";
+  return false;
+}
+}  // namespace
+
 bool apply_temporary_csr(const std::string& root, const std::string& vm_name,
                          const std::string& opencore_qcow2,
                          const CsrOptions& options, TemporaryCsrState& state,
                          std::string& error) {
   if (!valid_setup_boot_args(options.boot_args, error)) return false;
-  if (!options.boot_args.empty() && !options.boot_args_confirmed) {
-    error = "boot_args requires explicit confirmation "
-            "(boot_args_confirmed=true)";
-    return false;
-  }
   uint32_t current_csr = 0;
   bool current_present = false;
   std::string current_boot_args;
@@ -1472,6 +1551,9 @@ bool apply_temporary_csr(const std::string& root, const std::string& vm_name,
   const bool set_boot_args = options.boot_args_set || !options.boot_args.empty();
   const std::string target_boot_args =
       set_boot_args ? options.boot_args : current_boot_args;
+  if (!boot_args_change_confirmed(options, current_boot_args,
+                                  target_boot_args, error))
+    return false;
 
   TemporaryCsrState next;
   next.vm_name = vm_name;
@@ -1531,16 +1613,17 @@ bool queue_temporary_csr(const std::string& root, const std::string& vm_name,
                          const CsrOptions& options, TemporaryCsrState& state,
                          std::string& error) {
   if (!valid_setup_boot_args(options.boot_args, error)) return false;
-  if (!options.boot_args.empty() && !options.boot_args_confirmed) {
-    error = "boot_args requires explicit confirmation "
-            "(boot_args_confirmed=true)";
-    return false;
-  }
   uint32_t current_csr = 0;
   bool current_present = false;
   std::string current_boot_args;
   if (!read_current_csr(opencore_qcow2, current_csr, current_present,
                         current_boot_args, error))
+    return false;
+  const bool set_boot_args = options.boot_args_set || !options.boot_args.empty();
+  const std::string target_boot_args =
+      set_boot_args ? options.boot_args : current_boot_args;
+  if (!boot_args_change_confirmed(options, current_boot_args,
+                                  target_boot_args, error))
     return false;
   TemporaryCsrState next;
   next.vm_name = vm_name;
