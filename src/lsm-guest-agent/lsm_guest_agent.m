@@ -29,7 +29,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.0"
+#define LSM_AGENT_VERSION "0.3.1"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -200,22 +200,59 @@ static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
         }
         if (y0 < 0) return YES; // identical frame: nothing to present
     }
-    g_prev_frames[@(wid)] = [NSData dataWithBytes:pixels length:(size_t)stride * h];
+    // Reuse the previous-frame buffer instead of allocating a fresh
+    // multi-MB NSData per frame.
+    NSMutableData *prevBuf = (NSMutableData *)g_prev_frames[@(wid)];
+    if (!prevBuf || prevBuf.length != (size_t)stride * h) {
+        prevBuf = [NSMutableData dataWithLength:(size_t)stride * h];
+        g_prev_frames[@(wid)] = prevBuf;
+    }
+    memcpy(prevBuf.mutableBytes, pixels, (size_t)stride * h);
     g_prev_dims[@(wid)] = @[@(w), @(h)];
     BOOL partial = y0 >= 0 && (uint32_t)(y1 - y0) * 5 < h * 4; // <80% rows
     uint32_t dy = partial ? (uint32_t)y0 : 0;
     uint32_t dh = partial ? (uint32_t)(y1 - y0) : h;
-    NSMutableData *data = [NSMutableData dataWithLength:
-        sizeof(LsmWindowFrameHeader) + (size_t)stride * dh];
-    LsmWindowFrameHeader *fh = (LsmWindowFrameHeader *)data.mutableBytes;
-    fh->window_id = wid; fh->width = w; fh->height = h; fh->stride = stride;
-    fh->pixel_format = partial ? 4 : 0;
-    fh->dirty_x = 0; fh->dirty_y = dy; fh->dirty_w = w; fh->dirty_h = dh;
-    memcpy((uint8_t *)data.mutableBytes + sizeof(LsmWindowFrameHeader),
-           pixels + (size_t)dy * stride, (size_t)stride * dh);
+    const uint8_t *span = pixels + (size_t)dy * stride;
+    size_t spanBytes = (size_t)stride * dh;
+    LsmWindowFrameHeader fh = {0};
+    fh.window_id = wid; fh.width = w; fh.height = h; fh.stride = stride;
+    fh.pixel_format = partial ? 4 : 0;
+    fh.dirty_x = 0; fh.dirty_y = dy; fh.dirty_w = w; fh.dirty_h = dh;
+    // Compress large spans with zlib level 1: scrolling text frames are
+    // mostly flat background and shrink ~5-10x, which is what makes
+    // 30 fps reachable over the slirp user-net link. pixel_format=5 is
+    // zlib(row-span), iosurface_id carries the compressed size. Only
+    // sent when it actually wins; small spans stay raw.
+    static NSMutableData *compBuf = nil;
+    if (spanBytes >= 256 * 1024) {
+        if (!compBuf) compBuf = [NSMutableData data];
+        uLongf bound = compressBound((uLong)spanBytes);
+        if (compBuf.length < bound) [compBuf setLength:bound];
+        uLongf compLen = bound;
+        if (compress2(compBuf.mutableBytes, &compLen, span, (uLong)spanBytes,
+                      1) == Z_OK && compLen < spanBytes * 3 / 4) {
+            fh.pixel_format = 5;
+            fh.iosurface_id = (uint64_t)compLen;
+            g_stat_frames_sent++;
+            g_stat_bytes_sent += sizeof(fh) + compLen;
+            // Header + payload as two sends: no extra full-frame copy.
+            LsmFrameHeader hdr = {.magic = LSM_MAGIC,
+                .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
+                .flags = 0, .seq = g_seq++,
+                .payload_size = (uint32_t)(sizeof(fh) + compLen)};
+            return send_all(fd, &hdr, sizeof(hdr)) &&
+                   send_all(fd, &fh, sizeof(fh)) &&
+                   send_all(fd, compBuf.bytes, compLen);
+        }
+    }
     g_stat_frames_sent++;
-    g_stat_bytes_sent += data.length;
-    return send_frame(fd, 2, 0x0103, data.bytes, (uint32_t)data.length);
+    g_stat_bytes_sent += sizeof(fh) + spanBytes;
+    LsmFrameHeader hdr = {.magic = LSM_MAGIC, .version = LSM_PROTO_VERSION,
+        .channel = 2, .type = 0x0103, .flags = 0, .seq = g_seq++,
+        .payload_size = (uint32_t)(sizeof(fh) + spanBytes)};
+    return send_all(fd, &hdr, sizeof(hdr)) &&
+           send_all(fd, &fh, sizeof(fh)) &&
+           send_all(fd, span, spanBytes);
 }
 
 static void inject_key_event(const LsmInputKeyEvent *ev) {
@@ -233,6 +270,8 @@ static void inject_key_event(const LsmInputKeyEvent *ev) {
 }
 
 static void inject_mouse_button(const LsmInputMouseButtonEvent *ev) {
+    NSLog(@"[lsm-guest-agent] mouse button=%u pressed=%u at %d,%d",
+          ev->button, ev->pressed, ev->x, ev->y);
     CGPoint pt = CGPointMake(ev->x, ev->y);
     CGEventType type = kCGEventLeftMouseDown;
     CGMouseButton btn = kCGMouseButtonLeft;
@@ -477,7 +516,8 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 @property (nonatomic) float density;
 @property (nonatomic) CGSize size;
 @property (nonatomic, strong) SCStream *stream;
-@property (nonatomic, strong) NSData *latestFrame;
+@property (nonatomic) CGRect sourceRect; // display points covered by stream
+@property (nonatomic) CVPixelBufferRef latestBuffer; // retained, no copy
 @property (nonatomic) uint32_t frameW;
 @property (nonatomic) uint32_t frameH;
 @property (nonatomic) BOOL dirty;
@@ -510,24 +550,20 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
     }
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    // Retain the pixel buffer instead of copying the whole display
+    // frame (22 MB at 4K backing) on every callback; the sync loop
+    // crops windows straight out of it under the lock.
     size_t w = CVPixelBufferGetWidth(pb);
     size_t h = CVPixelBufferGetHeight(pb);
-    size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
-    const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
-    if (src && w > 0 && h > 0) {
-        uint32_t stride = (uint32_t)w * 4;
-        NSMutableData *data = [NSMutableData dataWithLength:(size_t)stride * h];
-        uint8_t *dst = (uint8_t *)data.mutableBytes;
-        for (size_t y = 0; y < h; y++)
-            memcpy(dst + y * stride, src + y * srcStride, stride);
-        @synchronized (self) {
-            self.latestFrame = data; self.frameW = (uint32_t)w;
-            self.frameH = (uint32_t)h; self.dirty = YES; self.frameCount++;
-            self.lastCompleteAt = [NSDate date];
-        }
+    if (w == 0 || h == 0) return;
+    CVPixelBufferRetain(pb);
+    @synchronized (self) {
+        if (self.latestBuffer) CVPixelBufferRelease(self.latestBuffer);
+        self.latestBuffer = pb;
+        self.frameW = (uint32_t)w;
+        self.frameH = (uint32_t)h; self.dirty = YES; self.frameCount++;
+        self.lastCompleteAt = [NSDate date];
     }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     NSLog(@"[lsm-guest-agent] display stream stopped error=%@", error);
@@ -537,14 +573,24 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 static LsmWindowStream *g_focus_stream = nil;
 static NSDate *g_stream_last_fail = nil;
 static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
-    (void)wid; (void)rect;
+    (void)wid;
     if (@available(macOS 14.0, *)) {
         // One display stream feeds every window by cropping; per-window
         // streams delivered no frames on this guest, and screenshot
-        // polling costs ~180 ms/frame.
+        // polling costs ~180 ms/frame. The stream covers only the
+        // union of visible windows (sourceRect): streaming the whole
+        // 4K-backed display made WindowServer composite and copy
+        // ~22 MB per frame for a few small windows.
         if (g_focus_stream && fabsf(g_focus_stream.density - density) < 0.01f &&
-            !g_focus_stream.failed)
-            return;
+            !g_focus_stream.failed) {
+            CGRect have = g_focus_stream.sourceRect;
+            BOOL covers = CGRectContainsRect(have, rect);
+            double haveArea = have.size.width * have.size.height;
+            double needArea = MAX(1.0, rect.size.width * rect.size.height);
+            if (covers && haveArea < needArea * 4.0) return;
+            if (!covers && [g_focus_stream.startedAt timeIntervalSinceNow] > -1.0)
+                return; // avoid restart churn while windows move
+        }
         if (g_stream_last_fail && [g_stream_last_fail timeIntervalSinceNow] > -2.0 &&
             (!g_focus_stream || g_focus_stream.failed))
             return; // back off after a dead stream; polling meanwhile
@@ -559,14 +605,21 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
             return;
         SCDisplay *display = content.displays.firstObject;
         if (!display) return;
+        // Pad the union so small window moves do not restart the stream.
+        CGRect src = CGRectInset(rect, -64, -64);
+        src = CGRectIntersection(src,
+            CGRectMake(0, 0, display.width, display.height));
+        if (CGRectIsEmpty(src))
+            src = CGRectMake(0, 0, display.width, display.height);
         LsmWindowStream *ws = [LsmWindowStream new];
-        ws.wid = 0; ws.density = density;
-        ws.size = CGSizeMake(display.width, display.height);
+        ws.wid = 0; ws.density = density; ws.sourceRect = src;
+        ws.size = src.size;
         SCContentFilter *filter = [[SCContentFilter alloc]
             initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-        cfg.width = (size_t)MAX(1, lround(display.width * density));
-        cfg.height = (size_t)MAX(1, lround(display.height * density));
+        cfg.sourceRect = src;
+        cfg.width = (size_t)MAX(1, lround(src.size.width * density));
+        cfg.height = (size_t)MAX(1, lround(src.size.height * density));
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
@@ -748,7 +801,12 @@ static void sync_visible_windows(int fd) {
     }
 
 #if LSM_HAVE_SCK
-    ensure_focus_stream(focusedWid, focusedRect, g_capture_density);
+    CGRect unionRect = focusedRect;
+    for (NSDictionary *job in captureQueue) {
+        CGRect r = [job[@"rect"] rectValue];
+        unionRect = CGRectIsEmpty(unionRect) ? r : CGRectUnion(unionRect, r);
+    }
+    ensure_focus_stream(focusedWid, unionRect, g_capture_density);
     // A stream is usable only while it keeps calling back. The old
     // check (frameCount > 0 once) froze rootless windows on the last
     // streamed frame when the stream went silent after login.
@@ -766,25 +824,29 @@ static void sync_visible_windows(int fd) {
         }
     }
     if (streamLive) {
-        NSData *full = nil; uint32_t fw = 0, fh2 = 0;
+        CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
         float streamDensity = g_focus_stream.density;
+        CGRect streamSrc = g_focus_stream.sourceRect;
         @synchronized (g_focus_stream) {
-            if (g_focus_stream.dirty) {
-                full = g_focus_stream.latestFrame;
+            if (g_focus_stream.dirty && g_focus_stream.latestBuffer) {
+                pb = CVPixelBufferRetain(g_focus_stream.latestBuffer);
                 fw = g_focus_stream.frameW; fh2 = g_focus_stream.frameH;
                 g_focus_stream.dirty = NO;
             }
         }
-        if (full) {
-            // Crop every window from the display frame. Crop math uses
-            // the density the stream was configured with, not the
-            // current request, so a scale change cannot shear frames.
-            const uint8_t *src = full.bytes;
+        if (pb) {
+            // Crop every window from the streamed region. Crop math
+            // uses the density/sourceRect the stream was configured
+            // with, not the current request, so a scale change or
+            // stream restart cannot shear frames.
+            CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
+            size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
             for (NSDictionary *job in captureQueue) {
                 CGRect r = [job[@"rect"] rectValue];
                 float d = streamDensity;
-                int32_t x = (int32_t)lround(r.origin.x * d);
-                int32_t y = (int32_t)lround(r.origin.y * d);
+                int32_t x = (int32_t)lround((r.origin.x - streamSrc.origin.x) * d);
+                int32_t y = (int32_t)lround((r.origin.y - streamSrc.origin.y) * d);
                 uint32_t w = (uint32_t)lround(r.size.width * d);
                 uint32_t h = (uint32_t)lround(r.size.height * d);
                 if (x < 0) { w = (uint32_t)MAX(0, (int32_t)w + x); x = 0; }
@@ -798,10 +860,13 @@ static void sync_visible_windows(int fd) {
                 uint8_t *dst = crop.mutableBytes;
                 for (uint32_t row = 0; row < h; row++)
                     memcpy(dst + (size_t)row * stride,
-                           src + ((size_t)(y + row) * fw + x) * 4, stride);
+                           src + (size_t)(y + row) * srcStride + (size_t)x * 4,
+                           stride);
                 send_window_frame(fd, [job[@"wid"] unsignedLongLongValue],
                                   w, h, dst);
             }
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            CVPixelBufferRelease(pb);
         }
         captureQueue = [NSMutableArray array]; // streamed; no polling
     } else {
@@ -960,10 +1025,12 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                 // InputText: UTF-8 text (host IME commit) as unicode key events.
                 NSString *text = [[NSString alloc] initWithBytes:payload
                     length:hdr.payload_size encoding:NSUTF8StringEncoding];
-                if (text.length) {
+                // CGEventKeyboardSetUnicodeString caps at 64 UniChars;
+                // split long IME commits instead of truncating them.
+                for (NSUInteger off = 0; off < text.length; off += 64) {
                     UniChar buf[64];
-                    NSUInteger n = MIN(text.length, (NSUInteger)64);
-                    [text getCharacters:buf range:NSMakeRange(0, n)];
+                    NSUInteger n = MIN(text.length - off, (NSUInteger)64);
+                    [text getCharacters:buf range:NSMakeRange(off, n)];
                     CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
                     CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
                     if (down && up) {

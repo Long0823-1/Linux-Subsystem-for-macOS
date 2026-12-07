@@ -517,6 +517,7 @@ struct RootlessCompositor::Impl{
  WlProxy *wl_frac_mgr=nullptr,*wl_viewporter=nullptr,*wl_xdg_output_mgr=nullptr;
  WlProxy *wl_ti_mgr=nullptr,*wl_ti=nullptr;
  std::string wl_ti_pending_commit;
+ std::string wl_ti_preedit_text; // non-empty while host IME is composing
  struct WlOutputInfo{MonitorInfo mon;int mode_w=0,mode_h=0;int int_scale=1;
    uint32_t registry_name=0;WlProxy* xdg_output=nullptr;};
  std::unordered_map<WlProxy*,WlOutputInfo> wl_outputs_info;
@@ -608,9 +609,14 @@ struct RootlessCompositor::Impl{
  }
  static void wl_ti_enter(void*,WlProxy*,WlProxy*){}
  static void wl_ti_leave(void* data,WlProxy*,WlProxy*){
-   static_cast<Impl*>(data)->wl_ti_pending_commit.clear();
+   auto* self=static_cast<Impl*>(data);
+   self->wl_ti_pending_commit.clear();self->wl_ti_preedit_text.clear();
  }
- static void wl_ti_preedit(void*,WlProxy*,const char*,int32_t,int32_t){}
+ static void wl_ti_preedit(void* data,WlProxy*,const char* text,int32_t,int32_t){
+   // Track composition state: while preedit is non-empty the host IME
+   // owns the keys, so wl_keyboard_key must not leak romaji to guest.
+   static_cast<Impl*>(data)->wl_ti_preedit_text=text?text:"";
+ }
  static void wl_ti_commit_string(void* data,WlProxy*,const char* text){
    auto* self=static_cast<Impl*>(data);
    self->wl_ti_pending_commit=text?text:"";
@@ -692,8 +698,13 @@ struct RootlessCompositor::Impl{
    for(auto it=self->wl_outputs_info.begin();it!=self->wl_outputs_info.end();++it){
      if(it->second.registry_name!=name)continue;
      WlProxy* out=it->first;
-     if(it->second.xdg_output)self->wl_xdg_to_output.erase(it->second.xdg_output);
+     WlProxy* xo=it->second.xdg_output;
+     if(xo)self->wl_xdg_to_output.erase(xo);
      self->wl_outputs_info.erase(it);
+     // Hot-unplug: destroy the dead proxies so no stale output can be
+     // re-applied to a window after the monitor is gone.
+     if(xo&&self->wl.proxy_destroy)self->wl.proxy_destroy(xo);
+     if(self->wl.proxy_destroy)self->wl.proxy_destroy(out);
      for(auto&kv:self->wins){
        auto&v=kv.second.wl_outputs;
        v.erase(std::remove(v.begin(),v.end(),out),v.end());
@@ -712,7 +723,10 @@ struct RootlessCompositor::Impl{
    if(flags&1){i.mode_w=w;i.mode_h=h;} // current mode = physical pixels
  }
  static void wl_output_done(void* data,WlProxy*,...){
+   // Scale/mode-only changes (hotplug, resolution switch) arrive here
+   // without xdg_output on some compositors: re-apply to windows too.
    auto* self=static_cast<Impl*>(data);self->rebuild_monitor_list_locked();
+   for(auto&kv:self->wins)self->wl_apply_entry_output_locked(kv.second);
  }
  static void wl_output_name(void* data,WlProxy* out,const char* name){
    auto* self=static_cast<Impl*>(data);
@@ -926,6 +940,9 @@ struct RootlessCompositor::Impl{
                              uint32_t key,uint32_t state){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
    if(!self->wl_keyboard_window||!self->cb.on_key)return;
+   // Host IME composing: keys belong to the IME (commit arrives via
+   // text-input). Forwarding them too double-types romaji in guest.
+   if(!self->wl_ti_preedit_text.empty())return;
    auto wi=self->wins.find(self->wl_keyboard_window);
    if(wi!=self->wins.end())self->flush_move_locked(wi->second);
    proto::InputKeyEvent ke{};ke.window_id=self->wl_keyboard_window;
@@ -1792,20 +1809,35 @@ bool RootlessCompositor::inject_input_for_test(uint64_t id,const std::string& ac
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);
  auto it=impl_->wins.find(id);if(it==impl_->wins.end())return false;
  auto& e=it->second;auto& cb=impl_->cb;
+ // x/y are window-local macOS points. Reject out-of-window points
+ // instead of silently clicking another window or the desktop.
+ bool point_action=action=="click"||action=="double-click"||
+   action=="right-click"||action=="right-down"||action=="right-up"||
+   action=="left-down"||action=="left-up"||action=="scroll";
+ if(point_action&&(x<0||y<0||x>=e.desc.bounds.width||y>=e.desc.bounds.height))
+   return false;
  int gx=e.desc.bounds.x+x,gy=e.desc.bounds.y+y;
- auto click=[&](uint8_t button,uint16_t clicks){
+ auto button_event=[&](uint8_t button,uint16_t clicks,uint8_t pressed){
    if(!cb.on_mouse_button)return false;
    proto::InputMouseMoveEvent me{};me.window_id=id;me.x=gx;me.y=gy;
    if(cb.on_mouse_move)cb.on_mouse_move(me);
    proto::InputMouseButtonEvent be{};be.window_id=id;be.x=gx;be.y=gy;
-   be.button=button;be.clicks=clicks;
-   be.pressed=1;cb.on_mouse_button(be);
-   be.pressed=0;cb.on_mouse_button(be);
+   be.button=button;be.clicks=clicks;be.pressed=pressed;
+   cb.on_mouse_button(be);
    return true;
+ };
+ auto click=[&](uint8_t button,uint16_t clicks){
+   // Split down/up actions exist for context menus: AppKit menu
+   // tracking can swallow a zero-interval synthetic right-click.
+   return button_event(button,clicks,1)&&button_event(button,clicks,0);
  };
  if(action=="click")return click(0,1);
  if(action=="double-click")return click(0,2);
  if(action=="right-click")return click(1,1);
+ if(action=="right-down")return button_event(1,1,1);
+ if(action=="right-up")return button_event(1,1,0);
+ if(action=="left-down")return button_event(0,1,1);
+ if(action=="left-up")return button_event(0,1,0);
  if(action=="key"){
    if(!cb.on_key)return false;
    proto::InputKeyEvent ke{};ke.window_id=id;ke.mac_keycode=static_cast<uint32_t>(arg);

@@ -67,6 +67,21 @@ void GuestBridge::io_loop(){
          // Dirty row-span payload (guest diff): compositor copies the
          // span into its retained frame at dirty_y.
          compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),0,fh.dirty_y,fh.width,fh.dirty_h,true);
+       else if(fh.pixel_format==5&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
+               fh.iosurface_id>0&&fh.iosurface_id<=avail){
+         // zlib-compressed dirty row-span (guest agent 0.3.1+).
+         static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
+         using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
+         static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
+         if(uncompress_fn){
+           size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
+           std::vector<uint8_t> raw(span_need);
+           unsigned long raw_len=span_need;
+           if(uncompress_fn(raw.data(),&raw_len,payload.data()+sizeof(fh),
+                            static_cast<unsigned long>(fh.iosurface_id))==0&&raw_len==span_need)
+             compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
+         }
+       }
        else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){
          // zlib-compressed BGRA (guest agent smooth-scroll path)
          static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
