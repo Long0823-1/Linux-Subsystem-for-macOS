@@ -1558,9 +1558,8 @@ void RootlessCompositor::stop(){
  if(!impl_->running.exchange(false)){return;}
  if(impl_->pump.joinable())impl_->pump.join();
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);
- if(impl_->use_wayland()){
-   impl_->wl_stop_locked();
- }else{
+ if(impl_->wl_dpy)impl_->wl_stop_locked();
+ if(impl_->dpy){
    for(auto&kv:impl_->wins){
      if(kv.second.xic&&impl_->x.destroy_ic)impl_->x.destroy_ic(kv.second.xic);
      kv.second.xic=nullptr;
@@ -1627,7 +1626,15 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
  e.app_id=app_id_for(e.identity);
  bool is_new=impl_->use_wayland()?e.wl_surface==nullptr:e.win==0;
  int old_x=e.desc.bounds.x,old_y=e.desc.bounds.y;
+ bool size_changed=e.desc.bounds.width!=desc.bounds.width||
+                   e.desc.bounds.height!=desc.bounds.height;
  e.desc=desc;e.title=title;
+ if(size_changed&&!is_new){
+   // Geometry and frame must apply atomically: drop the old frame so
+   // neither backend stretches it into the new size. The next guest
+   // capture (urgent for focused/transient) repaints at the new size.
+   e.pixels.clear();e.pw=0;e.ph=0;e.stride=0;
+ }
  double zoom=impl_->entry_zoom(e)*impl_->scale.load();
  int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
  if(impl_->use_wayland()){
@@ -1752,6 +1759,15 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);auto it=impl_->wins.find(id);
  if(it==impl_->wins.end())return false; // descriptor first; see above
  auto&e=it->second;
+ // Atomic geometry: a frame captured for the previous size/density must
+ // never be stretched into the new descriptor geometry (resize and
+ // monitor-scale switches raced and produced giant stretched windows).
+ if(e.desc.bounds.width>0&&e.desc.bounds.height>0){
+   double dx=static_cast<double>(w)/e.desc.bounds.width;
+   double dy=static_cast<double>(h)/e.desc.bounds.height;
+   if(dx<0.4||dx>2.6||dy<0.4||dy>2.6||std::abs(dx-dy)>0.04*std::max(dx,dy))
+     return false; // stale-geometry frame; next capture matches
+ }
  if(e.pw!=w||e.ph!=h||e.stride!=stride){e.pw=w;e.ph=h;e.stride=stride;e.pixels.assign(static_cast<size_t>(stride)*h,0);}
  uint32_t x0=std::min(dx,w),y0=std::min(dy,h);uint32_t cw=dw?std::min(dw,w-x0):w-x0;uint32_t ch=dh?std::min(dh,h-y0):h-y0;
  if(dirty_payload){
