@@ -991,7 +991,23 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     ok=guest_shell(cmd)&&
        wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},300)==Verdict::Green;
   }
-  if(ok){guest_shell("sync; sync");sleep_s(8);
+  if(!ok){
+    // Keep the Recovery Terminal output for diagnosis: the tail of the
+    // repair log is on screen when the verdict is red.
+    std::vector<uint8_t> px;int w=0,h=0;
+    if(screen_dump(px,w,h)){
+      std::error_code ec2;fs::create_directories(fs::path(root_)/"logs",ec2);
+      std::ofstream ppm(fs::path(root_)/"logs"/"repair-failure.ppm",std::ios::binary);
+      ppm<<"P6\n"<<w<<" "<<h<<"\n255\n";
+      ppm.write(reinterpret_cast<const char*>(px.data()),
+                static_cast<std::streamsize>(px.size()));
+      log("repair failure screen saved to logs/repair-failure.ppm");
+    }
+  }
+  if(vm_running()){
+    // Graceful QMP quit (not force stop) so the writable payload volume
+    // flushes the result/log files back to the host directory.
+    guest_shell("sync; sync");sleep_s(5);
     core::QmpUnixClient q(vm_dir_+"/qmp.sock");std::string r;
     q.execute("{\"execute\":\"stop\"}",r,30000);
     q.execute("{\"execute\":\"quit\"}",r,30000);
