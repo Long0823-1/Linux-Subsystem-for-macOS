@@ -265,10 +265,6 @@ ProvPlan Provisioner::plan() const {
 }
 
 bool Provisioner::ensure_runtime(std::string& err) const {
- if(missing_reims_runtime_assets(root_).empty()){
-   const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
-   return true;
- }
  std::string preferred;
  {
    std::ifstream f(fs::path(vm_dir_)/"lsm-vm.json");
