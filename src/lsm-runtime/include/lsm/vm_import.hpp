@@ -5,6 +5,7 @@
 // under a chosen name. Absolute paths inside vm.toml (system disk,
 // installer) are followed during inspection and rewritten to the copy.
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -52,12 +53,37 @@ struct VmImportOptions {
   int memory_mib = 0;        // 0 = keep
   int ssh_port = 0;          // 0 = keep; callers pass the current port
   std::string display_mode;  // "" = keep
+  std::function<void(const std::string&)> progress;
 };
 
 struct VmImportResult {
   VmImportCandidate source;
   std::string dest_dir;
   std::string note;
+};
+
+struct VmExportOptions {
+  bool include_runtime = true;
+};
+
+struct VmExportInfo {
+  std::string name;
+  std::string source_dir;
+  std::string dest_parent;
+  std::string dest_dir;  // <dest_parent>/<name>.lsm-vm
+  uint64_t required_bytes = 0;
+  uint64_t free_bytes = 0;
+  bool include_runtime = true;
+  bool running = false;
+  std::vector<std::string> warnings;
+  std::string error;
+};
+
+struct VmExportResult {
+  std::string name;
+  std::string dest_dir;
+  uint64_t copied_bytes = 0;
+  std::vector<std::string> warnings;
 };
 
 // Copy candidate into <dest_root>/runtime/reims-ctl/vms/<dest_name>.
@@ -94,10 +120,23 @@ bool vm_delete(const std::string& root, const std::string& name,
                const std::string& confirm_name, VmDeleteInfo& out,
                std::string& error);
 
+// Export one stopped VM as a portable LSM root folder
+// (<dest_parent>/<name>.lsm-vm) that the LSM VM-folder import accepts.
+// The disk is copied as-is, never converted; the source is not modified.
+bool vm_export_inspect(const std::string& root, const std::string& name,
+                       const std::string& dest_parent, bool include_runtime,
+                       VmExportInfo& out, std::string& error);
+bool vm_export_copy(const std::string& root, const std::string& name,
+                    const std::string& dest_parent,
+                    const VmExportOptions& options,
+                    const std::function<void(const std::string&)>& progress,
+                    VmExportResult& out, std::string& error);
+
 // Write lsm-vm.json metadata into a VM folder so future LSM versions
 // (and the import inspect above) can recognise it without guessing.
 // Existing vm.toml-based folders keep working unchanged.
 bool vm_write_metadata(const std::string& vm_dir, const std::string& origin,
-                       std::string& error);
+                       std::string& error,
+                       const std::string& source_root = "");
 
 }  // namespace lsm::runtime

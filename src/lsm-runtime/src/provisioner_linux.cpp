@@ -263,12 +263,56 @@ ProvPlan Provisioner::plan() const {
  p.disk_needed_bytes=140ull*1024*1024*1024;
  return p;
 }
+
+bool Provisioner::ensure_runtime(std::string& err) const {
+ if(missing_reims_runtime_assets(root_).empty()){
+   const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
+   return true;
+ }
+ std::string preferred;
+ {
+   std::ifstream f(fs::path(vm_dir_)/"lsm-vm.json");
+   std::string text((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+   const std::string key="\"source_root\":\"";
+   auto i=text.find(key);
+   if(i!=std::string::npos){
+     i+=key.size();auto j=text.find('"',i);
+     if(j!=std::string::npos)preferred=text.substr(i,j-i);
+   }
+ }
+ {
+   std::lock_guard<std::mutex> lk(mu_);
+   snap_.runtime_repairing=true;
+   snap_.runtime_repair_error.clear();
+   snap_.runtime_repair_detail="Repairing missing LSM runtime components…";
+ }
+ RuntimeAssetsStatus status;
+ bool ok=ensure_reims_runtime_assets(root_,preferred,
+   [this](const std::string& line){
+     std::lock_guard<std::mutex> lk(mu_);
+     snap_.runtime_repair_detail=line;
+   },status,err);
+ {
+   std::lock_guard<std::mutex> lk(mu_);
+   snap_.runtime_repairing=false;
+   snap_.runtime_repair_detail=status.detail;
+   snap_.runtime_repair_error=ok?"":err;
+ }
+ if(ok)const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
+ log(std::string("runtime repair ")+(ok?"ok: ":"failed: ")+(ok?status.detail:err));
+ return ok;
+}
 int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* out) const {
  // Runtime assets may be linked in after lsmd started (storage switch or
  // VM import from another LSM root); rediscover instead of failing with
  // an empty reason until the daemon is restarted.
- if(reims_ctl_.empty()||!executable(fs::path(reims_ctl_)))
-   const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
+ {
+   std::string repair_error;
+   if(!ensure_runtime(repair_error)){
+     if(out)*out=repair_error;
+     return 127;
+   }
+ }
  if(reims_ctl_.empty()){
    std::string why="reims-ctl runtime component is missing in "+root_+
      " (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). "+

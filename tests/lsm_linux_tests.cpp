@@ -450,9 +450,15 @@ int main(){
    fs::create_directories(src_root/"cache/cargo/bin");
    fs::create_directories(src_root/"runtime/reims-ctl/qemu/current/bin");
    fs::create_directories(src_root/"runtime/reims-ctl/prebuilt");
+   fs::create_directories(src_root/"runtime/reims-ctl/ambrosia");
    {std::ofstream(src_root/"cache/cargo/bin/reims-ctl")<<"reims";}
+   {std::ofstream(src_root/"cache/cargo/bin/reims-util")<<"util";}
    {std::ofstream(src_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64")<<"qemu";}
    {std::ofstream(src_root/"runtime/reims-ctl/prebuilt/ReimsGraphics.rom")<<"rom";}
+   {std::ofstream(src_root/"runtime/reims-ctl/ambrosia/ambrosia-0.1.3.bin")<<"amb";}
+   {std::ofstream(src_root/"runtime/reims-ctl/install.toml")<<"x";}
+   fs::permissions(src_root/"cache/cargo/bin/reims-ctl",fs::perms::owner_all);
+   fs::permissions(src_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64",fs::perms::owner_all);
    uint64_t ext_size=fs::file_size(ext_disk);
    std::vector<VmImportCandidate> cands;
    CHECK(vm_import_inspect(src_root.string(),cands,e));
@@ -476,6 +482,9 @@ int main(){
    CHECK(fs::exists(dest/"disk.qcow2"));CHECK(fs::exists(dest/"opencore.qcow2"));
    CHECK(fs::exists(dest/"OVMF_CODE.fd"));CHECK(fs::exists(dest/"OVMF_VARS.fd"));
    CHECK(fs::exists(dest/"lsm-vm.json"));
+   {std::ifstream f(dest/"lsm-vm.json");std::string meta((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+    CHECK(meta.find(src_root.string())!=std::string::npos);}
+   CHECK(missing_reims_runtime_assets(dest_root.string()).empty());
    // Importing from an LSM root carries the runtime assets over, so the
    // imported VM can actually start in the destination root.
    CHECK(fs::is_symlink(dest_root/"cache/cargo/bin/reims-ctl"));
@@ -551,6 +560,48 @@ int main(){
    fs::create_directories(root/"empty-dir");
    CHECK(!vm_import_inspect((root/"empty-dir").string(),none,e));
 
+   // Export beta with runtime, then import the export back.
+   {
+     fs::path export_parent=root/"exports";fs::create_directories(export_parent);
+     VmExportInfo einfo;
+     CHECK(vm_export_inspect(src_root.string(),"beta",export_parent.string(),true,einfo,e));
+     CHECK(einfo.required_bytes>0);CHECK(einfo.free_bytes>=einfo.required_bytes);
+     CHECK(einfo.dest_dir==(export_parent/"beta.lsm-vm").string());
+     VmExportOptions eopt;VmExportResult eres;
+     CHECK(vm_export_copy(src_root.string(),"beta",export_parent.string(),eopt,nullptr,eres,e));
+     CHECK(fs::exists(export_parent/"beta.lsm-vm/runtime/reims-ctl/vms/beta/disk.qcow2"));
+     CHECK(fs::exists(export_parent/"beta.lsm-vm/cache/cargo/bin/reims-ctl"));
+     CHECK(!fs::is_symlink(export_parent/"beta.lsm-vm/cache/cargo/bin/reims-ctl"));
+     CHECK(missing_reims_runtime_assets((export_parent/"beta.lsm-vm").string()).empty());
+     // Existing destination refused, source untouched.
+     CHECK(!vm_export_copy(src_root.string(),"beta",export_parent.string(),eopt,nullptr,eres,e));
+     CHECK(fs::exists(src_root/"runtime/reims-ctl/vms/beta/disk.qcow2"));
+     std::vector<VmImportCandidate> ecands;
+     CHECK(vm_import_inspect((export_parent/"beta.lsm-vm").string(),ecands,e));
+     CHECK(ecands.size()==1);CHECK(ecands[0].error.empty());
+     fs::path reimport_root=root/"reimport-lsm";
+     VmImportOptions ropt;ropt.dest_name="beta-back";
+     VmImportResult rres;
+     CHECK(vm_import_copy(ecands[0],reimport_root.string(),ropt,rres,e));
+     CHECK(fs::exists(reimport_root/"runtime/reims-ctl/vms/beta-back/disk.qcow2"));
+     CHECK(missing_reims_runtime_assets(reimport_root.string()).empty());
+   }
+   // Broken import destination auto-repair: dangling links and partial
+   // directories are completed from another LSM root.
+   {
+     fs::path broken_root=root/"broken-dest";
+     fs::create_directories(broken_root/"cache/cargo/bin");
+     fs::create_directories(broken_root/"runtime/reims-ctl/qemu");
+     fs::create_directories(broken_root/"runtime/reims-ctl/prebuilt");
+     std::error_code ec;
+     fs::create_symlink(root/"does-not-exist",broken_root/"cache/cargo/bin/reims-ctl",ec);
+     CHECK(!missing_reims_runtime_assets(broken_root.string()).empty());
+     RuntimeAssetsStatus status;
+     CHECK(ensure_reims_runtime_assets(broken_root.string(),src_root.string(),nullptr,status,e));
+     CHECK(status.ready);CHECK(status.source_root==src_root.string());
+     CHECK(missing_reims_runtime_assets(broken_root.string()).empty());
+     CHECK(fs::exists(broken_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"));
+   }
    // VM deletion: exact confirmation, only the target folder, symlink
    // targets / external disks / other VMs / shared runtime preserved.
    {

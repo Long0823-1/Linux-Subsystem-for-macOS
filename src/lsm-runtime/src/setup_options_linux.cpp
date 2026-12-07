@@ -4,6 +4,7 @@
 
 #include "lsm/smbios.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
@@ -13,8 +14,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -639,7 +642,11 @@ bool carry_reims_runtime_assets(const std::string& source_root,
     fs::path from = source / rel;
     fs::path to = dest / rel;
     if (!fs::exists(fs::symlink_status(from, ec))) continue;
-    if (fs::exists(fs::symlink_status(to, ec))) continue;
+    if (fs::exists(fs::symlink_status(to, ec))) {
+      // A dangling link is a broken import, not user data: replace it.
+      if (fs::is_symlink(to, ec) && !fs::exists(to, ec)) fs::remove(to, ec);
+      else continue;
+    }
     // Link to the canonical target so a source asset that is itself a
     // symlink does not become a dangling link if the source root moves.
     fs::path target = fs::weakly_canonical(fs::absolute(from, ec), ec);
@@ -656,6 +663,266 @@ bool carry_reims_runtime_assets(const std::string& source_root,
     }
   }
   return true;
+}
+
+namespace {
+bool executable_file(const fs::path& p) {
+  std::error_code ec;
+  return fs::is_regular_file(p, ec) && ::access(p.c_str(), X_OK) == 0;
+}
+bool has_prebuilt_rom(const fs::path& root) {
+  std::error_code ec;
+  fs::path dir = root / "runtime/reims-ctl/prebuilt";
+  for (auto& e : fs::directory_iterator(dir, ec)) {
+    std::string n = e.path().filename().string();
+    if (e.is_regular_file(ec) && n.size() > 4 &&
+        n.compare(n.size() - 4, 4, ".rom") == 0)
+      return true;
+  }
+  return false;
+}
+fs::path expanded_path(const std::string& path) {
+  std::string expanded, ignored;
+  if (!expand_home(path, expanded, ignored)) expanded = path;
+  return fs::path(expanded).lexically_normal();
+}
+void add_candidate(std::vector<fs::path>& out, std::set<std::string>& seen,
+                   const fs::path& p) {
+  if (p.empty()) return;
+  std::error_code ec;
+  fs::path n = fs::weakly_canonical(p, ec);
+  if (seen.insert(n.string()).second) out.push_back(n);
+}
+void add_child_candidates(std::vector<fs::path>& out,
+                          std::set<std::string>& seen, const fs::path& base) {
+  std::error_code ec;
+  for (auto& e : fs::directory_iterator(base, ec))
+    if (e.is_directory(ec)) add_candidate(out, seen, e.path());
+}
+bool link_missing_child(const fs::path& from, const fs::path& to,
+                        std::string& error) {
+  std::error_code ec;
+  if (!fs::exists(from, ec)) return true;
+  if (fs::exists(fs::symlink_status(to, ec))) {
+    if (fs::is_symlink(to, ec) && !fs::exists(to, ec)) fs::remove(to, ec);
+    else return true;
+  }
+  fs::create_directories(to.parent_path(), ec);
+  fs::path target = fs::weakly_canonical(fs::absolute(from, ec), ec);
+  if (ec) target = from;
+  if (fs::is_directory(target, ec))
+    fs::create_directory_symlink(target, to, ec);
+  else
+    fs::create_symlink(target, to, ec);
+  if (ec) {
+    error = "could not link " + from.string() + " to " + to.string() +
+            ": " + ec.message();
+    return false;
+  }
+  return true;
+}
+bool complete_incomplete_assets(const fs::path& source, const fs::path& dest,
+                                std::string& error) {
+  // Destination qemu/prebuilt/ambrosia may exist as empty or partial
+  // directories from a broken import; fill only the missing children.
+  const fs::path children[] = {
+      fs::path("runtime/reims-ctl/qemu/current"),
+      fs::path("runtime/reims-ctl/ambrosia/ambrosia-0.1.3.bin"),
+  };
+  for (auto& rel : children)
+    if (!link_missing_child(source / rel, dest / rel, error)) return false;
+  std::error_code ec;
+  fs::path prebuilt = source / "runtime/reims-ctl/prebuilt";
+  for (auto& e : fs::directory_iterator(prebuilt, ec)) {
+    if (!link_missing_child(
+            e.path(), dest / "runtime/reims-ctl/prebuilt" / e.path().filename(),
+            error))
+      return false;
+  }
+  return true;
+}
+fs::path exe_dir_path() {
+  char buf[4096]{};
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return fs::current_path();
+  return fs::path(std::string(buf, static_cast<size_t>(n))).parent_path();
+}
+int run_install_reims(const fs::path& script, const fs::path& dest,
+                      const std::function<void(const std::string&)>& progress,
+                      std::string& output_tail) {
+  int pipefd[2];
+  if (::pipe(pipefd) != 0) return 127;
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return 127;
+  }
+  if (pid == 0) {
+    ::setenv("LSM_ROOT", dest.c_str(), 1);
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::dup2(pipefd[1], STDERR_FILENO);
+    int dn = ::open("/dev/null", O_RDONLY);
+    if (dn >= 0) ::dup2(dn, STDIN_FILENO);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    ::execl("/bin/sh", "sh", script.c_str(), static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  ::close(pipefd[1]);
+  std::string pending;
+  char buf[4096];
+  ssize_t n;
+  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+    pending.append(buf, static_cast<size_t>(n));
+    output_tail.append(buf, static_cast<size_t>(n));
+    if (output_tail.size() > 8192)
+      output_tail.erase(0, output_tail.size() - 8192);
+    size_t pos;
+    while ((pos = pending.find('\n')) != std::string::npos) {
+      std::string line = pending.substr(0, pos);
+      pending.erase(0, pos + 1);
+      if (progress && !line.empty()) progress(line);
+    }
+  }
+  ::close(pipefd[0]);
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+std::string join_missing(const std::vector<std::string>& missing) {
+  std::string out;
+  for (size_t i = 0; i < missing.size(); ++i) {
+    if (i) out += ", ";
+    out += missing[i];
+  }
+  return out;
+}
+}  // namespace
+
+std::vector<std::string> missing_reims_runtime_assets(
+    const std::string& root) {
+  fs::path r = expanded_path(root);
+  std::vector<std::string> missing;
+  if (!executable_file(r / "cache/cargo/bin/reims-ctl") &&
+      !executable_file(r / "runtime/reims-ctl/bin/reims-ctl") &&
+      !executable_file(r / "bin/reims-ctl"))
+    missing.push_back("reims-ctl");
+  if (!executable_file(
+          r / "runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"))
+    missing.push_back("QEMU (runtime/reims-ctl/qemu/current)");
+  if (!has_prebuilt_rom(r))
+    missing.push_back("reims prebuilt GPU ROM (runtime/reims-ctl/prebuilt)");
+  std::error_code ec;
+  if (!fs::is_directory(r / "runtime/reims-ctl/ambrosia", ec))
+    missing.push_back("ambrosia (runtime/reims-ctl/ambrosia)");
+  if (!fs::is_regular_file(r / "runtime/reims-ctl/install.toml", ec))
+    missing.push_back("install.toml (runtime/reims-ctl/install.toml)");
+  return missing;
+}
+
+bool ensure_reims_runtime_assets(
+    const std::string& dest_root, const std::string& preferred_source,
+    const std::function<void(const std::string&)>& progress,
+    RuntimeAssetsStatus& status, std::string& error) {
+  status = {};
+  error.clear();
+  fs::path dest = expanded_path(dest_root);
+  status.missing = missing_reims_runtime_assets(dest.string());
+  if (status.missing.empty()) {
+    status.ready = true;
+    status.detail = "reims runtime assets are ready in " + dest.string();
+    return true;
+  }
+  auto report = [&progress](const std::string& line) {
+    if (progress) progress(line);
+  };
+  report("Repairing missing LSM runtime components: " +
+         join_missing(status.missing));
+
+  std::vector<fs::path> candidates;
+  std::set<std::string> seen;
+  if (!preferred_source.empty())
+    add_candidate(candidates, seen, expanded_path(preferred_source));
+  if (const char* env = std::getenv("LSM_RUNTIME_SOURCE_ROOT");
+      env && *env)
+    add_candidate(candidates, seen, expanded_path(env));
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    fs::path h(home);
+    add_candidate(candidates, seen, h / ".local/share/lsm");
+    add_candidate(candidates, seen, h / ".local/share/wsm");
+    add_child_candidates(candidates, seen, h);
+    add_child_candidates(candidates, seen, h / "LSM");
+    add_child_candidates(candidates, seen, h / ".local/share");
+  }
+  for (auto& source : candidates) {
+    if (same_path(source.string(), dest.string())) continue;
+    if (missing_reims_runtime_assets(source.string()).size() >=
+        status.missing.size())
+      continue;
+    report("Carrying reims runtime assets from " + source.string());
+    std::string carry_error;
+    if (!carry_reims_runtime_assets(source.string(), dest.string(),
+                                    carry_error) ||
+        !complete_incomplete_assets(source, dest, carry_error)) {
+      report("Could not carry runtime assets from " + source.string() +
+             ": " + carry_error);
+      continue;
+    }
+    status.missing = missing_reims_runtime_assets(dest.string());
+    if (status.missing.empty()) {
+      status.ready = true;
+      status.source_root = source.string();
+      status.detail = "Repaired LSM runtime components from " +
+                      source.string();
+      report(status.detail);
+      return true;
+    }
+  }
+
+  // Last resort: fetch/build the runtime into this root.
+  std::vector<fs::path> scripts;
+  scripts.push_back(exe_dir_path() / "../share/lsm/install-reims.sh");
+  scripts.push_back(dest / "share/lsm/install-reims.sh");
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    scripts.push_back(fs::path(home) /
+                      ".local/share/lsm/install-reims.sh");
+    scripts.push_back(fs::path(home) /
+                      ".local/share/lsm-src/packaging/linux/install-reims.sh");
+  }
+  scripts.push_back(fs::current_path() / "packaging/linux/install-reims.sh");
+  for (auto& script : scripts) {
+    std::error_code ec;
+    fs::path normalized = fs::weakly_canonical(script, ec);
+    if (!fs::is_regular_file(normalized, ec)) continue;
+    report("Fetching/building missing reims runtime components with " +
+           normalized.string() + " (this can take a while)");
+    std::string tail;
+    int rc = run_install_reims(normalized, dest, progress, tail);
+    status.missing = missing_reims_runtime_assets(dest.string());
+    if (rc == 0 && status.missing.empty()) {
+      status.ready = true;
+      status.detail = "Fetched/built LSM runtime components into " +
+                      dest.string();
+      report(status.detail);
+      return true;
+    }
+    error = "Could not repair missing LSM runtime components (" +
+            join_missing(status.missing) + ") in " + dest.string() +
+            ": install-reims.sh exited with code " + std::to_string(rc) +
+            (tail.empty() ? std::string()
+                          : ". Last output: " + tail) +
+            " Check network/build tools, then try again.";
+    status.detail = error;
+    return false;
+  }
+  error = "Missing LSM runtime components (" +
+          join_missing(status.missing) + ") in " + dest.string() +
+          ", and no other LSM root or install-reims.sh was found to "
+          "repair them from. Re-run the LSM one-line installer, then "
+          "try again.";
+  status.detail = error;
+  return false;
 }
 
 bool prepare_storage_root(const std::string& selected,

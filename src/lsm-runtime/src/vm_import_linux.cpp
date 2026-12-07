@@ -229,11 +229,11 @@ std::string vm_import_candidates_json(const std::vector<VmImportCandidate>&cs){
  }
  o<<"]";return o.str();
 }
-bool vm_write_metadata(const std::string&vm_dir,const std::string&origin,std::string&error){
+bool vm_write_metadata(const std::string&vm_dir,const std::string&origin,std::string&error,const std::string&source_root){
  fs::path dir=vm_dir;auto t=toml(dir/"vm.toml");
  std::ofstream f(dir/"lsm-vm.json",std::ios::trunc);
  f<<"{\"format\":\"lsm-vm\",\"version\":1,\"name\":\""<<esc(get(t,"name",dir.filename().string()))
-  <<"\",\"origin\":\""<<esc(origin)<<"\",\"written_epoch\":"<<(long long)std::time(nullptr)
+  <<"\",\"origin\":\""<<esc(origin)<<"\",\"source_root\":\""<<esc(source_root)<<"\",\"written_epoch\":"<<(long long)std::time(nullptr)
   <<",\"files\":{\"disk\":\""<<esc(fs::path(get(t,"disk","disk.qcow2")).filename().string())<<"\",\"opencore\":\"opencore.qcow2\",\"firmware_code\":\"OVMF_CODE.fd\",\"firmware_vars\":\"OVMF_VARS.fd\",\"config\":\"vm.toml\"}}\n";
  if(!f){error="could not write lsm-vm.json";return false;}return true;
 }
@@ -252,9 +252,12 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  // the source LSM root. Carry them into the destination root (symlinks,
  // existing destination entries win) before copying the VM, otherwise
  // the import would register a VM that cannot start.
- if(!candidate.source_root.empty()&&
-    !carry_reims_runtime_assets(candidate.source_root,dest_root,error))
-   return false;
+ {
+   RuntimeAssetsStatus assets;
+   if(!ensure_reims_runtime_assets(dest_root,candidate.source_root,opt.progress,
+                                   assets,error))
+     return false;
+ }
  if(!disk_check_free_space(vms.string(),candidate.total_bytes+(64ull<<20),error))return false;
  fs::path tmp=vms/("."+opt.dest_name+".importing."+std::to_string(getpid()));
  fs::remove_all(tmp,ec);fs::create_directories(tmp,ec);
@@ -305,7 +308,7 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  if(display=="window"||display=="desktop"){
    std::ofstream f(tmp/"lsm-settings.conf",std::ios::trunc);f<<"display_mode="<<display<<"\n";
  }
- if(!vm_write_metadata(tmp.string(),"vm-import",error))return fail(error);
+ if(!vm_write_metadata(tmp.string(),"vm-import",error,candidate.source_root))return fail(error);
  // Verify the copy before publishing it.
  DiskImageInfo di;std::string e;
  if(!disk_inspect((tmp/disk_name).string(),di,e))return fail("copied disk failed verification: "+e);
@@ -321,6 +324,256 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
           (candidate.agent_iso_mounted?", agent-ISO mount state":"")+
           "). The source VM was not modified.";
  return true;
+}
+
+namespace {
+uint64_t tree_allocated(const fs::path& p, std::set<std::string>& seen) {
+  std::error_code ec;
+  fs::path c = canon(p);
+  if (!seen.insert(c.string()).second) return 0;
+  if (fs::is_regular_file(c, ec)) return allocated_bytes(c);
+  uint64_t total = 0;
+  if (fs::is_directory(c, ec))
+    for (auto& e : fs::directory_iterator(c, ec))
+      total += tree_allocated(e.path(), seen);
+  return total;
+}
+uint64_t runtime_allocated(const fs::path& root) {
+  std::set<std::string> seen;
+  uint64_t total = 0;
+  const fs::path assets[] = {
+      fs::path("runtime/reims-ctl/qemu"),
+      fs::path("runtime/reims-ctl/prebuilt"),
+      fs::path("runtime/reims-ctl/ambrosia"),
+      fs::path("runtime/reims-ctl/install.toml"),
+      fs::path("cache/cargo/bin/reims-ctl"),
+      fs::path("cache/cargo/bin/reims-util"),
+      fs::path("cache/cargo/bin/reims-restore"),
+  };
+  for (auto& rel : assets) total += tree_allocated(root / rel, seen);
+  return total;
+}
+bool copy_tree_deref(const fs::path& src, const fs::path& dst,
+                     std::set<std::string>& seen, std::string& error) {
+  std::error_code ec;
+  fs::path c = canon(src);
+  if (!fs::exists(c, ec)) return true;
+  if (fs::is_regular_file(c, ec)) return copy_one(c, dst, error);
+  if (!fs::is_directory(c, ec)) return true;
+  if (!seen.insert(c.string()).second) return true;
+  fs::create_directories(dst, ec);
+  for (auto& e : fs::directory_iterator(c, ec)) {
+    if (!copy_tree_deref(e.path(), dst / e.path().filename(), seen, error))
+      return false;
+  }
+  return true;
+}
+uint64_t free_bytes_near(fs::path p) {
+  std::error_code ec;
+  while (!p.empty() && !fs::exists(p, ec)) p = p.parent_path();
+  auto sp = fs::space(p.empty() ? fs::path(".") : p, ec);
+  return ec ? 0 : sp.available;
+}
+bool find_export_candidate(const std::string& root, const std::string& name,
+                           VmImportCandidate& found, std::string& error) {
+  std::vector<VmImportCandidate> cands;
+  if (!vm_import_inspect(root, cands, error)) return false;
+  for (auto& c : cands)
+    if (c.name == name || fs::path(c.path).filename().string() == name) {
+      found = c;
+      return true;
+    }
+  error = "VM not found: " + name;
+  return false;
+}
+}  // namespace
+
+bool vm_export_inspect(const std::string& root, const std::string& name,
+                       const std::string& dest_parent, bool include_runtime,
+                       VmExportInfo& out, std::string& error) {
+  out = {};
+  out.name = name;
+  out.include_runtime = include_runtime;
+  error.clear();
+  if (!valid_name(name)) {
+    error = "Invalid VM name: " + name;
+    out.error = error;
+    return false;
+  }
+  VmImportCandidate c;
+  if (!find_export_candidate(root, name, c, error)) {
+    out.error = error;
+    return false;
+  }
+  out.source_dir = c.path;
+  out.running = c.running;
+  out.warnings = c.warnings;
+  if (!c.error.empty()) {
+    error = c.error;
+    out.error = error;
+    return false;
+  }
+  fs::path parent = canon(expand(dest_parent));
+  if (dest_parent.empty()) {
+    error = "Choose a destination folder for the export.";
+    out.error = error;
+    return false;
+  }
+  out.dest_parent = parent.string();
+  out.dest_dir = (parent / (name + ".lsm-vm")).string();
+  std::error_code ec;
+  if (fs::exists(fs::path(out.dest_dir), ec)) {
+    error = "Export destination already exists and was not modified: " +
+            out.dest_dir + ". Choose another folder.";
+    out.error = error;
+    return false;
+  }
+  if (inside(fs::path(out.dest_dir), fs::path(c.path)) ||
+      inside(fs::path(c.path), fs::path(out.dest_dir))) {
+    error = "Export destination overlaps the source VM; choose another folder.";
+    out.error = error;
+    return false;
+  }
+  out.required_bytes = c.total_bytes + (64ull << 20);
+  if (include_runtime) out.required_bytes += runtime_allocated(fs::path(root));
+  out.free_bytes = free_bytes_near(parent);
+  if (out.running)
+    out.warnings.push_back(
+        "VM is running; stop it before exporting so the disk copy is consistent.");
+  if (out.free_bytes < out.required_bytes) {
+    error = "Not enough free space for export: need about " +
+            std::to_string(out.required_bytes) + " bytes, destination has " +
+            std::to_string(out.free_bytes) + " bytes free.";
+    out.error = error;
+    return false;
+  }
+  return true;
+}
+
+bool vm_export_copy(const std::string& root, const std::string& name,
+                    const std::string& dest_parent,
+                    const VmExportOptions& options,
+                    const std::function<void(const std::string&)>& progress,
+                    VmExportResult& out, std::string& error) {
+  out = {};
+  out.name = name;
+  auto report = [&progress](const std::string& line) {
+    if (progress) progress(line);
+  };
+  if (options.include_runtime) {
+    RuntimeAssetsStatus assets;
+    if (!ensure_reims_runtime_assets(root, "", progress, assets, error))
+      return false;
+  }
+  VmExportInfo info;
+  if (!vm_export_inspect(root, name, dest_parent, options.include_runtime,
+                         info, error))
+    return false;
+  if (info.running) {
+    error = "VM '" + name +
+            "' is running; stop it before exporting so the disk copy is "
+            "consistent. The source VM was not modified.";
+    return false;
+  }
+  VmImportCandidate c;
+  if (!find_export_candidate(root, name, c, error)) return false;
+  fs::path parent = info.dest_parent;
+  fs::path dest = info.dest_dir;
+  fs::path tmp = parent / ("." + name + ".exporting." +
+                           std::to_string(getpid()));
+  std::error_code ec;
+  fs::create_directories(parent, ec);
+  fs::remove_all(tmp, ec);
+  fs::path vm_dest = tmp / "runtime/reims-ctl/vms" / name;
+  fs::create_directories(vm_dest, ec);
+  auto fail = [&](const std::string& e) {
+    error = e;
+    std::error_code x;
+    fs::remove_all(tmp, x);
+    return false;
+  };
+  fs::path src = c.path;
+  auto t = toml(src / "vm.toml");
+  auto disk = canon(fs::path(c.disk_path));
+  auto oc = resolve_ref(src, fs::path(root), get(t, "opencore", "opencore.qcow2"));
+  auto code = resolve_ref(src, fs::path(root), get(t, "firmware_code", "OVMF_CODE.fd"));
+  auto vars = resolve_ref(src, fs::path(root), get(t, "firmware_vars", "OVMF_VARS.fd"));
+  auto installer = resolve_ref(src, fs::path(root), get(t, "installer"));
+  report("Copying VM '" + name + "' (disk copied as-is, no conversion)");
+  for (auto& rel : c.files) {
+    fs::path from = src / rel;
+    if (canon(from) == disk || canon(from) == oc || canon(from) == code ||
+        canon(from) == vars)
+      continue;
+    if (!copy_one(from, vm_dest / rel, error)) return fail(error);
+  }
+  if (!copy_one(oc, vm_dest / "opencore.qcow2", error)) return fail(error);
+  if (!copy_one(code, vm_dest / "OVMF_CODE.fd", error)) return fail(error);
+  if (!copy_one(vars, vm_dest / "OVMF_VARS.fd", error)) return fail(error);
+  std::string disk_ext = disk.extension().string();
+  if (disk_ext.empty()) disk_ext = ".qcow2";
+  std::string disk_name = "disk" + disk_ext;
+  report("Copying system disk " + disk_name);
+  if (!copy_one(disk, vm_dest / disk_name, error)) return fail(error);
+  std::string installer_value;
+  if (!installer.empty() && installer.filename() != "lsm-guest-agent.iso" &&
+      fs::is_regular_file(installer, ec)) {
+    std::string fn = "installer" + installer.extension().string();
+    if (!copy_one(installer, vm_dest / fn, error)) return fail(error);
+    installer_value =
+        (dest / "runtime/reims-ctl/vms" / name / fn).string();
+  }
+  std::map<std::string, std::string> set;
+  set["name"] = toml_quote(name);
+  set["disk"] = toml_quote(
+      (dest / "runtime/reims-ctl/vms" / name / disk_name).string());
+  set["disk_format"] =
+      toml_quote(c.disk_format.empty() ? "qcow2" : c.disk_format);
+  set["opencore"] = toml_quote("opencore.qcow2");
+  set["opencore_format"] = toml_quote("qcow2");
+  set["firmware_code"] = toml_quote("OVMF_CODE.fd");
+  set["firmware_vars"] = toml_quote("OVMF_VARS.fd");
+  set["installer"] = toml_quote(installer_value);
+  if (!rewrite_toml(vm_dest / "vm.toml", set, error)) return fail(error);
+  if (!vm_write_metadata(vm_dest.string(), "vm-export", error, root))
+    return fail(error);
+  if (options.include_runtime) {
+    report("Copying reims runtime components into the export");
+    const fs::path assets[] = {
+        fs::path("runtime/reims-ctl/qemu"),
+        fs::path("runtime/reims-ctl/prebuilt"),
+        fs::path("runtime/reims-ctl/ambrosia"),
+        fs::path("runtime/reims-ctl/install.toml"),
+        fs::path("cache/cargo/bin/reims-ctl"),
+        fs::path("cache/cargo/bin/reims-util"),
+        fs::path("cache/cargo/bin/reims-restore"),
+    };
+    for (auto& rel : assets) {
+      std::set<std::string> seen;
+      if (!copy_tree_deref(fs::path(root) / rel, tmp / rel, seen, error))
+        return fail(error);
+    }
+    auto missing = missing_reims_runtime_assets(tmp.string());
+    if (!missing.empty())
+      return fail("Exported runtime is incomplete; missing: " + missing[0]);
+  }
+  DiskImageInfo di;
+  std::string e;
+  if (!disk_inspect((vm_dest / disk_name).string(), di, e))
+    return fail("exported disk failed verification: " + e);
+  if (!disk_inspect((vm_dest / "opencore.qcow2").string(), di, e))
+    return fail("exported OpenCore image failed verification: " + e);
+  if (fs::exists(dest, ec))
+    return fail("Export destination appeared during export and was not "
+                "overwritten: " +
+                dest.string());
+  fs::rename(tmp, dest, ec);
+  if (ec) return fail("could not publish export: " + ec.message());
+  out.dest_dir = dest.string();
+  out.copied_bytes = info.required_bytes;
+  out.warnings = info.warnings;
+  report("Export complete: " + dest.string());
+  return true;
 }
 
 bool vm_delete_inspect(const std::string&root,const std::string&name,

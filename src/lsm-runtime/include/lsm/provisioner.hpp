@@ -45,6 +45,9 @@ struct ProvSnapshot {
     int64_t started_epoch = 0;
     int64_t stage_started_epoch = 0;
     bool resumable = false;
+    bool runtime_repairing = false;
+    std::string runtime_repair_detail;
+    std::string runtime_repair_error;
 };
 
 struct ProvPlan {
@@ -88,6 +91,9 @@ public:
     // LSM runtime layout as XDG_DATA_HOME/XDG_CACHE_HOME, capturing output.
     int reims(const std::string& args, std::string* out = nullptr) const;
     int reims_argv(const std::vector<std::string>& args, std::string* out = nullptr) const;
+    // Repair missing reims/QEMU/prebuilt components in this root before a
+    // VM operation. Progress is visible through snapshot()/to_json().
+    bool ensure_runtime(std::string& err) const;
 
 private:
     void run();

@@ -58,8 +58,8 @@ else
   cp "$BUILD_DIR/bin/lsm" "$BUILD_DIR/bin/lsmlaunch" "$BUILD_DIR/bin/lsmd" "$PREFIX/bin/"
   cp -R "$SRC_DIR/src/lsm-manager/." "$PREFIX/share/lsm/manager/"
   cp "$SRC_DIR/packaging/linux/lsm.desktop" "$SRC_DIR/packaging/linux/lsmd.service" "$PREFIX/share/lsm/"
-  cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$PREFIX/share/lsm/"
-  chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh"
+  cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$PREFIX/share/lsm/"
+  chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh"
   cp "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-setup.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-stage-installer.sh" "$PREFIX/share/lsm/guest/"
   chmod +x "$PREFIX/share/lsm/guest/lsm-session-policy.sh" "$PREFIX/share/lsm/guest/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest/lsm-offline-setup.sh" "$PREFIX/share/lsm/guest/lsm-stage-installer.sh"
   cp "$SRC_DIR/src/lsm-guest-agent/lsm_guest_agent.m" "$SRC_DIR/src/lsm-guest-agent/com.lsm.guestagent.plist" "$SRC_DIR/src/lsm-guest-agent/Info.plist" "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest-agent/"
@@ -101,6 +101,35 @@ if [ "$MANAGER_OK" = 1 ] && [ -x "$PREFIX/bin/lsm" ]; then
 fi
 if [ -f "$PREFIX/share/lsm/manager/lsm.png" ]; then
   cp "$PREFIX/share/lsm/manager/lsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png"
+fi
+
+# An already-running lsmd keeps old code in memory after an update (this
+# once made a re-import miss the runtime-asset fix). Restart a daemon
+# running from this prefix so the new binary actually takes over. QEMU
+# guests are separate processes and keep running.
+if command -v systemctl >/dev/null 2>&1 && \
+   systemctl --user is-active --quiet lsmd.service 2>/dev/null; then
+  systemctl --user restart lsmd.service || \
+    echo "WARNING: could not restart lsmd.service; restart it manually." >&2
+else
+  RESTART_DAEMON=0
+  for pid in $(pgrep -x lsmd 2>/dev/null || true); do
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    case "$exe" in
+      "$PREFIX/bin/lsmd"|"$PREFIX/bin/lsmd (deleted)")
+        echo "Restarting running lsmd (pid $pid) to load the updated binary."
+        kill "$pid" 2>/dev/null || true
+        RESTART_DAEMON=1
+        ;;
+    esac
+  done
+  if [ "$RESTART_DAEMON" = 1 ]; then
+    i=0
+    while [ "$i" -lt 50 ] && pgrep -x lsmd >/dev/null 2>&1; do
+      sleep 0.2; i=$((i+1))
+    done
+    nohup "$PREFIX/bin/lsmd" >/dev/null 2>&1 &
+  fi
 fi
 echo "Linux Subsystem for macOS installed to $PREFIX"
 echo "CLI:     $PREFIX/bin/lsm doctor"

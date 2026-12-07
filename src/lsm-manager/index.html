@@ -135,6 +135,16 @@
         </div>
       </section>
       <section class="group">
+        <h3>Export</h3>
+        <div class="group-card">
+          <div class="row"><div><div class="row-title">Export this VM</div><div class="row-sub" id="vm-export-note">Copies the VM folder, disk (as-is, no conversion), OpenCore/SMBIOS, OVMF/NVRAM and settings into a portable folder that LSM VM import can read. The source VM is not modified; stop it first.</div></div>
+            <button class="btn primary" id="vm-export">Export VM…</button></div>
+          <div class="row"><div><div class="row-title">Include reims runtime</div><div class="row-sub">Also copy QEMU/reims-ctl/prebuilt components so the export can start without missing pieces.</div></div>
+            <input id="vm-export-runtime" type="checkbox" checked></div>
+          <div class="row" id="vm-export-progress-row" hidden><div><div class="row-title" id="vm-export-progress-title">Exporting…</div><div class="row-sub" id="vm-export-progress-detail">—</div></div></div>
+        </div>
+      </section>
+      <section class="group">
         <h3>Danger zone</h3>
         <div class="group-card danger-card">
           <div class="row"><div><div class="row-title">Delete this VM</div><div class="row-sub" id="vm-delete-note">Permanently deletes the selected VM folder. This cannot be undone.</div></div>

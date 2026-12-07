@@ -135,6 +135,10 @@ struct InstallJob{
  std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
  std::vector<lsm::runtime::AppBundleInfo> apps;
 };
+struct ExportJob{
+ std::mutex mu;bool active=false,running=false,failed=false,ready=false;
+ int64_t started=0;std::string title,detail,error,vm_name,dest_dir;
+};
 struct ImportJob{
  std::mutex mu;bool active=false,running=false,failed=false,ready=false,resumable=false;
  int stage_index=1;int64_t started=0,stage_started=0;
@@ -146,7 +150,7 @@ struct Daemon{
  lsm::runtime::Provisioner provisioner;lsm::runtime::Updater updater;lsm::runtime::AppRegistry apps;
  lsm::compositor::RootlessCompositor compositor;lsm::services::ClipboardBridge clipboard;lsm::services::WasapiAudioBridge audio;
  lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
- Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;
+ Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;ExportJob export_job;std::thread export_thread;
  std::atomic<int> next_job{1};
  std::set<std::string> attached_usb;std::mutex mu;
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
@@ -811,6 +815,9 @@ struct Daemon{
      opt.dest_name=name;opt.cpus=static_cast<int>(cpus);
      opt.memory_mib=static_cast<int>(memory);opt.ssh_port=cfg.ssh_forward_port;
      opt.display_mode=display;
+     opt.progress=[this](const std::string& line){
+       import_set(3,"vm-create","Repairing LSM runtime components",line);
+     };
      lsm::runtime::VmImportResult res;std::string err;
      if(!lsm::runtime::vm_import_copy(cand,root,opt,res,err)){fail(err);return;}
      settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
@@ -1273,6 +1280,88 @@ struct Daemon{
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
    }
 
+   if(method=="GET"&&path=="/api/vm/export-info"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     std::string dest=query_get(query,"dest");
+     bool include_runtime=query_get(query,"include_runtime")!="0";
+     lsm::runtime::VmExportInfo info;std::string err;
+     if(!lsm::runtime::vm_export_inspect(root,name,dest,include_runtime,info,err)){
+       code=409;return err_json(err);
+     }
+     std::ostringstream o;
+     o<<"{\"ok\":true,\"name\":\""<<esc(info.name)
+      <<"\",\"source_dir\":\""<<esc(info.source_dir)
+      <<"\",\"dest_dir\":\""<<esc(info.dest_dir)
+      <<"\",\"required_bytes\":"<<info.required_bytes
+      <<",\"free_bytes\":"<<info.free_bytes
+      <<",\"include_runtime\":"<<(info.include_runtime?"true":"false")
+      <<",\"running\":"<<((info.running||show_running(vm_show(name)))?"true":"false")
+      <<",\"warnings\":[";
+     for(size_t i=0;i<info.warnings.size();++i){
+       if(i)o<<",";
+       o<<"\""<<esc(info.warnings[i])<<"\"";
+     }
+     o<<"]}";
+     return o.str();
+   }
+   if(method=="POST"&&path=="/api/vm/export"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     std::string dest=json_string(body,"dest");
+     bool include_runtime=json_bool(body,"include_runtime",true);
+     {std::lock_guard<std::mutex> lk(export_job.mu);
+      if(export_job.running){code=409;return err_json("An export is already running.");}}
+     lsm::runtime::VmExportInfo info;std::string err;
+     if(!lsm::runtime::vm_export_inspect(root,name,dest,include_runtime,info,err)){
+       code=409;return err_json(err);
+     }
+     if(info.running||show_running(vm_show(name))){
+       code=409;return err_json("VM '"+name+"' is running; stop it before exporting so the disk copy is consistent.");
+     }
+     if(export_thread.joinable())export_thread.join();
+     {
+       std::lock_guard<std::mutex> lk(export_job.mu);
+       export_job.active=true;export_job.running=true;export_job.failed=false;
+       export_job.ready=false;export_job.error.clear();export_job.vm_name=name;
+       export_job.dest_dir=info.dest_dir;export_job.title="Exporting VM";
+       export_job.detail="Copying '"+name+"' to "+info.dest_dir;
+       export_job.started=static_cast<int64_t>(std::time(nullptr));
+     }
+     export_thread=std::thread([this,name,dest,include_runtime]{
+       lsm::runtime::VmExportOptions opt;opt.include_runtime=include_runtime;
+       lsm::runtime::VmExportResult res;std::string err;
+       bool ok=lsm::runtime::vm_export_copy(root,name,dest,opt,
+         [this](const std::string& line){
+           std::lock_guard<std::mutex> lk(export_job.mu);
+           export_job.detail=line;
+         },res,err);
+       std::lock_guard<std::mutex> lk(export_job.mu);
+       export_job.running=false;export_job.ready=ok;export_job.failed=!ok;
+       export_job.title=ok?"Export complete":"Export failed";
+       export_job.detail=ok?("Exported to "+res.dest_dir+
+         ". Import it later with LSM VM folder import."):err;
+       export_job.error=ok?"":err;
+       if(ok)export_job.dest_dir=res.dest_dir;
+     });
+     return ok_json(true,",\"dest_dir\":\""+esc(info.dest_dir)+
+                         "\",\"required_bytes\":"+std::to_string(info.required_bytes)+
+                         ",\"free_bytes\":"+std::to_string(info.free_bytes));
+   }
+   if(method=="GET"&&path=="/api/vm/export/progress"){
+     std::lock_guard<std::mutex> lk(export_job.mu);
+     std::ostringstream o;
+     o<<"{\"ok\":true,\"active\":"<<(export_job.active?"true":"false")
+      <<",\"running\":"<<(export_job.running?"true":"false")
+      <<",\"ready\":"<<(export_job.ready?"true":"false")
+      <<",\"failed\":"<<(export_job.failed?"true":"false")
+      <<",\"vm_name\":\""<<esc(export_job.vm_name)
+      <<"\",\"dest_dir\":\""<<esc(export_job.dest_dir)
+      <<"\",\"title\":\""<<esc(export_job.title)
+      <<"\",\"detail\":\""<<esc(export_job.detail)
+      <<"\",\"error\":\""<<esc(export_job.error)
+      <<"\",\"elapsed_sec\":"<<(export_job.started?std::max<int64_t>(0,static_cast<int64_t>(std::time(nullptr))-export_job.started):0)
+      <<"}";
+     return o.str();
+   }
    if(method=="GET"&&path=="/api/vm/delete-info"){
      build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
      lsm::runtime::VmDeleteInfo info;std::string err;
@@ -1302,6 +1391,8 @@ struct Daemon{
      if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
      auto kv=parse_kv(body);std::string action=kv["action"];
      if(action!="build"&&action!="mount"&&action!="unmount"&&action!="status"){code=400;return err_json("action must be build, mount, unmount, or status");}
+     {std::string repair_error;
+      if(!provisioner.ensure_runtime(repair_error)){code=409;return err_json(repair_error);}}
      fs::path script=exe_dir()/".."/"share"/"lsm"/"agent-iso.sh";
      if(!fs::exists(script))script=fs::path(root)/"share"/"lsm"/"agent-iso.sh";
      if(!fs::exists(script))script=fs::path(lsm::core::linux_home_dir())/".local/share/lsm/agent-iso.sh";

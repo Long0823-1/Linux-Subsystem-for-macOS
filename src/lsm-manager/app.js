@@ -643,9 +643,11 @@ for (const button of document.querySelectorAll("[data-vm-action]")) {
         !confirm(`${action === "stop" ? "Stop" : "Restart"} ${name}? Open Mac apps will close.`)) return;
     button.disabled = true;
     try {
+      const repairPoll = pollRuntimeRepair();
       let r = await api(`/api/vm/action?name=${encodeURIComponent(name)}`, {
         method: "POST", body: `action=${action}\n`,
       });
+      await repairPoll;
       if (r.needs_restart) {
         if (!confirm("This VM is running headless. Restart it now to open the full macOS desktop? Open Mac apps will close.")) return;
         r = await api(`/api/vm/action?name=${encodeURIComponent(name)}`, {
@@ -769,6 +771,122 @@ $("vm-smbios-apply").onclick = async () => {
     button.disabled = false;
   }
 };
+
+// ---------- native folder picker (Qt shell, same contract as setup) ----------
+let vmDialogSeq = 0;
+const vmDialogWaiters = new Map();
+function sendVmDialogRequest(url) {
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.src = url;
+  document.body.appendChild(frame);
+  setTimeout(() => frame.remove(), 1000);
+}
+window.addEventListener("lsm-dialog-ack", (ev) => {
+  const waiter = vmDialogWaiters.get((ev.detail || {}).token);
+  if (waiter) { clearTimeout(waiter.ackTimer); waiter.ackTimer = null; }
+});
+window.addEventListener("lsm-dialog-result", (ev) => {
+  const d = ev.detail || {};
+  const waiter = vmDialogWaiters.get(d.token);
+  if (waiter) {
+    vmDialogWaiters.delete(d.token);
+    clearTimeout(waiter.ackTimer);
+    waiter.resolve(d);
+  }
+});
+function pickVmFolder(title) {
+  const token = `vm-dlg-${Date.now()}-${++vmDialogSeq}`;
+  let resolvePick;
+  const promise = new Promise((resolve) => { resolvePick = resolve; });
+  const waiter = { resolve: resolvePick, ackTimer: null };
+  waiter.ackTimer = setTimeout(() => {
+    if (vmDialogWaiters.delete(token))
+      resolvePick({ token, path: "", cancelled: false,
+                    error: "the system picker did not open." });
+  }, 4000);
+  vmDialogWaiters.set(token, waiter);
+  const q = new URLSearchParams({ kind: "directory", token, title: title || "", filter: "", start: "" });
+  sendVmDialogRequest(`lsm-dialog://pick?${q}`);
+  return promise;
+}
+
+async function pollExportProgress(name) {
+  const row = $("vm-export-progress-row");
+  row.hidden = false;
+  for (;;) {
+    const r = await api("/api/vm/export/progress").catch(() => null);
+    if (!r) { await new Promise((res) => setTimeout(res, 1000)); continue; }
+    $("vm-export-progress-title").textContent = r.title || "Exporting…";
+    $("vm-export-progress-detail").textContent =
+      `${r.detail || ""}${r.elapsed_sec ? ` · ${r.elapsed_sec}s` : ""}`;
+    if (!r.running) {
+      if (r.ready) toast(`Export complete: ${r.dest_dir}`, "ok");
+      else if (r.failed) toast(r.error || "Export failed.", "bad");
+      await refreshVmSettings(name);
+      return r;
+    }
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+}
+
+$("vm-export").onclick = async () => {
+  if (!vmSettingsState) return;
+  const name = $("vm-select").value;
+  if (vmSettingsState.running) {
+    if (!confirm(`VM "${name}" is running. Stop it now and export a consistent copy? Open Mac apps will close.`)) return;
+    const stop = await api(`/api/vm/action?name=${encodeURIComponent(name)}`, {
+      method: "POST", body: "action=stop\n",
+    });
+    if (!stop.ok) { toast(stop.error || "Couldn't stop the VM for export.", "bad"); return; }
+    await refreshVmSettings(name);
+  }
+  const button = $("vm-export");
+  button.disabled = true;
+  button.textContent = "Choosing folder…";
+  try {
+    const picked = await pickVmFolder(`Choose export destination folder for ${name}`);
+    if (!picked.path) {
+      toast(picked.error ? `Picker error: ${picked.error}` : "Export cancelled. Nothing was changed.",
+            picked.error ? "bad" : "");
+      return;
+    }
+    const includeRuntime = $("vm-export-runtime").checked;
+    const info = await api(`/api/vm/export-info?name=${encodeURIComponent(name)}` +
+      `&dest=${encodeURIComponent(picked.path)}&include_runtime=${includeRuntime ? 1 : 0}`);
+    if (!info.ok) { toast(info.error || "Export cannot start.", "bad"); return; }
+    if (!confirm(`Export "${name}" to:\n${info.dest_dir}\n\n` +
+      `Required: ${gib(info.required_bytes)} · Free: ${gib(info.free_bytes)}\n` +
+      `Disk is copied as-is (no conversion). The source VM is not modified.` +
+      (info.warnings?.length ? `\n\n${info.warnings.join("\n")}` : ""))) return;
+    const r = await api(`/api/vm/export?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      body: JSON.stringify({ dest: picked.path, include_runtime: includeRuntime }),
+    });
+    if (!r.ok) { toast(r.error || "Export failed to start.", "bad"); return; }
+    toast(`Exporting "${name}"…`);
+    await pollExportProgress(name);
+  } catch (e) {
+    toast(e.message || "Export failed.", "bad");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Export VM…";
+  }
+};
+
+// While a VM action runs, surface runtime-repair progress instead of
+// leaving the user staring at a disabled button.
+async function pollRuntimeRepair() {
+  for (;;) {
+    const r = await api("/api/setup/progress").catch(() => null);
+    if (r?.runtime_repairing) {
+      toast(r.runtime_repair_detail || "Repairing missing LSM runtime components…");
+      await new Promise((res) => setTimeout(res, 1500));
+      continue;
+    }
+    return;
+  }
+}
 
 $("vm-delete").onclick = async () => {
   if (!vmSettingsState) return;

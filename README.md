@@ -39,6 +39,14 @@ Verified on real hardware:
 - Clipboard sharing with the real guest in both directions.
 - Auto-login, Dock visibility and powernap suppression after guest
   reboot; headless-to-desktop restart from Mac Apps.
+- LSM VM import/export: a VM can be exported from VM Settings (or
+  `lsm vm export <name> <dest-folder>`) as a portable `<name>.lsm-vm`
+  folder — disk copied as-is, never converted, optionally including the
+  reims runtime — and re-imported with the LSM VM folder import. If an
+  import destination is missing reims-ctl/QEMU/prebuilt components,
+  LSM repairs them automatically (from another LSM root on the machine,
+  or by fetching/building them) before VM operations, with progress
+  shown in the Manager.
 
 Implemented but **not yet verified / not yet working end-to-end**:
 

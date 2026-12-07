@@ -171,6 +171,7 @@ void usage(){
   <<"  lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]\n"
   <<"                          [--cpus N] [--memory-mib N] [--display-mode window|desktop] [--no-agent-iso]\n"
   <<"                          Copy a complete LSM VM (disk/OpenCore/firmware/settings); source is never modified\n"
+  <<"  lsm vm export <name> <dest-folder> [--no-runtime]  Export a stopped VM as <name>.lsm-vm (disk copied as-is)\n"
   <<"  lsm vm delete <name> --confirm <name> [--stop]  Permanently delete a VM folder (cannot be undone)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
@@ -584,6 +585,30 @@ int main(int argc,char** argv){
    using namespace lsm::runtime;
    std::string sub=argc>=3?argv[2]:"";
 
+
+   if(sub=="export"&&argc>=5){
+     std::string name=argv[3],dest=argv[4];
+     VmExportOptions opt;
+     for(int i=5;i<argc;++i){
+       std::string a=argv[i];
+       if(a=="--no-runtime")opt.include_runtime=false;
+       else{std::cerr<<"Error: unknown vm export argument: "<<a<<"\n";return 2;}
+     }
+     std::string root=lsm::core::resolve_lsm_root();
+     VmExportInfo info;std::string err;
+     if(!vm_export_inspect(root,name,dest,opt.include_runtime,info,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;
+     }
+     std::cout<<"Export: "<<name<<" -> "<<info.dest_dir<<"\nRequired: "
+              <<info.required_bytes<<" bytes, free: "<<info.free_bytes<<" bytes\n";
+     VmExportResult res;
+     if(!vm_export_copy(root,name,dest,opt,
+          [](const std::string& line){std::cout<<line<<"\n";},res,err)){
+       std::cerr<<"Error: "<<err<<"\n";return 1;
+     }
+     std::cout<<"Exported: "<<res.dest_dir<<"\n";
+     return 0;
+   }
    if(sub=="delete"&&argc>=4){
      std::string name=argv[3],confirm;bool stop=false;
      for(int i=4;i<argc;++i){

@@ -9,7 +9,9 @@
 // ever be handed a freshly created VM's OpenCore image, never an existing
 // VM the user did not ask to modify.
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace lsm::runtime {
 
@@ -86,6 +88,27 @@ bool prepare_storage_root(const std::string& selected,
 bool carry_reims_runtime_assets(const std::string& source_root,
                                 const std::string& dest_root,
                                 std::string& error);
+
+struct RuntimeAssetsStatus {
+  bool ready = false;
+  std::vector<std::string> missing;
+  std::string source_root;  // root assets were carried from, when repaired
+  std::string detail;
+};
+
+// Required reims components missing from root (empty = ready to start a VM).
+std::vector<std::string> missing_reims_runtime_assets(
+    const std::string& root);
+
+// Make root able to start VMs: repair dangling/incomplete asset links,
+// carry assets from preferred_source or another LSM root found on this
+// machine, and as a last resort run the bundled install-reims.sh to
+// fetch/build them. Existing destination entries are preserved unless
+// they are dangling links. progress receives human-readable stages.
+bool ensure_reims_runtime_assets(
+    const std::string& dest_root, const std::string& preferred_source,
+    const std::function<void(const std::string&)>& progress,
+    RuntimeAssetsStatus& status, std::string& error);
 
 std::string storage_info_json(const StorageInfo& info);
 
