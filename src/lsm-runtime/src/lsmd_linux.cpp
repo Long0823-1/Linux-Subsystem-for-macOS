@@ -1378,8 +1378,10 @@ struct Daemon{
          "(it grants Screen Recording, Accessibility and PostEvent for the same agent identity), "
          "or enable lsm-guest-agent in macOS Settings > Privacy & Security > Accessibility. "
          "LSM detects the grant automatically.";
-     else if(perm==1)
+     else if(perm==1&&ax==1)
        guidance="Screen Recording and Accessibility are granted; rootless windows show live pixels and accept input.";
+     else if(perm==1)
+       guidance="Screen Recording is granted. If the mouse/keyboard does not work in rootless windows, Accessibility is not granted yet: run install.command on the LSM_AGENT volume in macOS (automatic grant), or enable lsm-guest-agent in Privacy & Security > Accessibility.";
      else if(provisioning=="needs_user")
        guidance="Automatic grant did not complete. In macOS Settings > Privacy & Security > Screen & System Audio Recording, enable lsm-guest-agent. LSM detects the grant automatically.";
      else
