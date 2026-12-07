@@ -507,6 +507,7 @@ struct RootlessCompositor::Impl{
  std::string scale_pref="auto";
  std::atomic<double> detected_host_scale{1.0},guest_density_v{1.0};
  std::atomic<uint64_t> presented_total_v{0};
+ std::atomic<uint64_t> present_rejected_v{0};
  std::atomic<bool> ime_active_v{false};
  double manual_scale() const {
    if(scale_pref=="auto")return 0;
@@ -1733,6 +1734,7 @@ double RootlessCompositor::effective_scale() const {
 }
 double RootlessCompositor::guest_density() const {return impl_->guest_density_v.load();}
 uint64_t RootlessCompositor::presented_total() const {return impl_->presented_total_v.load();}
+uint64_t RootlessCompositor::present_rejected_total() const {return impl_->present_rejected_v.load();}
 bool RootlessCompositor::ime_active() const {return impl_->ime_active_v.load();}
 void RootlessCompositor::refresh_windows(){
  std::vector<std::pair<proto::WindowDescriptor,std::string>> existing;
@@ -1903,8 +1905,10 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  if(e.desc.bounds.width>0&&e.desc.bounds.height>0){
    double dx=static_cast<double>(w)/e.desc.bounds.width;
    double dy=static_cast<double>(h)/e.desc.bounds.height;
-   if(dx<0.4||dx>2.6||dy<0.4||dy>2.6||std::abs(dx-dy)>0.04*std::max(dx,dy))
+   if(dx<0.4||dx>2.6||dy<0.4||dy>2.6||std::abs(dx-dy)>0.04*std::max(dx,dy)){
+     if(count_frame)++impl_->present_rejected_v;
      return false; // stale-geometry frame; next capture matches
+   }
  }
  if(e.pw!=w||e.ph!=h||e.stride!=stride){e.pw=w;e.ph=h;e.stride=stride;e.pixels.assign(static_cast<size_t>(stride)*h,0);}
  uint32_t x0=std::min(dx,w),y0=std::min(dy,h);uint32_t cw=dw?std::min(dw,w-x0):w-x0;uint32_t ch=dh?std::min(dh,h-y0):h-y0;

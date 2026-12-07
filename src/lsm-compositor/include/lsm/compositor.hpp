@@ -120,6 +120,7 @@ public:
                             bool dirty_payload = false,
                             bool count_frame = true);
     uint64_t presented_total() const;  // frames presented, all windows
+    uint64_t present_rejected_total() const; // stale-geometry drops
     bool ime_active() const;           // host text-input-v3 bound+enabled
 
     // Benchmarks real DirectComposition hardware frame submission latency (microseconds)

@@ -1080,6 +1080,7 @@ void RootlessCompositor::clear_windows() {
 }
 
 uint64_t RootlessCompositor::presented_total() const { return 0; }
+uint64_t RootlessCompositor::present_rejected_total() const { return 0; }
 bool RootlessCompositor::ime_active() const { return false; }
 std::vector<WindowSummary> RootlessCompositor::list_windows() const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
