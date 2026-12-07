@@ -39,6 +39,16 @@ Verified on real hardware:
 - Clipboard sharing with the real guest in both directions.
 - Auto-login, Dock visibility and powernap suppression after guest
   reboot; headless-to-desktop restart from Mac Apps.
+- Post-install SIP adjustment in VM Settings (or `lsm vm sip
+  show|apply|restore <name>`): SIP enabled (`0x0`), minimal relaxation
+  (`0x2`), strong OCLP/root-patched relaxation (`0xFFF`), or a custom
+  `csr-active-config`, with boot-args edited separately. Temporary
+  application restores the original values automatically after the next
+  boot ends; permanent application keeps them. A whole-image backup of
+  `opencore.qcow2` is kept before every change, Restore returns to the
+  original values, changes apply at next start, and applying while the
+  VM runs queues the change for the next start. Only the selected VM's
+  OpenCore is modified.
 - LSM VM import/export: a VM can be exported from VM Settings (or
   `lsm vm export <name> <dest-folder>`) as a portable `<name>.lsm-vm`
   folder — disk copied as-is, never converted, optionally including the

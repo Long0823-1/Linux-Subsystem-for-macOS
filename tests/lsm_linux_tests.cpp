@@ -791,6 +791,14 @@ int main(){
    CHECK(parse_csr_options_json(
      "{\"boot_args\":\"-v keepsyms=1\",\"boot_args_confirmed\":true}",o,e));
    CHECK(o.boot_args=="-v keepsyms=1"&&o.boot_args_confirmed);
+   // boot_args_set distinguishes "leave unchanged" from "clear to empty"
+   // (post-install SIP settings edit).
+   CHECK(parse_csr_options_json(
+     "{\"csr_profile\":\"sip\",\"boot_args\":\"\",\"boot_args_set\":true}",o,e));
+   CHECK(o.boot_args.empty()&&o.boot_args_set);
+   CHECK(parse_csr_options_json("{\"csr_profile\":\"sip\"}",o,e));
+   CHECK(!o.boot_args_set);
+   CHECK(csr_options_json(o).find("\"boot_args_set\":false")!=std::string::npos);
    CHECK(!parse_csr_options_json(
      "{\"boot_args\":\"-v\\nfoo\",\"boot_args_confirmed\":true}",o,e));
    std::string long_args="{\"boot_args\":\""+std::string(513,'a')+
@@ -897,16 +905,42 @@ int main(){
    st.original_csr=0;st.original_present=false;st.applied_csr=0xFFF;
    st.original_boot_args="";st.applied_boot_args="-v keepsyms=1 debug=0x100";
    st.temporary=true;st.boot_seen=true;
+   st.backup_path=(root/"vm/opencore.qcow2.bak-sip-test").string();
    CHECK(save_temporary_csr_state(new_root,st,e));
-   CHECK(fs::exists(fs::path(new_root)/"runtime/config/temporary-csr.conf"));
+   // State is per-VM so adjusting one VM never touches another.
+   CHECK(fs::exists(fs::path(new_root)/"runtime/config/sip/lsm-default.conf"));
+   CHECK(!fs::exists(fs::path(new_root)/"runtime/config/temporary-csr.conf"));
+   CHECK(load_temporary_csr_state(new_root,"lsm-default",back));
+   CHECK(back.backup_path==st.backup_path);
+   CHECK(!load_temporary_csr_state(new_root,"other-vm",back));
    CHECK(load_temporary_csr_state(new_root,back));
    CHECK(back.vm_name==st.vm_name&&back.opencore_qcow2==st.opencore_qcow2);
    CHECK(back.original_csr==0&&!back.original_present&&back.applied_csr==0xFFF);
    CHECK(back.original_boot_args.empty());
    CHECK(back.applied_boot_args=="-v keepsyms=1 debug=0x100");
    CHECK(back.temporary&&back.boot_seen);
-   clear_temporary_csr_state(new_root);
-   CHECK(!load_temporary_csr_state(new_root,back));
+   // Queued (pending) apply/restore round-trips for next-start handling.
+   st.pending_apply=true;st.pending_profile="minimal";st.pending_csr=0x2;
+   st.pending_boot_args="";st.pending_boot_args_set=true;st.pending_temporary=false;
+   CHECK(save_temporary_csr_state(new_root,st,e));
+   CHECK(load_temporary_csr_state(new_root,"lsm-default",back));
+   CHECK(back.pending_apply&&back.pending_profile=="minimal"&&back.pending_csr==0x2);
+   CHECK(back.pending_boot_args_set&&!back.pending_temporary&&!back.pending_restore);
+   st.pending_apply=false;
+   clear_temporary_csr_state(new_root,"lsm-default");
+   CHECK(!load_temporary_csr_state(new_root,"lsm-default",back));
+   // Legacy single-file state migrates on save.
+   {std::error_code ec;fs::create_directories(
+      fs::path(new_root)/"runtime/config",ec);
+    std::ofstream legacy(fs::path(new_root)/"runtime/config/temporary-csr.conf");
+    legacy<<"vm_name=legacy-vm\nopencore_qcow2=/x/opencore.qcow2\n"
+          <<"original_csr=0\napplied_csr=4095\ntemporary=true\n";}
+   CHECK(load_temporary_csr_state(new_root,"legacy-vm",back));
+   CHECK(back.applied_csr==0xFFF);
+   CHECK(save_temporary_csr_state(new_root,back,e));
+   CHECK(!fs::exists(fs::path(new_root)/"runtime/config/temporary-csr.conf"));
+   CHECK(fs::exists(fs::path(new_root)/"runtime/config/sip/legacy-vm.conf"));
+   clear_temporary_csr_state(new_root,"legacy-vm");
    bool restored=true;
    CHECK(restore_temporary_csr(new_root,e,restored));  // no state: no-op
    CHECK(!restored);

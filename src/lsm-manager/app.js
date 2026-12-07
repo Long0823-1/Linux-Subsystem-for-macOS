@@ -536,6 +536,48 @@ async function refreshSmbiosModels() {
   vmModelsLoaded = true;
 }
 
+
+const VM_SIP_DESCRIPTIONS = {
+  sip: "System Integrity Protection fully on. Safest choice; root-patched or OCLP-patched systems may not boot with it.",
+  minimal: "Only filesystem restrictions are relaxed (unrestricted FS, CSR_ALLOW_UNRESTRICTED_FS). A small weakening of SIP, enough for some patched setups.",
+  oclp: "Nearly all SIP protections off, as OCLP root patches require. Malware or a rogue root process can modify system files and persist. Prefer temporary use.",
+  custom: "Enter an exact csr-active-config hex value. A wrong value can weaken SIP unexpectedly or prevent booting.",
+};
+function syncVmSipForm() {
+  const profile = $("vm-sip-profile").value;
+  $("vm-sip-custom-row").hidden = profile !== "custom";
+  $("vm-sip-desc").textContent = VM_SIP_DESCRIPTIONS[profile] || "";
+  const boot = $("vm-sip-boot-args").value.trim();
+  const currentBoot = (vmSettingsState?.sip?.boot_args || "").trim();
+  $("vm-sip-boot-confirm-row").hidden = !boot || boot === currentBoot;
+  if (!boot) $("vm-sip-boot-confirmed").checked = false;
+}
+function renderVmSip(r) {
+  const sip = r.sip || {};
+  const state = [];
+  if (sip.pending_apply) state.push(`queued for next start: ${sip.pending_csr_hex || "new value"}`);
+  if (sip.pending_restore) state.push("restore queued for next start");
+  if (sip.temporary_active)
+    state.push(`temporary; original ${sip.original_csr_hex || "0x0"} restores after the next boot ends`);
+  $("vm-sip-current").textContent = sip.ok === false
+    ? `Current SIP setting could not be read: ${sip.error || "unknown error"}`
+    : `Current: csr-active-config ${sip.csr_value_hex || "0x0"} (${sip.profile || "sip"})` +
+      ` · boot-args: ${sip.boot_args ? `"${sip.boot_args}"` : "(empty)"}` +
+      (state.length ? ` · ${state.join(" · ")}` : "") +
+      (sip.backup_path ? ` · backup: ${sip.backup_path}` : " · no backup yet");
+  $("vm-sip-profile").value = sip.profile || "sip";
+  $("vm-sip-custom").value = sip.profile === "custom" ? (sip.csr_value_hex || "") : "";
+  $("vm-sip-boot-args").value = sip.boot_args || "";
+  $("vm-sip-boot-confirmed").checked = false;
+  $("vm-sip-restore").disabled = !sip.can_restore && !sip.temporary_active;
+  $("vm-sip-note").textContent =
+    (r.running
+      ? "This VM is running: applying queues the change for the next start (or stop the VM first). "
+      : "Applies at next VM start. ") +
+    "A whole-image backup of opencore.qcow2 is kept before every change. Only this VM's OpenCore is modified.";
+  syncVmSipForm();
+}
+
 function renderVmSettings(r) {
   vmSettingsState = r;
   $("vm-state").textContent = `${r.name} · ${vmStateLabel(r.state)}${r.current ? " · current VM" : ""}`;
@@ -578,11 +620,13 @@ function renderVmSettings(r) {
         : `Origin unknown · ${guest.session_status || "session state unknown"}.`;
   const del = r.delete || {};
   $("vm-delete").disabled = false;
+  $("vm-sip-apply").disabled = false;
   $("vm-delete-note").textContent =
     `Permanently deletes ${r.name} (${gib(del.bytes)} on host). This cannot be undone.` +
     (r.running ? " The VM is running; deletion will ask to stop it first." : "") +
     (del.warnings?.length ? ` Preserved outside the VM folder: ${del.warnings.join(" ")}` : "") +
     (del.error ? ` ${del.error}` : "");
+  renderVmSip(r);
   const files = r.import?.files || [];
   $("vm-import-note").textContent =
     `Origin: ${origin}${r.import?.phase ? ` · phase: ${r.import.phase}` : ""}` +
@@ -606,6 +650,9 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
       $("vm-state").textContent = "No VM has been created yet.";
       $("vm-delete").disabled = true;
       $("vm-delete-note").textContent = "No VM is selected.";
+      $("vm-sip-apply").disabled = true;
+      $("vm-sip-restore").disabled = true;
+      $("vm-sip-current").textContent = "No VM is selected.";
       for (const button of document.querySelectorAll("[data-vm-action]")) button.disabled = true;
       return;
     }
@@ -767,6 +814,98 @@ $("vm-smbios-apply").onclick = async () => {
     await refreshVmSettings(name);
   } catch {
     toast("Couldn't apply SMBIOS values.", "bad");
+  } finally {
+    button.disabled = false;
+  }
+};
+
+
+$("vm-sip-profile").onchange = syncVmSipForm;
+$("vm-sip-boot-args").addEventListener("input", syncVmSipForm);
+$("vm-sip-apply").onclick = async () => {
+  if (!vmSettingsState) return;
+  const name = $("vm-select").value;
+  const profile = $("vm-sip-profile").value;
+  let custom = "";
+  if (profile === "custom") {
+    const raw = $("vm-sip-custom").value.trim();
+    if (!/^(0x)?[0-9a-fA-F]{1,8}$/.test(raw)) {
+      toast("Enter the custom csr-active-config as a hex value, e.g. 0xFFF.", "bad");
+      $("vm-sip-custom").focus();
+      return;
+    }
+    custom = "0x" + raw.replace(/^0x/i, "").toUpperCase();
+  }
+  const bootArgs = $("vm-sip-boot-args").value.trim();
+  const currentBoot = (vmSettingsState.sip?.boot_args || "").trim();
+  const bootChanged = bootArgs !== currentBoot;
+  if (bootArgs && bootChanged && !$("vm-sip-boot-confirmed").checked) {
+    toast("Tick the boot-arguments confirmation box, or restore the current value.", "bad");
+    $("vm-sip-boot-confirmed").focus();
+    return;
+  }
+  const temporary = $("vm-sip-temporary").checked;
+  const hex = profile === "custom" ? custom
+    : { sip: "0x0", minimal: "0x2", oclp: "0xFFF" }[profile];
+  if (!confirm(
+    `Apply SIP setting ${hex} (${profile}) to ${name}?\n\n` +
+    (temporary
+      ? "Temporary only: the original csr-active-config and boot-args are restored automatically after the next boot ends.\n"
+      : "This will be kept permanently until you change it here.\n") +
+    (bootChanged ? `Boot arguments will become: ${bootArgs || "(empty)"}\n` : "") +
+    (vmSettingsState.running
+      ? "The VM is running, so this is queued for the next start.\n"
+      : "It applies at the next VM start.\n") +
+    "A backup of opencore.qcow2 is kept. Only this VM's OpenCore is modified.")) return;
+  const button = $("vm-sip-apply");
+  button.disabled = true;
+  try {
+    const r = await api(`/api/vm/sip?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      body: JSON.stringify({
+        csr_profile: profile, csr_custom: custom, csr_temporary: temporary,
+        boot_args: bootArgs, boot_args_set: true,
+        boot_args_confirmed: !!bootArgs && $("vm-sip-boot-confirmed").checked,
+        apply_when: "next_start",
+      }),
+    });
+    if (!r.ok) { toast(r.error || "Couldn't apply SIP settings.", "bad"); return; }
+    toast(r.queued
+      ? `SIP setting ${hex} queued for the next start of ${name}.`
+      : `SIP setting ${hex} applied to ${name} for the next start. Backup kept.`, "ok");
+    await refreshVmSettings(name);
+  } catch (e) {
+    toast(e.message || "Couldn't apply SIP settings.", "bad");
+  } finally {
+    button.disabled = false;
+  }
+};
+$("vm-sip-restore").onclick = async () => {
+  if (!vmSettingsState) return;
+  const name = $("vm-select").value;
+  const sip = vmSettingsState.sip || {};
+  if (!confirm(
+    `Restore the original SIP setting for ${name}?\n\n` +
+    (sip.original_csr_hex
+      ? `csr-active-config returns to ${sip.original_csr_hex}, boot-args to "${sip.original_boot_args || ""}".\n`
+      : "csr-active-config returns to the backed-up value (or 0x0, SIP enabled).\n") +
+    (vmSettingsState.running
+      ? "The VM is running, so the restore is queued for the next start.\n"
+      : "It applies at the next VM start.\n") +
+    "A backup of opencore.qcow2 is kept before restoring.")) return;
+  const button = $("vm-sip-restore");
+  button.disabled = true;
+  try {
+    const r = await api(`/api/vm/sip/restore?name=${encodeURIComponent(name)}`, {
+      method: "POST", body: JSON.stringify({ apply_when: "next_start" }),
+    });
+    if (!r.ok) { toast(r.error || "Couldn't restore SIP settings.", "bad"); return; }
+    toast(r.queued
+      ? `SIP restore queued for the next start of ${name}.`
+      : `Original SIP setting restored for ${name}.`, "ok");
+    await refreshVmSettings(name);
+  } catch (e) {
+    toast(e.message || "Couldn't restore SIP settings.", "bad");
   } finally {
     button.disabled = false;
   }

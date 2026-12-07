@@ -571,6 +571,9 @@ body.dropping .drop-card { transform: none; }
 .vm-settings .password-form select {
   display: block; width: 100%; margin-top: 4px;
 }
+.vm-settings .password-settings .row-sub { max-width: none; }
+.vm-settings .check { align-items: flex-start; max-width: none; line-height: 1.5; }
+.vm-settings .check input { margin-top: 1px; }
 .vm-settings button[disabled],
 .vm-settings input[disabled] { opacity: .5; }
 @media (max-width: 640px) {

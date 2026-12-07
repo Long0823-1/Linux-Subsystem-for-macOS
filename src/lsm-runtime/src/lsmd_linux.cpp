@@ -481,6 +481,68 @@ struct Daemon{
    }
    return {};
  }
+
+ static std::string csr_hex(uint32_t v){
+   char buf[16];snprintf(buf,sizeof buf,"0x%X",v);return buf;
+ }
+ static std::string csr_profile_for(uint32_t v){
+   if(v==0)return "sip";if(v==0x2)return "minimal";if(v==0xFFF)return "oclp";
+   return "custom";
+ }
+ // Current SIP/OpenCore csr state of one VM for VM Settings. Reading the
+ // OpenCore image is safe while the VM runs (same as the SMBIOS read).
+ std::string sip_status_json(const std::string& name,bool running){
+   fs::path oc=vm_dir_for(name)/"opencore.qcow2";
+   uint32_t csr=0;bool present=false;std::string boot_args,err;
+   bool ok=lsm::runtime::opencore_read_csr_qcow2(oc.string(),csr,present,err);
+   bool boot_present=false;
+   if(ok)ok=lsm::runtime::opencore_read_boot_args_qcow2(
+       oc.string(),boot_args,boot_present,err);
+   lsm::runtime::TemporaryCsrState st;
+   bool have_state=lsm::runtime::load_temporary_csr_state(root,name,st);
+   std::string backup=have_state?st.backup_path:"";
+   if(backup.empty()||!fs::exists(backup)){
+     // Fall back to the newest whole-image backup beside opencore.qcow2.
+     std::error_code ec;std::string newest;fs::file_time_type newest_time{};
+     for(auto& e:fs::directory_iterator(vm_dir_for(name),ec)){
+       std::string fn=e.path().filename().string();
+       if(fn.rfind("opencore.qcow2.bak",0)!=0)continue;
+       auto t=e.last_write_time(ec);if(ec)continue;
+       if(newest.empty()||t>newest_time){newest=e.path().string();newest_time=t;}
+     }
+     backup=newest;
+   }
+   lsm::runtime::CsrOptions cur;
+   cur.profile=csr_profile_for(csr);cur.value=csr;
+   cur.temporary=have_state?st.temporary:true;
+   cur.boot_args=boot_args;cur.boot_args_set=true;
+   std::ostringstream o;
+   o<<"{\"ok\":"<<(ok?"true":"false")
+    <<",\"error\":\""<<esc(ok?"":err)<<"\""
+    <<",\"csr_value\":"<<csr<<",\"csr_value_hex\":\""<<csr_hex(csr)<<"\""
+    <<",\"csr_present\":"<<(present?"true":"false")
+    <<",\"profile\":\""<<csr_profile_for(csr)<<"\""
+    <<",\"boot_args\":\""<<esc(boot_args)<<"\""
+    <<",\"running\":"<<(running?"true":"false")
+    <<",\"temporary_active\":"<<(have_state&&st.temporary&&!st.pending_apply?"true":"false")
+    <<",\"pending_apply\":"<<(have_state&&st.pending_apply?"true":"false")
+    <<",\"pending_restore\":"<<(have_state&&st.pending_restore?"true":"false")
+    <<",\"pending_csr_hex\":\""<<(have_state&&st.pending_apply?csr_hex(st.pending_csr):"")<<"\""
+    <<",\"original_csr_hex\":\""<<(have_state?csr_hex(st.original_csr):"")<<"\""
+    <<",\"original_boot_args\":\""<<esc(have_state?st.original_boot_args:"")<<"\""
+    <<",\"backup_path\":\""<<esc(backup)<<"\""
+    <<",\"can_restore\":"<<((have_state||!backup.empty())?"true":"false")
+    <<",\"options\":"<<lsm::runtime::csr_options_json(cur)
+    <<",\"applies\":\"next-start\"}";
+   return o.str();
+ }
+ // Perform a queued SIP apply/restore before the VM starts. No-op when
+ // nothing is queued or the VM is already running.
+ bool apply_pending_sip(const std::string& name,std::string& error){
+   if(show_running(vm_show(name)))return true;
+   bool applied=false;
+   return lsm::runtime::apply_pending_csr(root,name,error,applied);
+ }
  std::string vm_settings_json(const std::string& name,int& code){
    if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
    fs::path dir=vm_dir_for(name);
@@ -536,6 +598,7 @@ struct Daemon{
     <<",\"disk_file_bytes\":"<<(disk_ok?disk.file_bytes:0)
     <<",\"disk_format\":\""<<esc(disk_ok?disk.format:"")<<"\""
     <<",\"smbios\":"<<smbios
+    <<",\"sip\":"<<sip_status_json(name,running)
     <<",\"agent_iso\":{\"path\":\""<<esc(iso.string())<<"\",\"built\":"<<(fs::exists(iso)?"true":"false")
     <<",\"mounted\":"<<(iso_mounted?"true":"false")<<",\"applies\":\"next-start\""
     <<",\"auto_run_in_macos\":false"
@@ -548,7 +611,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"agent_iso\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
     <<"}";
    return o.str();
  }
@@ -1022,17 +1085,33 @@ struct Daemon{
  // Temporary csr for an imported VM: once the VM has been started and
  // stops again, restore the original csr/boot-args automatically.
  void csr_restore_tick(){
-   lsm::runtime::TemporaryCsrState st;
-   if(!lsm::runtime::load_temporary_csr_state(root,st)||!st.temporary)return;
-   bool running=show_running(vm_show(st.vm_name));
-   if(running&&!st.boot_seen){
-     st.boot_seen=true;std::string e;
-     lsm::runtime::save_temporary_csr_state(root,st,e);
-     return;
-   }
-   if(!running&&st.boot_seen){
-     std::string e;bool restored=false;
-     lsm::runtime::restore_temporary_csr(root,e,restored);
+   // Per-VM SIP state: queued changes apply once stopped (before the
+   // next start); temporary changes restore after one boot ends.
+   std::vector<std::string> names=vm_names();
+   lsm::runtime::TemporaryCsrState legacy;
+   if(lsm::runtime::load_temporary_csr_state(root,legacy)&&
+      std::find(names.begin(),names.end(),legacy.vm_name)==names.end())
+     names.push_back(legacy.vm_name);
+   for(auto& name:names){
+     lsm::runtime::TemporaryCsrState st;
+     if(!lsm::runtime::load_temporary_csr_state(root,name,st))continue;
+     bool running=show_running(vm_show(name));
+     if(running){
+       if(st.temporary&&!st.pending_apply&&!st.boot_seen){
+         st.boot_seen=true;std::string e;
+         lsm::runtime::save_temporary_csr_state(root,st,e);
+       }
+       continue;
+     }
+     std::string e;bool applied=false;
+     if(st.pending_apply||st.pending_restore){
+       lsm::runtime::apply_pending_csr(root,name,e,applied);
+       continue;
+     }
+     if(st.temporary&&st.boot_seen){
+       bool restored=false;
+       lsm::runtime::restore_temporary_csr(root,name,e,restored);
+     }
    }
  }
  std::string handle(const std::string& method,const std::string& path,const std::string& query,std::string body,int& code,std::string& type){
@@ -1237,6 +1316,103 @@ struct Daemon{
      }
      return vm_settings_json(name,code);
    }
+   if(path=="/api/vm/sip"&&method=="GET"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     if(!fs::is_directory(vm_dir_for(name))){code=404;return err_json("VM not found: "+name);}
+     bool running=show_running(vm_show(name));
+     return "{\"ok\":true,\"name\":\""+esc(name)+"\",\"sip\":"+sip_status_json(name,running)+"}";
+   }
+   if(path=="/api/vm/sip"&&method=="POST"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     fs::path dir=vm_dir_for(name);
+     if(!fs::is_directory(dir)){code=404;return err_json("VM not found: "+name);}
+     if(!fs::exists(dir/"opencore.qcow2")){code=409;return err_json("VM '"+name+"' has no opencore.qcow2; SIP settings cannot be changed.");}
+     lsm::runtime::CsrOptions csr;std::string err;
+     if(!lsm::runtime::parse_csr_options_json(body,csr,err)){code=400;return err_json(err);}
+     std::string apply_when=json_string(body,"apply_when");
+     if(apply_when.empty())apply_when="next_start";
+     if(apply_when!="now"&&apply_when!="next_start"){code=400;return err_json("apply_when must be now or next_start");}
+     bool running=show_running(vm_show(name));
+     std::string oc=(dir/"opencore.qcow2").string();
+     lsm::runtime::TemporaryCsrState st;
+     if(running){
+       if(apply_when=="now"){
+         code=409;
+         return "{\"ok\":false,\"needs_stop\":true,\"error\":\"VM '"+esc(name)+
+           "' is running. Stop it to apply SIP settings now, or queue them for the next start.\"}";
+       }
+       if(!lsm::runtime::queue_temporary_csr(root,name,oc,csr,st,err)){
+         code=409;return err_json("Could not queue SIP settings for "+name+": "+err);
+       }
+       return ok_json(true,",\"queued\":true,\"applies\":\"next-start\",\"sip\":"+sip_status_json(name,true));
+     }
+     if(!lsm::runtime::apply_temporary_csr(root,name,oc,csr,st,err)){
+       code=409;return err_json("Could not apply SIP settings to "+name+": "+err);
+     }
+     return ok_json(true,",\"queued\":false,\"applies\":\"next-start\",\"backup_path\":\""+
+       esc(st.backup_path)+"\",\"sip\":"+sip_status_json(name,false));
+   }
+   if(path=="/api/vm/sip/restore"&&method=="POST"){
+     build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     fs::path dir=vm_dir_for(name);
+     if(!fs::is_directory(dir)){code=404;return err_json("VM not found: "+name);}
+     std::string apply_when=json_string(body,"apply_when");
+     if(apply_when.empty())apply_when="next_start";
+     bool running=show_running(vm_show(name));
+     std::string oc=(dir/"opencore.qcow2").string();
+     std::string err;
+     if(running){
+       if(apply_when=="now"){
+         code=409;
+         return "{\"ok\":false,\"needs_stop\":true,\"error\":\"VM '"+esc(name)+
+           "' is running. Stop it to restore SIP settings now, or queue the restore for the next start.\"}";
+       }
+       lsm::runtime::TemporaryCsrState st;
+       if(!lsm::runtime::queue_csr_restore(root,name,oc,st,err)){
+         code=409;return err_json("Could not queue SIP restore for "+name+": "+err);
+       }
+       return ok_json(true,",\"queued\":true,\"applies\":\"next-start\",\"sip\":"+sip_status_json(name,true));
+     }
+     bool restored=false;
+     lsm::runtime::TemporaryCsrState st;
+     if(lsm::runtime::load_temporary_csr_state(root,name,st)){
+       if(!lsm::runtime::restore_temporary_csr(root,name,err,restored)){
+         code=409;return err_json("Could not restore SIP settings for "+name+": "+err);
+       }
+     }else{
+       // No recorded originals: restore SIP fully on from the newest
+       // backup's values when one exists, else just csr=0.
+       uint32_t target_csr=0;std::string target_boot;bool have_target=false;
+       std::error_code ec;std::string newest;fs::file_time_type newest_time{};
+       for(auto& e:fs::directory_iterator(dir,ec)){
+         std::string fn=e.path().filename().string();
+         if(fn.rfind("opencore.qcow2.bak",0)!=0)continue;
+         auto t=e.last_write_time(ec);if(ec)continue;
+         if(newest.empty()||t>newest_time){newest=e.path().string();newest_time=t;}
+       }
+       if(!newest.empty()){
+         bool present=false;
+         if(lsm::runtime::opencore_read_csr_qcow2(newest,target_csr,present,err)&&
+            lsm::runtime::opencore_read_boot_args_qcow2(newest,target_boot,present,err))
+           have_target=true;
+       }
+       lsm::runtime::CsrOptions csr;
+       csr.profile=csr_profile_for(target_csr);csr.value=target_csr;
+       csr.temporary=false;csr.boot_args=target_boot;
+       csr.boot_args_set=have_target;csr.boot_args_confirmed=true;
+       if(!lsm::runtime::apply_temporary_csr(root,name,oc,csr,st,err)){
+         code=409;return err_json("Could not restore SIP settings for "+name+": "+err);
+       }
+       lsm::runtime::clear_temporary_csr_state(root,name);
+       restored=true;
+     }
+     return ok_json(true,std::string(",\"queued\":false,\"restored\":")+
+       (restored?"true":"false")+",\"applies\":\"next-start\",\"sip\":"+
+       sip_status_json(name,false));
+   }
    if(method=="POST"&&path=="/api/vm/action"){
      build_cfg();std::string name=query_get(query,"name");if(name.empty())name=cfg.name;
      if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
@@ -1244,6 +1420,12 @@ struct Daemon{
      std::string show=vm_show(name);bool running=show_running(show);
      bool headless=running&&show.find("running headless")!=std::string::npos;
      std::string out;int rc=0;
+     if(!running&&(action=="start"||action=="desktop"||action=="restart")){
+       std::string sip_err;
+       if(!apply_pending_sip(name,sip_err)){
+         code=409;return err_json("Queued SIP settings could not be applied before starting "+name+": "+sip_err);
+       }
+     }
      if(action=="start"){
        if(running)return ok_json(true,",\"action\":\"already_running\"");
        rc=provisioner.reims("start --headless "+name,&out);
@@ -1450,6 +1632,9 @@ struct Daemon{
      bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
      bool headless=running&&show.find("running headless")!=std::string::npos;
      auto start_desktop=[&](const std::string& action)->std::string{
+       {std::string sip_err;
+        if(!apply_pending_sip(cfg.name,sip_err)){
+          code=409;return err_json("Queued SIP settings could not be applied before starting "+cfg.name+": "+sip_err);}}
        std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;int rc=provisioner.reims("start "+cfg.name,&out);
        if(rc!=0){code=409;return err_json("Could not start the macOS desktop for "+cfg.name+": "+failure_detail(out,rc,"reims-ctl start"));}
@@ -1497,6 +1682,9 @@ struct Daemon{
      // window; window mode starts headless and apps appear rootless via
      // the guest bridge/compositor.
      if(fs::exists(cfg.system_disk)&&fs::exists(cfg.opencore_disk)){
+       {std::string sip_err;
+        if(!apply_pending_sip(cfg.name,sip_err)){
+          code=409;return err_json("Queued SIP settings could not be applied before starting "+cfg.name+": "+sip_err);}}
        std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;std::string args="start "+cfg.name;
        if(settings.display_mode=="window")args+=" --headless";

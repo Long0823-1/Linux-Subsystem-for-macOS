@@ -5,9 +5,9 @@
 //
 // These are pure backend helpers: parsing/validation, storage inspection
 // and preparation, and the temporary-CSR state file. Callers (lsmd /
-// provisioner) decide when to apply them; apply_temporary_csr must only
-// ever be handed a freshly created VM's OpenCore image, never an existing
-// VM the user did not ask to modify.
+// provisioner / VM Settings) decide when to apply them. The same
+// machinery backs post-install SIP adjustment from VM Settings: apply
+// only ever touches the OpenCore image of the VM the user selected.
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -22,6 +22,7 @@ struct CsrOptions {
   uint32_t value = 0;           // resolved csr-active-config value
   bool temporary = true;        // restore the original after first boot
   std::string boot_args;        // extra boot-args; empty = leave unchanged
+  bool boot_args_set = false;   // true: set boot-args exactly (may clear)
   bool boot_args_confirmed = false;
 };
 
@@ -34,6 +35,8 @@ struct CsrOptions {
 //                       digits) or a JSON integer 0..0xFFFFFFFF
 //   csr_temporary       bool, default true
 //   boot_args           string, <=512 chars, no control characters
+//   boot_args_set       bool; true sets boot-args exactly (empty clears),
+//                       false (default) leaves them unchanged when empty
 //   boot_args_confirmed bool; required true when boot_args is non-empty
 // Wrong types / malformed values are errors, never silently defaulted.
 bool parse_csr_options_json(const std::string& body, CsrOptions& out,
@@ -113,9 +116,11 @@ bool ensure_reims_runtime_assets(
 std::string storage_info_json(const StorageInfo& info);
 
 // ---- temporary CSR state ---------------------------------------------------
-// Persisted at <root>/runtime/config/temporary-csr.conf (key=value) so a
+// Persisted per VM at <root>/runtime/config/sip/<vm>.conf (key=value) so
 // setup interrupted between applying the relaxed csr value and the first
-// boot can still restore the original values on resume.
+// boot, and post-install temporary SIP changes from VM Settings, can
+// still restore the original values. The legacy single file
+// <root>/runtime/config/temporary-csr.conf is still read for migration.
 
 struct TemporaryCsrState {
   std::string vm_name;
@@ -127,22 +132,38 @@ struct TemporaryCsrState {
   std::string applied_boot_args;
   bool temporary = true;
   bool boot_seen = false;
+  std::string backup_path;      // whole opencore.qcow2 backup before apply
+  bool pending_apply = false;   // queued while running; apply when stopped
+  std::string pending_profile;
+  uint32_t pending_csr = 0;
+  std::string pending_boot_args;
+  bool pending_boot_args_set = false;
+  bool pending_temporary = true;
+  bool pending_restore = false; // queued restore while running
 };
 
 bool save_temporary_csr_state(const std::string& root,
                               const TemporaryCsrState& state,
                               std::string& error);
-// False when no (readable) state file exists.
+// False when no (readable) state file exists. The vm_name overload reads
+// that VM's state (falling back to the legacy single file when it names
+// the same VM); the root-only overload reads the legacy file.
 bool load_temporary_csr_state(const std::string& root,
                               TemporaryCsrState& state);
+bool load_temporary_csr_state(const std::string& root,
+                              const std::string& vm_name,
+                              TemporaryCsrState& state);
 void clear_temporary_csr_state(const std::string& root);
+void clear_temporary_csr_state(const std::string& root,
+                               const std::string& vm_name);
 
 // Record the current csr/boot-args of opencore_qcow2, apply the chosen
 // values (skipping writes that would not change anything) and persist
 // the state first, so restore works even if applying fails halfway.
 // Re-running for the same OpenCore image (setup resume) keeps the
 // originally recorded values instead of mistaking the already-relaxed
-// values for the originals. New VMs only; see header comment.
+// values for the originals. A whole-image backup of opencore.qcow2 is
+// kept beside it and recorded in state.backup_path.
 bool apply_temporary_csr(const std::string& root, const std::string& vm_name,
                          const std::string& opencore_qcow2,
                          const CsrOptions& options, TemporaryCsrState& state,
@@ -154,5 +175,24 @@ bool apply_temporary_csr(const std::string& root, const std::string& vm_name,
 // success. On failure the state file is kept so restore can be retried.
 bool restore_temporary_csr(const std::string& root, std::string& error,
                            bool& restored);
+bool restore_temporary_csr(const std::string& root,
+                           const std::string& vm_name, std::string& error,
+                           bool& restored);
+
+// Queue a SIP change for a running VM: records the current values as
+// the originals and stores the request; apply_pending_csr performs it
+// once the VM is stopped (before its next start). Queueing a restore
+// works the same way via queue_csr_restore.
+bool queue_temporary_csr(const std::string& root, const std::string& vm_name,
+                         const std::string& opencore_qcow2,
+                         const CsrOptions& options, TemporaryCsrState& state,
+                         std::string& error);
+bool queue_csr_restore(const std::string& root, const std::string& vm_name,
+                       const std::string& opencore_qcow2,
+                       TemporaryCsrState& state, std::string& error);
+// Perform a queued apply/restore for vm_name. No-op success with
+// applied=false when nothing is queued. Assumes the VM is stopped.
+bool apply_pending_csr(const std::string& root, const std::string& vm_name,
+                       std::string& error, bool& applied);
 
 }  // namespace lsm::runtime

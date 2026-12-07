@@ -11,6 +11,7 @@
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
+#include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/tcc_grant.hpp"
 #include "lsm/version.hpp"
@@ -173,6 +174,11 @@ void usage(){
   <<"                          Copy a complete LSM VM (disk/OpenCore/firmware/settings); source is never modified\n"
   <<"  lsm vm export <name> <dest-folder> [--no-runtime]  Export a stopped VM as <name>.lsm-vm (disk copied as-is)\n"
   <<"  lsm vm delete <name> --confirm <name> [--stop]  Permanently delete a VM folder (cannot be undone)\n"
+  <<"  lsm vm sip show <name>  Show SIP csr-active-config/boot-args and pending state\n"
+  <<"  lsm vm sip apply <name> --profile sip|minimal|oclp|custom [--custom 0xFFF]\n"
+  <<"                          [--temporary|--permanent] [--boot-args TEXT --confirm-boot-args] [--queue]\n"
+  <<"                          Adjust SIP after install; backup kept, applies at next start\n"
+  <<"  lsm vm sip restore <name> [--queue]  Restore the original SIP setting (backup kept)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
   <<"  lsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
@@ -718,6 +724,119 @@ int main(int argc,char** argv){
               <<" GiB). This cannot be undone.\n";
      return 0;
    }
+
+   if(sub=="sip"&&argc>=5){
+     std::string action=argv[3],name=argv[4];
+     std::string root=lsm::core::resolve_lsm_root();
+     fs::path dir=fs::path(root)/"runtime"/"reims-ctl"/"vms"/name;
+     fs::path oc=dir/"opencore.qcow2";
+     if(action=="show"){
+       if(daemon_up()){
+         std::string resp=http_request("GET","/api/vm/sip?name="+name);
+         std::cout<<resp<<"\n";
+         return resp.find("\"ok\":true")!=std::string::npos?0:1;
+       }
+       uint32_t csr=0;bool present=false;std::string boot,err;
+       if(!opencore_read_csr_qcow2(oc.string(),csr,present,err)||
+          !opencore_read_boot_args_qcow2(oc.string(),boot,present,err)){
+         std::cerr<<"Error: "<<err<<"\n";return 1;
+       }
+       char hex[16];snprintf(hex,sizeof hex,"0x%X",csr);
+       std::cout<<"VM: "<<name<<"\ncsr-active-config: "<<hex
+                <<"\nboot-args: "<<(boot.empty()?"(empty)":boot)<<"\n";
+       TemporaryCsrState st;
+       if(load_temporary_csr_state(root,name,st)){
+         char ohex[16];snprintf(ohex,sizeof ohex,"0x%X",st.original_csr);
+         std::cout<<"temporary: "<<(st.temporary?"yes":"no")
+                  <<"\noriginal csr-active-config: "<<ohex
+                  <<"\noriginal boot-args: "
+                  <<(st.original_boot_args.empty()?"(empty)":st.original_boot_args)
+                  <<"\npending apply: "<<(st.pending_apply?"yes":"no")
+                  <<"\npending restore: "<<(st.pending_restore?"yes":"no")
+                  <<"\nbackup: "<<st.backup_path<<"\n";
+       }
+       return 0;
+     }
+     if(action!="apply"&&action!="restore"){
+       std::cerr<<"usage: lsm vm sip show|apply|restore <name> ...\n";return 2;
+     }
+     CsrOptions opt;bool queue=false,boot_set=false;
+     std::string profile,custom,boot_args;
+     for(int i=5;i<argc;++i){
+       std::string a=argv[i];
+       if(a=="--profile"&&i+1<argc)profile=argv[++i];
+       else if(a=="--custom"&&i+1<argc)custom=argv[++i];
+       else if(a=="--temporary")opt.temporary=true;
+       else if(a=="--permanent")opt.temporary=false;
+       else if(a=="--boot-args"&&i+1<argc){boot_args=argv[++i];boot_set=true;}
+       else if(a=="--confirm-boot-args")opt.boot_args_confirmed=true;
+       else if(a=="--queue")queue=true;
+       else{std::cerr<<"Error: unknown vm sip argument: "<<a<<"\n";return 2;}
+     }
+     if(action=="apply"){
+       if(profile.empty()){
+         std::cerr<<"Error: --profile sip|minimal|oclp|custom is required.\n";return 2;
+       }
+       std::string body="{\"csr_profile\":\""+json_esc(profile)+
+         "\",\"csr_custom\":\""+json_esc(custom)+
+         "\",\"csr_temporary\":"+(opt.temporary?"true":"false")+
+         ",\"boot_args\":\""+json_esc(boot_args)+
+         "\",\"boot_args_set\":"+(boot_set?"true":"false")+
+         ",\"boot_args_confirmed\":"+(opt.boot_args_confirmed?"true":"false")+"}";
+       std::string err;
+       if(!parse_csr_options_json(body,opt,err)){
+         std::cerr<<"Error: "<<err<<"\n";return 2;
+       }
+       opt.boot_args_set=boot_set;
+     }
+     if(daemon_up()){
+       std::string body;
+       if(action=="apply"){
+         body="{\"csr_profile\":\""+json_esc(opt.profile)+
+           "\",\"csr_custom\":\""+json_esc(custom)+
+           "\",\"csr_temporary\":"+(opt.temporary?"true":"false")+
+           ",\"boot_args\":\""+json_esc(opt.boot_args)+
+           "\",\"boot_args_set\":"+(opt.boot_args_set?"true":"false")+
+           ",\"boot_args_confirmed\":"+(opt.boot_args_confirmed?"true":"false")+
+           ",\"apply_when\":\"next_start\"}";
+       }else body="{\"apply_when\":\"next_start\"}";
+       std::string resp=http_request("POST",
+         "/api/vm/sip"+std::string(action=="restore"?"/restore":"")+"?name="+name,body);
+       std::cout<<resp<<"\n";
+       return resp.find("\"ok\":true")!=std::string::npos?0:1;
+     }
+     VmDeleteInfo info;std::string err;
+     bool running=vm_delete_inspect(root,name,info,err)&&info.running;
+     TemporaryCsrState st;
+     if(running&&!queue){
+       std::cerr<<"Error: VM '"<<name<<"' is running; stop it first or pass --queue "
+                  "to apply at the next start.\n";return 1;
+     }
+     bool ok=false;
+     if(action=="apply"){
+       ok=running?queue_temporary_csr(root,name,oc.string(),opt,st,err)
+                 :apply_temporary_csr(root,name,oc.string(),opt,st,err);
+       if(ok){
+         char hex[16];snprintf(hex,sizeof hex,"0x%X",opt.value);
+         std::cout<<(running?"Queued":"Applied")<<" SIP csr-active-config "<<hex
+                  <<" ("<<opt.profile<<", "<<(opt.temporary?"temporary":"permanent")
+                  <<") for VM '"<<name<<"'; applies at next start.\n";
+         if(!st.backup_path.empty())std::cout<<"Backup: "<<st.backup_path<<"\n";
+       }
+     }else if(running){
+       ok=queue_csr_restore(root,name,oc.string(),st,err);
+       if(ok)std::cout<<"Queued SIP restore for VM '"<<name
+                      <<"'; applies at next start.\n";
+     }else{
+       bool restored=false;
+       ok=restore_temporary_csr(root,name,err,restored);
+       if(ok)std::cout<<(restored?"Restored original SIP setting for VM '"
+                                 :"No temporary SIP setting recorded for VM '")
+                      <<name<<"'.\n";
+     }
+     if(!ok){std::cerr<<"Error: "<<err<<"\n";return 1;}
+     return 0;
+   }
    if((sub=="inspect"||sub=="import")&&argc>=4){
      std::vector<VmImportCandidate> candidates;std::string err;
      if(!vm_import_inspect(argv[3],candidates,err)){std::cerr<<"Error: "<<err<<"\n";return 1;}
@@ -757,7 +876,7 @@ int main(int argc,char** argv){
                             "could not be mounted (rc="<<iso_rc<<"). Retry with: lsm agent-iso mount\n";
      return 0;
    }
-   std::cerr<<"usage: lsm vm inspect|import|delete ...\n";return 2;
+   std::cerr<<"usage: lsm vm inspect|import|export|delete|sip ...\n";return 2;
  }
 
  if(cmd=="guest-session"){
