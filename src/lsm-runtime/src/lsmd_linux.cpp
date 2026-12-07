@@ -2384,7 +2384,10 @@ struct Daemon{
    int tick=0;
    while(!g_stop){
      std::this_thread::sleep_for(std::chrono::seconds(2));
-     send_capture_density();
+     // Force a resend every ~30 s: a restarted guest agent resets its
+     // capture density to 1.0, and a fast restart can slip past the
+     // disconnect check, leaving frames at nominal density forever.
+     send_capture_density(tick%15==14);
      if(++tick%5==0)csr_restore_tick();
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();

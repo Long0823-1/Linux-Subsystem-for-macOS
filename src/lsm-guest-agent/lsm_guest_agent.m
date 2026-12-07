@@ -191,11 +191,15 @@ static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
     if (prev && dims && dims[0].unsignedIntValue == w &&
         dims[1].unsignedIntValue == h && prev.length == (size_t)stride * h) {
         const uint8_t *old = prev.bytes;
+        uint32_t changed = 0;
         for (uint32_t y = 0; y < h; y++) {
             if (memcmp(old + (size_t)y * stride, pixels + (size_t)y * stride,
                        stride) != 0) {
                 if (y0 < 0) y0 = (int32_t)y;
                 y1 = (int32_t)y + 1;
+                // Once >80% of rows changed the span is the full frame
+                // anyway; stop scanning (scrolling hits this early).
+                if (++changed * 5 >= h * 4 && y0 == 0) { y1 = (int32_t)h; break; }
             }
         }
         if (y0 < 0) return YES; // identical frame: nothing to present
@@ -579,18 +583,11 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         // streams delivered no frames on this guest, and screenshot
         // polling costs ~180 ms/frame. The stream covers only the
         // union of visible windows (sourceRect): streaming the whole
-        // 4K-backed display made WindowServer composite and copy
-        // ~22 MB per frame for a few small windows.
+        // 4K-backed display is composited by WindowServer regardless.
+        (void)rect;
         if (g_focus_stream && fabsf(g_focus_stream.density - density) < 0.01f &&
-            !g_focus_stream.failed) {
-            CGRect have = g_focus_stream.sourceRect;
-            BOOL covers = CGRectContainsRect(have, rect);
-            double haveArea = have.size.width * have.size.height;
-            double needArea = MAX(1.0, rect.size.width * rect.size.height);
-            if (covers && haveArea < needArea * 4.0) return;
-            if (!covers && [g_focus_stream.startedAt timeIntervalSinceNow] > -1.0)
-                return; // avoid restart churn while windows move
-        }
+            !g_focus_stream.failed)
+            return;
         if (g_stream_last_fail && [g_stream_last_fail timeIntervalSinceNow] > -2.0 &&
             (!g_focus_stream || g_focus_stream.failed))
             return; // back off after a dead stream; polling meanwhile
@@ -605,26 +602,24 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
             return;
         SCDisplay *display = content.displays.firstObject;
         if (!display) return;
-        // Pad the union so small window moves do not restart the stream.
-        CGRect src = CGRectInset(rect, -64, -64);
-        src = CGRectIntersection(src,
-            CGRectMake(0, 0, display.width, display.height));
-        if (CGRectIsEmpty(src))
-            src = CGRectMake(0, 0, display.width, display.height);
+        // NOTE: sourceRect-limited streams went silent after ~25
+        // frames on this guest (idle callbacks stop), so the stream
+        // stays full-display; the retained pixel buffer removed the
+        // per-callback full-frame copy that made that expensive.
+        CGRect src = CGRectMake(0, 0, display.width, display.height);
         LsmWindowStream *ws = [LsmWindowStream new];
         ws.wid = 0; ws.density = density; ws.sourceRect = src;
         ws.size = src.size;
         SCContentFilter *filter = [[SCContentFilter alloc]
             initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-        cfg.sourceRect = src;
         cfg.width = (size_t)MAX(1, lround(src.size.width * density));
         cfg.height = (size_t)MAX(1, lround(src.size.height * density));
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
         cfg.minimumFrameInterval = CMTimeMake(1, 60);
-        cfg.queueDepth = 8;
+        cfg.queueDepth = 3;
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
                                               configuration:cfg delegate:ws];
         NSError *err = nil;
@@ -1157,7 +1152,7 @@ int main(int argc, const char *argv[]) {
                     // queue behind mouse moves), then pace ~60 Hz.
                     if (!drain_input(client, &lastPasteboardCount)) break;
                     fd_set rfds; FD_ZERO(&rfds); FD_SET(client, &rfds);
-                    struct timeval tv = {0, 4000};
+                    struct timeval tv = {0, 1000};
                     select(client + 1, &rfds, NULL, NULL, &tv);
                 }
             }
