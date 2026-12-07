@@ -414,7 +414,10 @@ struct Daemon{
      return false;
    }
    wake_vm_best_effort();
-   if(bridge.is_connected()&&send_launch_app(info))return true;
+   // bridge.is_connected() only means the QEMU hostfwd accepted a TCP
+   // connection; sending before the agent's first frame loses the request
+   // (measured on Arch: events_sent=1, frames_received=0, no window).
+   if(bridge.is_connected()&&bridge.frames_received()>0&&send_launch_app(info))return true;
 
    bool running=show_running(vm_show(cfg.name));
    if(!running){
@@ -447,7 +450,7 @@ struct Daemon{
      while(std::chrono::steady_clock::now()<deadline){
        ensure_compositor();
        add_hostfwds();
-       if(bridge.is_connected()&&send_launch_app(info)){
+       if(bridge.is_connected()&&bridge.frames_received()>0&&send_launch_app(info)){
          daemon_log("launch_app: sent "+info.id+" after guest agent connected");
          return;
        }
