@@ -37,6 +37,14 @@ Verified on real hardware:
   guest-agent install (no user toggle), and Calculator/TextEdit
   windows presented live frames on the Linux desktop.
 - Clipboard sharing with the real guest in both directions.
+- Installed-app discovery with icons: Manager **Refresh apps** (or
+  `lsm apps-sync`) lists apps from `/Applications`,
+  `/System/Applications` (including Utilities), `~/Applications`, and
+  Finder, with name, bundle ID, version, and path. Icons are rendered
+  in macOS (so `CFBundleIconFile`, `CFBundleIconName`, and `Assets.car`
+  all work), cached as PNGs on Linux, shown in Mac Apps with search and
+  last-fetched time, and written to Linux shortcuts as `Icon=`.
+  Cached apps/icons remain visible while the guest is disconnected.
 - Auto-login, Dock visibility and powernap suppression after guest
   reboot; headless-to-desktop restart from Mac Apps.
 - Post-install SIP adjustment in VM Settings (or `lsm vm sip

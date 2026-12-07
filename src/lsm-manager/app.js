@@ -46,7 +46,7 @@ const SYSTEM_APPS = [
 const SYSTEM_APP_IDS = new Set(SYSTEM_APPS.map((app) => app.id));
 
 const state = {
-  apps: [], runtime: "unknown", setup: null, busy: new Set(), running: new Set(),
+  apps: [], appsStatus: null, appsQuery: "", runtime: "unknown", setup: null, busy: new Set(), running: new Set(),
   menuFor: null, install: null, lastJobSeen: 0, justInstalled: new Set(), glow: new Map(),
 };
 
@@ -128,10 +128,11 @@ function makeTile(app, i, firstPaint) {
   node.dataset.id = app.id;
   if (firstPaint) node.style.setProperty("--i", i); else node.style.animation = "none";
   node.querySelector(".tile-name").textContent = app.name;
-  node.title = `${app.name} ${app.version || ""}`.trim();
+  node.title = [app.name, app.version, app.path || app.bundle_path].filter(Boolean).join(" · ");
   const img = node.querySelector("img");
   img.crossOrigin = "anonymous";
-  img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}`;
+  img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&v=${encodeURIComponent(app.last_synced_at || app.version || "")}`;
+  node.dataset.iconVersion = app.last_synced_at || app.version || "";
   img.onload = () => {
     img.hidden = false;
     node.querySelector(".fallback-icon")?.remove();
@@ -139,11 +140,12 @@ function makeTile(app, i, firstPaint) {
     node.style.setProperty("--glow", sampleGlow(img, app.id));
   };
   img.onerror = () => {
-    if (node.querySelector(".fallback-icon")) return;
-    const f = document.createElement("span");
-    f.className = "fallback-icon"; f.textContent = initials(app.name);
-    img.hidden = true; img.after(f);
-    node.dataset.iconRetry = String(Date.now() + 30000);
+    if (!node.querySelector(".fallback-icon")) {
+      const f = document.createElement("span");
+      f.className = "fallback-icon"; f.textContent = initials(app.name);
+      img.hidden = true; img.after(f);
+    }
+    node.dataset.iconRetry = String(Date.now() + 120000);
   };
   if (state.glow.has(app.id)) node.style.setProperty("--glow", state.glow.get(app.id));
   if (state.justInstalled.has(app.id)) { node.classList.add("pop"); state.justInstalled.delete(app.id); }
@@ -154,15 +156,32 @@ function makeTile(app, i, firstPaint) {
 }
 
 function syncTileState(node, app) {
-  if (node.dataset.iconRetry && Date.now() >= Number(node.dataset.iconRetry)) {
-    node.dataset.iconRetry = String(Date.now() + 30000);
-    node.querySelector("img").src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&t=${Date.now()}`;
+  const nameEl = node.querySelector(".tile-name");
+  if (nameEl && nameEl.textContent !== app.name) nameEl.textContent = app.name;
+  const version = app.last_synced_at || app.version || "";
+  const retryDue = node.dataset.iconRetry && Date.now() >= Number(node.dataset.iconRetry);
+  if (node.dataset.iconVersion !== version || retryDue) {
+    node.dataset.iconVersion = version;
+    node.dataset.iconRetry = String(Date.now() + 120000);
+    // Preload off-screen and swap only on success: no flicker, and the
+    // current icon/fallback stays visible while the new one loads.
+    const probe = new Image();
+    probe.crossOrigin = "anonymous";
+    probe.onload = () => {
+      const img = node.querySelector("img");
+      img.src = probe.src;
+      img.hidden = false;
+      node.querySelector(".fallback-icon")?.remove();
+      delete node.dataset.iconRetry;
+      node.style.setProperty("--glow", sampleGlow(probe, app.id));
+    };
+    probe.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&v=${encodeURIComponent(version)}&t=${Date.now()}`;
   }
   const busy = state.busy.has(app.id);
   const running = state.running.has(app.name);
   node.toggleAttribute("data-busy", busy);
   node.toggleAttribute("data-running", running && !busy);
-  const note = busy ? "Opening…" : running ? "Open" : app.requires_arm64_translation ? "Apple silicon only" : "";
+  const note = busy ? "Opening…" : running ? "Open" : app.requires_arm64_translation ? "Apple silicon only" : (app.version ? `Version ${app.version}` : "");
   const el = node.querySelector(".tile-note");
   if (el.textContent !== note) el.textContent = note;
 }
@@ -181,18 +200,46 @@ function installTile(job) {
   node.querySelector(".tile-note").textContent = job.stage || "Installing…";
 }
 
+function appMatches(app) {
+  const q = state.appsQuery.trim().toLowerCase();
+  if (!q) return true;
+  return [app.name, app.id, app.version, app.path, app.bundle_path]
+    .filter(Boolean).join(" ").toLowerCase().includes(q);
+}
+function renderAppsSyncState() {
+  const el = $("apps-sync-state");
+  if (!el) return;
+  const st = state.appsStatus || {};
+  const when = st.last_synced_at ? new Date(st.last_synced_at).toLocaleString() : "";
+  const text = st.last_synced_at
+    ? `${st.count ?? state.apps.length} installed apps · ${st.icon_count ?? 0} icons · last fetched ${when}` +
+      (st.guest_connected ? "" : " · showing cache (guest not connected)")
+    : state.apps.length
+      ? `${state.apps.length} cached apps · use Refresh apps to fetch the installed list and icons`
+      : "No cached apps yet · start macOS, then use Refresh apps";
+  if (el.textContent !== text) el.textContent = text;
+}
+let lastAppsRenderKey = "";
 function renderApps() {
+  renderAppsSyncState();
   const shelf = $("shelf");
+  const renderKey = JSON.stringify([
+    state.apps, state.appsQuery, [...state.busy], [...state.running],
+    state.install && state.install.running ? [state.install.file, state.install.percent, state.install.stage] : null,
+  ]);
+  if (renderKey === lastAppsRenderKey && shelf.dataset.painted) return;
+  lastAppsRenderKey = renderKey;
   const installing = state.install && state.install.running;
   // The shelf also contains the built-in app suggestions and Add app on a fresh install.
   $("empty").hidden = true;
   shelf.hidden = false;
   $("count").hidden = state.apps.length === 0;
-  $("count").textContent = state.apps.length;
+  if ($("count").textContent !== String(state.apps.length))
+    $("count").textContent = state.apps.length;
 
   // Keyed update: tiles stay put (no re-entrance animation) when only their state changes.
   const firstPaint = !shelf.dataset.painted; shelf.dataset.painted = "1";
-  const libraryApps = state.apps.filter((app) => !SYSTEM_APP_IDS.has(app.id));
+  const libraryApps = state.apps.filter((app) => !SYSTEM_APP_IDS.has(app.id) && appMatches(app));
   const keep = new Set(libraryApps.map((a) => a.id));
   shelf.querySelectorAll(".tile[data-id]").forEach((n) => { if (!keep.has(n.dataset.id)) n.remove(); });
   libraryApps.forEach((app, i) => {
@@ -211,7 +258,7 @@ function renderApps() {
   // Apps that come with macOS, offered until they're in the library.
   for (const b of BUILTIN_APPS) {
     let s = shelf.querySelector(`.suggest-tile[data-builtin="${b.id}"]`);
-    const show = !state.apps.some((a) => a.id === b.id) && !(installing && state.install.file === b.path.split("/").pop());
+    const show = appMatches(b) && !state.apps.some((a) => a.id === b.id) && !(installing && state.install.file === b.path.split("/").pop());
     if (!show) { s?.remove(); continue; }
     if (!s) {
       s = document.createElement("button");
@@ -222,7 +269,8 @@ function renderApps() {
       s.title = `Add ${b.name} to your apps`;
       s.onclick = () => addBuiltin(b);
     }
-    shelf.appendChild(s);
+    if (s.parentNode !== shelf || s.nextSibling?.classList?.contains("tile") === false)
+      shelf.appendChild(s);
   }
 
   // A dashed "Add app" tile always closes the shelf.
@@ -235,7 +283,8 @@ function renderApps() {
                      <span class="tile-name">Add app</span><span class="tile-note">or drop a file</span>`;
     add.onclick = addApp;
   }
-  shelf.appendChild(add);
+  if (add.parentNode !== shelf || shelf.lastElementChild !== add)
+    shelf.appendChild(add);
 }
 
 function renderSystemApps(shelf) {
@@ -260,8 +309,10 @@ function renderSystemApps(shelf) {
     attachTilt(folder);
     shelf.appendChild(folder);
   }
+  let visibleSystemApps = 0;
   for (const app of SYSTEM_APPS) {
     const registered = state.apps.find((entry) => entry.id === app.id);
+    if (appMatches(registered || app)) visibleSystemApps++;
     const visible = registered || { ...app, builtin: true };
     let tile = $("system-apps-grid").querySelector(`.tile[data-id="${app.id}"]`);
     // Replace the initial shortcut once its real icon and launch entry arrive.
@@ -271,13 +322,25 @@ function renderSystemApps(shelf) {
       tile.dataset.registered = String(!!registered);
       $("system-apps-grid").appendChild(tile);
     }
+    const hidden = !appMatches(visible);
+    if (tile.hidden !== hidden) tile.hidden = hidden;
     syncTileState(tile, visible);
     const mini = folder.querySelector(`.folder-mini[data-id="${app.id}"]`);
     if (registered && mini && !mini.dataset.registered) {   // only the first four have a preview
       mini.dataset.registered = "1";
-      mini.querySelector("img").src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&ready=1`;
+      const probe = new Image();
+      probe.onload = () => {
+        const img = mini.querySelector("img");
+        img.src = probe.src; img.hidden = false;
+        mini.querySelector("span").hidden = true;
+      };
+      probe.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&ready=1`;
     }
   }
+  const folderNote = state.appsQuery
+    ? `${visibleSystemApps} matching apps` : `${SYSTEM_APPS.length} apps`;
+  const folderNoteEl = folder.querySelector(".tile-note");
+  if (folderNoteEl.textContent !== folderNote) folderNoteEl.textContent = folderNote;
 }
 
 async function openApp(app) {
@@ -1311,15 +1374,49 @@ function toast(msg, tone = "") {
 
 // ---------- polling ----------
 async function refreshApps() {
-  try { state.apps = await api("/api/apps"); if (!Array.isArray(state.apps)) state.apps = []; } catch { state.apps = []; }
+  try {
+    const [apps, status] = await Promise.all([api("/api/apps"), api("/api/apps/status")]);
+    state.apps = Array.isArray(apps) ? apps : [];
+    state.appsStatus = status && status.ok ? status : null;
+  } catch {
+    // Keep the cached list on screen if the daemon is briefly unavailable.
+    if (!Array.isArray(state.apps)) state.apps = [];
+  }
   renderApps();
 }
+async function syncGuestApps() {
+  const button = $("refresh-apps");
+  button.disabled = true;
+  button.textContent = "Fetching…";
+  try {
+    const r = await api("/api/apps/sync-guest", { method: "POST", body: "{}" });
+    if (!r.ok) {
+      toast(`${r.error || "Couldn't fetch installed apps."} Showing cached apps.`, "bad");
+      return;
+    }
+    await refreshApps();
+    toast(`Fetched ${r.synced} installed apps and icons.`, "ok");
+  } catch {
+    toast("Couldn't fetch installed apps. Showing cached apps.", "bad");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Refresh apps";
+  }
+}
+$("refresh-apps").onclick = syncGuestApps;
+$("apps-search").addEventListener("input", (e) => {
+  state.appsQuery = e.target.value;
+  renderApps();
+});
 async function refreshRuntime() {
   try {
     const [vm, setup, wins] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows")]);
     state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
     state.setup = setup;
-    state.running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
+    const running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
+    state.runningChanged =
+      running.size !== state.running.size || [...running].some((t) => !state.running.has(t));
+    state.running = running;
     if (vm.ram_mb) {
       const used = vm.working_set_mb || 0;
       $("rt-mem").textContent = used
@@ -1329,7 +1426,7 @@ async function refreshRuntime() {
     }
   } catch { state.runtime = "unknown"; }
   renderStatus();
-  renderApps();
+  if (state.runningChanged) renderApps();
 }
 
 // The runtime's disk speed matters more than anything else. Say so once if it's a hard disk.
@@ -1356,9 +1453,10 @@ refreshApps();
 refreshRuntime();
 pollInstall();
 checkStorage();
-setInterval(refreshRuntime, 2500);
-// Pick up App Store registrations even if an automatic job starts and finishes between polls.
-setInterval(refreshApps, 10000);
+setInterval(() => { if (!document.hidden) refreshRuntime(); }, 5000);
+// Pick up App Store registrations; cached rendering makes this cheap and
+// the signature guard prevents any repaint when nothing changed.
+setInterval(() => { if (!document.hidden) refreshApps(); }, 30000);
 
 // Deep links: #settings opens general Settings; #vm-settings opens the
 // per-VM settings sheet; #vm-settings-sip opens it at the SIP section.
@@ -1385,4 +1483,4 @@ async function pollPermissions() {
   } catch (_) {}
 }
 pollPermissions();
-setInterval(pollPermissions, 5000);
+setInterval(() => { if (!document.hidden) pollPermissions(); }, 15000);

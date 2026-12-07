@@ -3,29 +3,71 @@
 #include "lsm/shell_integration.hpp"
 #include "lsm/paths.hpp"
 #include "lsm/qmp_unix.hpp"
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace lsm::runtime {
+namespace fs = std::filesystem;
 
 std::string guest_app_list_remote_command() {
-  return "for d in /Applications /System/Applications \"$HOME/Applications\"; do "
-         "[ -d \"$d\" ] || continue; "
-         "for app in \"$d\"/*.app; do [ -d \"$app\" ] || continue; "
-         "plist=\"$app/Contents/Info.plist\"; "
-         "id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$plist\" 2>/dev/null || true); "
-         "[ -n \"$id\" ] || continue; "
-         "name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' \"$plist\" 2>/dev/null || "
-         "/usr/libexec/PlistBuddy -c 'Print :CFBundleName' \"$plist\" 2>/dev/null || basename \"$app\" .app); "
-         "ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \"$plist\" 2>/dev/null || true); "
-         "printf '%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$name\" \"$ver\" \"$app\"; "
-         "done; done";
+  // One level of grouping folders (Utilities etc.) under each standard
+  // location, plus Finder. -prune keeps find out of bundle internals.
+  return "for spec in '/Applications 2' '/System/Applications 3' \"$HOME/Applications 2\"; do "
+         "set -- $spec; d=$1; depth=$2; [ -d \"$d\" ] || continue; "
+         "find \"$d\" -maxdepth \"$depth\" -type d -name '*.app' -prune -print 2>/dev/null; "
+         "done; [ -d /System/Library/CoreServices/Finder.app ] && echo /System/Library/CoreServices/Finder.app; "
+         "true";
 }
+
+namespace {
+std::string shell_quote(const std::string& value) {
+  std::string out = "'";
+  for (char c : value) {
+    if (c == '\'') out += "'\\''";
+    else out += c;
+  }
+  return out + "'";
+}
+
+std::string js_quote(const std::string& value) {
+  std::string out = "\"";
+  for (char c : value) {
+    if (c == '"' || c == '\\') out += '\\';
+    if (c == '\n' || c == '\r') continue;
+    out += c;
+  }
+  return out + "\"";
+}
+
+bool valid_bundle_id(const std::string& id) {
+  if (id.empty()) return false;
+  for (unsigned char c : id)
+    if (!(std::isalnum(c) || c == '.' || c == '-' || c == '_')) return false;
+  return true;
+}
+
+std::string utc_now_iso() {
+  std::time_t now = std::time(nullptr);
+  std::tm tm{};
+  gmtime_r(&now, &tm);
+  char buf[32]{};
+  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  return buf;
+}
+} // namespace
 
 std::vector<AppBundleInfo> parse_guest_app_list(const std::string& text) {
   std::vector<AppBundleInfo> apps;
+  std::set<std::string> seen;
   std::istringstream in(text);
   std::string line;
   while (std::getline(in, line)) {
@@ -46,13 +88,59 @@ std::vector<AppBundleInfo> parse_guest_app_list(const std::string& text) {
     info.name = fields[1].empty() ? fields[0] : fields[1];
     info.version = fields[2];
     info.bundle_path = fields[3];
-    // Bundle IDs become .desktop Exec arguments; keep them conservative.
-    bool ok = !info.id.empty() && info.bundle_path.rfind("/", 0) == 0;
-    for (unsigned char c : info.id)
-      if (!(std::isalnum(c) || c == '.' || c == '-' || c == '_')) ok = false;
-    if (ok) apps.push_back(info);
+    info.source = "guest";
+    if (fields.size() > 4 && !fields[4].empty()) {
+      info.icon_source = "CFBundleIconFile";
+      info.icon_path = info.bundle_path + "/Contents/Resources/" + fields[4];
+      if (fields[4].find('.') == std::string::npos) info.icon_path += ".icns";
+    } else if (fields.size() > 5 && !fields[5].empty()) {
+      info.icon_source = "CFBundleIconName";
+      info.icon_path = info.bundle_path + "/Contents/Resources/Assets.car";
+    } else if (fields.size() > 6 && fields[6] == "1") {
+      info.icon_source = "Assets.car";
+      info.icon_path = info.bundle_path + "/Contents/Resources/Assets.car";
+    }
+    bool ok = valid_bundle_id(info.id) && info.bundle_path.rfind("/", 0) == 0 &&
+              info.bundle_path.find("..") == std::string::npos;
+    if (ok && seen.insert(info.id).second) apps.push_back(info);
   }
   return apps;
+}
+
+std::string guest_app_icon_archive_remote_command(
+    const std::vector<AppBundleInfo>& apps) {
+  // NSWorkspace resolves the same icon Finder shows, including
+  // CFBundleIconName/Assets.car apps with no .icns. sips is the fallback
+  // for a plain .icns. Failures are per-app; the archive still returns.
+  std::string script =
+      "tmp=$(mktemp -d /tmp/lsm-app-icons.XXXXXX) || exit 1; "
+      "archive=/tmp/lsm-app-icons.tgz; rm -f \"$archive\"; ";
+  for (const auto& app : apps) {
+    if (!valid_bundle_id(app.id)) continue;
+    std::string js =
+        "ObjC.import('AppKit');"
+        "var img=$.NSWorkspace.sharedWorkspace.iconForFile(" +
+        js_quote(app.bundle_path) +
+        ");if(img){img.size=$.NSMakeSize(256,256);"
+        "var rep=$.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);"
+        "var png=rep.representationUsingTypeProperties(4,$());"
+        "if(png)png.writeToFileAtomically(" +
+        js_quote("") + "+$.NSProcessInfo.processInfo.environment.objectForKey('LSM_ICON_OUT').js,true);}";
+    script += "LSM_ICON_OUT=\"$tmp/" + app.id + ".png\" osascript -l JavaScript -e " +
+              shell_quote(js) + " >/dev/null 2>&1 || true; ";
+    if (!app.icon_path.empty() &&
+        app.icon_path.size() > 5 &&
+        app.icon_path.substr(app.icon_path.size() - 5) == ".icns") {
+      script += "[ -s \"$tmp/" + app.id + ".png\" ] || sips -s format png " +
+                shell_quote(app.icon_path) + " --out \"$tmp/" + app.id +
+                ".png\" >/dev/null 2>&1 || true; ";
+    }
+    script += "[ -s \"$tmp/" + app.id + ".png\" ] || rm -f \"$tmp/" + app.id + ".png\"; ";
+  }
+  script +=
+      "tar -czf \"$archive\" -C \"$tmp\" . >/dev/null 2>&1; rc=$?; "
+      "rm -rf \"$tmp\"; [ $rc -eq 0 ] && echo \"$archive\"; exit $rc";
+  return script;
 }
 
 namespace {
@@ -79,7 +167,89 @@ int run_capture(const std::vector<std::string>& argv, std::string& out) {
   int st = 0; ::waitpid(pid, &st, 0);
   return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
+
+std::vector<std::string> ssh_base_argv(int ssh_port, const std::string& key_path) {
+  std::vector<std::string> argv = {"ssh", "-o", "BatchMode=yes", "-o",
+                                   "ConnectTimeout=5", "-p",
+                                   std::to_string(ssh_port)};
+  if (!key_path.empty()) {
+    argv.push_back("-i"); argv.push_back(key_path);
+    argv.push_back("-o"); argv.push_back("IdentitiesOnly=yes");
+  }
+  argv.push_back("-o"); argv.push_back("StrictHostKeyChecking=no");
+  argv.push_back("-o"); argv.push_back("UserKnownHostsFile=/dev/null");
+  argv.push_back("-o"); argv.push_back("LogLevel=ERROR");
+  return argv;
+}
+
+bool is_png_file(const fs::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  unsigned char magic[8]{};
+  f.read(reinterpret_cast<char*>(magic), sizeof(magic));
+  const unsigned char png[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  return f.gcount() == 8 && std::equal(std::begin(png), std::end(png), magic);
+}
+
+std::string generic_icon_path() {
+  std::vector<fs::path> candidates = {
+      fs::path(core::resolve_lsm_root()) / "manager" / "lsm.png",
+      fs::path(core::linux_home_dir()) / ".local/share/icons/hicolor/256x256/apps/lsm.png",
+      fs::path(core::linux_home_dir()) / ".local/share/lsm/manager/lsm.png",
+  };
+  for (const auto& candidate : candidates) {
+    std::error_code ec;
+    if (fs::is_regular_file(candidate, ec)) return candidate.string();
+  }
+  return {};
+}
 } // namespace
+
+int install_guest_app_icons(const std::string& archive_path,
+                            const std::string& cache_dir,
+                            std::vector<AppBundleInfo>& apps) {
+  std::string listing;
+  if (run_capture({"tar", "-tzf", archive_path}, listing) != 0) return 0;
+  std::set<std::string> wanted;
+  for (const auto& app : apps) wanted.insert(app.id + ".png");
+  std::istringstream in(listing);
+  std::string entry;
+  while (std::getline(in, entry)) {
+    if (!entry.empty() && entry.back() == '\r') entry.pop_back();
+    std::string name = entry;
+    if (name.rfind("./", 0) == 0) name = name.substr(2);
+    if (name.empty() || name == ".") continue;
+    // Only flat <bundle-id>.png entries we asked for; anything else
+    // (paths, traversal, links) rejects the whole archive.
+    if (name.find('/') != std::string::npos || !wanted.count(name)) return 0;
+  }
+  std::error_code ec;
+  fs::path cache(cache_dir);
+  fs::create_directories(cache, ec);
+  fs::path staging = cache / ".staging";
+  fs::remove_all(staging, ec);
+  fs::create_directories(staging, ec);
+  std::string out;
+  if (run_capture({"tar", "-xzf", archive_path, "-C", staging.string()}, out) != 0) {
+    fs::remove_all(staging, ec);
+    return 0;
+  }
+  int installed = 0;
+  for (auto& app : apps) {
+    fs::path src = staging / (app.id + ".png");
+    if (!is_png_file(src)) continue;
+    fs::path dst = cache / (app.id + ".png");
+    fs::path tmp = cache / (app.id + ".png.tmp");
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+    if (ec) { ec.clear(); continue; }
+    fs::rename(tmp, dst, ec);
+    if (ec) { ec.clear(); fs::remove(tmp, ec); continue; }
+    app.icon_path = dst.string();
+    app.icon_source = "guest";
+    ++installed;
+  }
+  fs::remove_all(staging, ec);
+  return installed;
+}
 
 bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
                      std::string& error) {
@@ -89,7 +259,7 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
     synced = 0;
     error = "LSM_GUEST_SSH_TARGET is not set. For an imported disk, enable "
             "Remote Login in macOS and set LSM_GUEST_SSH_TARGET=user@127.0.0.1; "
-            "fresh installs are connected automatically.";
+            "fresh installs are connected automatically. Cached apps and icons remain available.";
     return false;
   }
   return sync_guest_apps(registry, ssh_port, target, key ? key : "", synced, error);
@@ -100,7 +270,6 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
                      int& synced, std::string& error) {
   synced = 0;
   if (target.empty()) { error = "guest SSH target is empty"; return false; }
-  // Ensure loopback SSH/agent forwards exist on a running reims VM.
   {
     lsm::core::QmpUnixClient qmp;
     std::string ignored;
@@ -114,22 +283,30 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
     hostfwd(ssh_port, 22);
     hostfwd(core::resolve_agent_port(), 4445);
   }
-  std::vector<std::string> argv = {"ssh", "-o", "BatchMode=yes", "-o",
-                                   "ConnectTimeout=5", "-p",
-                                   std::to_string(ssh_port)};
-  if (!key_path.empty()) {
-    argv.push_back("-i"); argv.push_back(key_path);
-    argv.push_back("-o"); argv.push_back("IdentitiesOnly=yes");
-  }
-  argv.push_back("-o"); argv.push_back("StrictHostKeyChecking=no");
-  argv.push_back("-o"); argv.push_back("UserKnownHostsFile=/dev/null");
-  argv.push_back("-o"); argv.push_back("LogLevel=ERROR");
+  // The guest script enumerates bundles and reads Info.plist values with
+  // PlistBuddy, so binary plists and Assets.car apps are included.
+  std::string remote_list =
+      "for app in $(" + guest_app_list_remote_command() + "); do "
+      "[ -d \"$app\" ] || continue; plist=\"$app/Contents/Info.plist\"; "
+      "[ -f \"$plist\" ] || continue; "
+      "id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$plist\" 2>/dev/null || true); "
+      "[ -n \"$id\" ] || continue; "
+      "name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' \"$plist\" 2>/dev/null || "
+      "/usr/libexec/PlistBuddy -c 'Print :CFBundleName' \"$plist\" 2>/dev/null || basename \"$app\" .app); "
+      "ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \"$plist\" 2>/dev/null || true); "
+      "icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' \"$plist\" 2>/dev/null || true); "
+      "icon_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' \"$plist\" 2>/dev/null || true); "
+      "assets=0; [ -f \"$app/Contents/Resources/Assets.car\" ] && assets=1; "
+      "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$name\" \"$ver\" \"$app\" \"$icon\" \"$icon_name\" \"$assets\"; "
+      "done";
+  auto argv = ssh_base_argv(ssh_port, key_path);
   argv.push_back(target);
-  argv.push_back(guest_app_list_remote_command());
+  argv.push_back(remote_list);
   std::string out;
   int rc = run_capture(argv, out);
   if (rc != 0) {
-    error = "guest app discovery over SSH failed: " + out;
+    error = "guest app discovery over SSH failed: " + out +
+            " Cached apps and icons remain available.";
     return false;
   }
   auto apps = parse_guest_app_list(out);
@@ -137,12 +314,75 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
     error = "no macOS apps with bundle IDs were found in the guest";
     return false;
   }
+
+  // Fetch icons as one archive; failure only means generic icons.
+  std::string cache_dir = registry.icon_cache_dir();
+  {
+    auto icon_argv = ssh_base_argv(ssh_port, key_path);
+    icon_argv.push_back(target);
+    icon_argv.push_back(guest_app_icon_archive_remote_command(apps));
+    std::string icon_out;
+    if (run_capture(icon_argv, icon_out) == 0) {
+      std::string remote_archive = icon_out;
+      while (!remote_archive.empty() &&
+             (remote_archive.back() == '\n' || remote_archive.back() == '\r'))
+        remote_archive.pop_back();
+      auto nl = remote_archive.rfind('\n');
+      if (nl != std::string::npos) remote_archive = remote_archive.substr(nl + 1);
+      if (!remote_archive.empty() && remote_archive.front() == '/') {
+        std::error_code ec;
+        fs::create_directories(cache_dir, ec);
+        fs::path local_archive = fs::path(cache_dir) / ".guest-icons.tgz";
+        std::vector<std::string> scp_argv = {"scp", "-o", "BatchMode=yes", "-o",
+                                             "ConnectTimeout=5", "-P",
+                                             std::to_string(ssh_port)};
+        if (!key_path.empty()) {
+          scp_argv.push_back("-i"); scp_argv.push_back(key_path);
+          scp_argv.push_back("-o"); scp_argv.push_back("IdentitiesOnly=yes");
+        }
+        scp_argv.push_back("-o"); scp_argv.push_back("StrictHostKeyChecking=no");
+        scp_argv.push_back("-o"); scp_argv.push_back("UserKnownHostsFile=/dev/null");
+        scp_argv.push_back("-o"); scp_argv.push_back("LogLevel=ERROR");
+        scp_argv.push_back(target + ":" + remote_archive);
+        scp_argv.push_back(local_archive.string());
+        std::string scp_out;
+        if (run_capture(scp_argv, scp_out) == 0)
+          install_guest_app_icons(local_archive.string(), cache_dir, apps);
+        fs::remove(local_archive, ec);
+      }
+    }
+  }
+
   registry.load();
+  std::set<std::string> current_ids;
+  std::string synced_at = utc_now_iso();
+  std::string generic = generic_icon_path();
   for (auto& app : apps) {
+    current_ids.insert(app.id);
+    app.last_synced_at = synced_at;
+    AppBundleInfo previous;
+    if (registry.find(app.id, previous) &&
+        (app.icon_path.empty() || app.icon_path.find("/Contents/") != std::string::npos) &&
+        !previous.icon_path.empty() && fs::exists(previous.icon_path)) {
+      app.icon_path = previous.icon_path;
+      app.icon_source = previous.icon_source;
+    }
     registry.upsert(app);
+    std::string shortcut_icon =
+        !app.icon_path.empty() && fs::exists(app.icon_path) &&
+                fs::path(app.icon_path).extension() == ".png"
+            ? app.icon_path
+            : generic;
     std::string desktop;
-    create_app_start_menu_shortcut(app.name, app.id, "", desktop);
+    create_app_start_menu_shortcut(app.name, app.id, shortcut_icon, desktop);
     ++synced;
+  }
+  // Apps uninstalled in the guest leave the library and shortcuts.
+  for (const auto& old : registry.list()) {
+    if (old.source == "guest" && !current_ids.count(old.id)) {
+      registry.remove_app(old.id);
+      remove_app_shortcuts(old.name, old.id);
+    }
   }
   if (!registry.save()) {
     error = "could not save the app registry";

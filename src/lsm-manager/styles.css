@@ -752,3 +752,16 @@ body.dropping .drop-card { transform: none; }
   .choices-compact .choice { padding: 13px 15px; }
   .install { gap: 24px; }
 }
+
+/* ---------- installed apps toolbar ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.apps-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 18px 28px 0; }
+.apps-search { flex: 1 1 280px; max-width: 520px; }
+.apps-search input {
+  width: 100%; box-sizing: border-box; padding: 11px 14px; border-radius: 999px;
+  border: 1px solid var(--line, rgba(170,185,220,.25)); background: var(--hover, rgba(255,255,255,.06));
+  color: inherit; font: inherit; outline: none;
+}
+.apps-search input:focus { border-color: rgba(80,160,255,.8); box-shadow: 0 0 0 3px rgba(80,160,255,.18); }
+.apps-sync-state { flex: 1 1 260px; margin: 0; color: var(--ink-3); font-size: var(--t-sm); }
+@media (max-width: 640px) { .apps-toolbar { padding: 14px 16px 0; } .apps-sync-state { flex-basis: 100%; } }

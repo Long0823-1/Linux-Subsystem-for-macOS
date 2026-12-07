@@ -45,6 +45,14 @@
       LSM detects the grant automatically — no restart of this app needed.</span>
       <span id="perm-state"></span>
     </div>
+    <div class="apps-toolbar">
+      <label class="apps-search">
+        <span class="sr-only">Search installed Mac apps</span>
+        <input id="apps-search" type="search" placeholder="Search installed apps…" autocomplete="off" />
+      </label>
+      <button class="btn" id="refresh-apps" title="Fetch the installed app list and icons from macOS">Refresh apps</button>
+      <p class="apps-sync-state" id="apps-sync-state" role="status">Showing cached apps.</p>
+    </div>
     <section class="shelf" id="shelf" aria-label="Installed apps"></section>
 
     <section class="empty" id="empty" hidden>

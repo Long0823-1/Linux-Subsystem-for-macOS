@@ -229,19 +229,69 @@ struct Daemon{
    std::random_device rd;std::ostringstream o;for(int i=0;i<4;++i)o<<std::hex<<rd();t=o.str();
    std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(p,std::ios::trunc);f<<t<<"\n";::chmod(p.c_str(),0600);return t;
  }
+ void daemon_log(const std::string& line){
+   std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);
+   std::ofstream f(fs::path(root)/"logs"/"lsmd.log",std::ios::app);
+   if(f)f<<line<<"\n";
+   std::cerr<<"[lsmd] "<<line<<"\n";
+ }
+ void recover_graphical_env(){
+   // lsmd is often detached from the graphical session (no DISPLAY), which
+   // used to leave the rootless compositor unstarted forever: guest frames
+   // arrived but no Linux window was ever created.
+   std::string runtime="/run/user/"+std::to_string(::getuid());
+   std::error_code ec;
+   if(!fs::exists(runtime,ec))return;
+   if(!std::getenv("XDG_RUNTIME_DIR"))::setenv("XDG_RUNTIME_DIR",runtime.c_str(),1);
+   if(!std::getenv("DBUS_SESSION_BUS_ADDRESS"))
+     ::setenv("DBUS_SESSION_BUS_ADDRESS",("unix:path="+runtime+"/bus").c_str(),1);
+   if(!std::getenv("DISPLAY")&&fs::exists("/tmp/.X11-unix/X0",ec))
+     ::setenv("DISPLAY",":0",1);
+   if(!std::getenv("WAYLAND_DISPLAY")){
+     for(auto& e:fs::directory_iterator(runtime,ec)){
+       std::string n=e.path().filename().string();
+       if(n.rfind("wayland-",0)==0&&n.find(".lock")==std::string::npos){
+         ::setenv("WAYLAND_DISPLAY",n.c_str(),1);break;}
+     }
+   }
+   if(!std::getenv("XAUTHORITY")){
+     fs::path newest;fs::file_time_type newest_time{};
+     for(auto& e:fs::directory_iterator(runtime,ec)){
+       std::string n=e.path().filename().string();
+       if(n.rfind("xauth_",0)!=0)continue;
+       auto t=fs::last_write_time(e.path(),ec);
+       if(!ec&&(newest.empty()||t>newest_time)){newest=e.path();newest_time=t;}
+       ec.clear();
+     }
+     if(!newest.empty())::setenv("XAUTHORITY",newest.string().c_str(),1);
+   }
+ }
+ bool ensure_compositor(){
+   if(compositor.is_running())return true;
+   recover_graphical_env();
+   if(!std::getenv("DISPLAY")){
+     daemon_log("compositor: no DISPLAY/Xwayland found; rootless windows cannot be shown yet");
+     return false;
+   }
+   lsm::compositor::InputCallbacks cb;
+   cb.on_key=[this](const lsm::proto::InputKeyEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputKey,&e,sizeof(e));};
+   cb.on_mouse_move=[this](const lsm::proto::InputMouseMoveEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseMove,&e,sizeof(e));};
+   cb.on_mouse_button=[this](const lsm::proto::InputMouseButtonEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseButton,&e,sizeof(e));};
+   cb.on_scroll=[this](const lsm::proto::InputScrollEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputScroll,&e,sizeof(e));};
+   cb.on_window_action=[this](const lsm::proto::WindowActionEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::WindowAction,&e,sizeof(e));};
+   std::string err;
+   if(!compositor.start(cb,err)){
+     daemon_log("compositor start failed: "+err);
+     return false;
+   }
+   daemon_log(std::string("compositor started on DISPLAY=")+std::getenv("DISPLAY"));
+   return true;
+ }
  void start_services(){
    std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
    apps.load();
    std::string err;
-   if(std::getenv("DISPLAY")){
-     lsm::compositor::InputCallbacks cb;
-     cb.on_key=[this](const lsm::proto::InputKeyEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputKey,&e,sizeof(e));};
-     cb.on_mouse_move=[this](const lsm::proto::InputMouseMoveEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseMove,&e,sizeof(e));};
-     cb.on_mouse_button=[this](const lsm::proto::InputMouseButtonEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseButton,&e,sizeof(e));};
-     cb.on_scroll=[this](const lsm::proto::InputScrollEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputScroll,&e,sizeof(e));};
-     cb.on_window_action=[this](const lsm::proto::WindowActionEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::WindowAction,&e,sizeof(e));};
-     if(!compositor.start(cb,err))std::cerr<<"[lsmd] compositor: "<<err<<"\n";
-   }
+   ensure_compositor();
    clipboard.start([this](const std::string& text){bridge.send_frame(lsm::proto::Channel::Clipboard,lsm::proto::MsgType::ClipboardData,text.data(),static_cast<uint32_t>(text.size()));});
    audio.initialize(48000,2);
    bridge.start("127.0.0.1",cfg.agent_port);
@@ -252,10 +302,29 @@ struct Daemon{
  std::string apps_json(){
    std::lock_guard<std::mutex> lk(mu);apps.load();return apps.to_json();
  }
+ std::string apps_status_json(){
+   std::lock_guard<std::mutex> lk(mu);apps.load();
+   std::string last;int icons=0;
+   for(auto&app:apps.list()){
+     if(app.last_synced_at>last)last=app.last_synced_at;
+     if(!app.icon_path.empty()&&fs::exists(app.icon_path))++icons;
+   }
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"count\":"<<apps.list().size()
+    <<",\"icon_count\":"<<icons
+    <<",\"last_synced_at\":\""<<esc(last)<<"\""
+    <<",\"guest_connected\":"<<(bridge.is_connected()?"true":"false")
+    <<",\"cache_available\":"<<(apps.list().empty()?"false":"true")<<"}";
+   return o.str();
+ }
  std::string icon_png(const std::string& id){
-   lsm::runtime::AppBundleInfo info;{std::lock_guard<std::mutex> lk(mu);apps.load();if(!apps.find(id,info))return {};}
-   fs::path out=fs::path(root)/"runtime"/"apps"/"icons"/(id+".png");
-   if(!fs::exists(out)&&!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,out.string());
+   lsm::runtime::AppBundleInfo info;bool found=false;
+   {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
+   fs::path out=fs::path(apps.icon_cache_dir())/(id+".png");
+   if(found&&!info.icon_path.empty()&&fs::exists(info.icon_path)){
+     if(fs::path(info.icon_path).extension()==".png")return read_file(info.icon_path);
+     if(!fs::exists(out))lsm::runtime::convert_icns_to_ico(info.icon_path,out.string());
+   }
    return read_file(out);
  }
  bool add_hostfwds(){
@@ -328,34 +397,66 @@ struct Daemon{
        "Fresh installs configure this automatically; for an imported disk, finish login and run 'lsm guest-session enable' once. Guest check: "+out;
    return false;
  }
+ bool send_launch_app(const lsm::runtime::AppBundleInfo& info){
+   std::string payload=info.id+"\n"+info.bundle_path;
+   return bridge.send_frame(lsm::proto::Channel::Control,
+       lsm::proto::MsgType::LaunchApp,payload.data(),
+       static_cast<uint32_t>(payload.size()));
+ }
  bool launch_app(const std::string& id,std::string& err,std::string& hint){
    lsm::runtime::AppBundleInfo info;bool found=false;
    {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
-   if(!found){err="App is not registered: "+id;return false;}
+   if(!found){err="App is not registered: "+id+". Use Refresh apps in Mac Apps to fetch the installed list.";return false;}
+   build_cfg();
+   settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
+   if(settings.display_mode=="window"&&!ensure_compositor()){
+     err="Window mode cannot show macOS apps because no Linux display (DISPLAY/Xwayland) was found for the LSM daemon. Log in to the graphical desktop, then try again.";
+     return false;
+   }
    wake_vm_best_effort();
-   auto st=vm.status(bridge.is_connected());
-   if(st.pid==0&&!bridge.is_connected()&&!(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"))){
-     build_cfg();std::string start_err;
-     if(!vm.start(cfg,start_err)){err=start_err;return false;}
-     hint="macOS is starting; open the app again when it is ready.";
-     return true;
+   if(bridge.is_connected()&&send_launch_app(info))return true;
+
+   bool running=show_running(vm_show(cfg.name));
+   if(!running){
+     if(!fs::exists(cfg.system_disk)||!fs::exists(cfg.opencore_disk)){
+       err="macOS is not installed yet. Finish setup before opening "+info.name+".";
+       return false;
+     }
+     std::string sip_err;
+     if(!apply_pending_sip(cfg.name,sip_err)){
+       err="Queued SIP settings could not be applied before starting "+cfg.name+": "+sip_err;
+       return false;
+     }
+     std::string ignored;
+     provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
+     std::string out;
+     std::string args="start "+cfg.name;
+     if(settings.display_mode=="window")args+=" --headless";
+     int rc=provisioner.reims(args,&out);
+     if(rc!=0){
+       err="Could not start macOS to open "+info.name+": "+failure_detail(out,rc,"reims-ctl start");
+       return false;
+     }
+     compositor.clear_windows();
    }
-   if(bridge.is_connected()){
-     std::string payload=info.id+"\n"+info.bundle_path;
-     if(bridge.send_frame(lsm::proto::Channel::Control,lsm::proto::MsgType::LaunchApp,payload.data(),static_cast<uint32_t>(payload.size())))return true;
-   }
-   const char* target=(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
-   if(target&&*target){
-     if(!verify_guest_session(err))return false;
-     std::vector<std::string> argv={"ssh","-o","BatchMode=yes","-o","ConnectTimeout=5","-p",std::to_string(cfg.ssh_forward_port)};
-     if(const char*key=(std::getenv("LSM_GUEST_SSH_KEY")?std::getenv("LSM_GUEST_SSH_KEY"):std::getenv("WSM_GUEST_SSH_KEY"));key&&*key){argv.push_back("-i");argv.push_back(key);}
-     argv.push_back(target);
-     std::string remote=info.bundle_path.rfind("/",0)==0?("open '"+info.bundle_path+"'"):("open -b '"+info.id+"'");
-     argv.push_back(remote);std::string out;int rc=run_argv(argv,&out);
-     if(rc==0)return true;err="Guest SSH launch failed: "+out;return false;
-   }
-   err="macOS is running but the LSM guest agent is not connected and LSM_GUEST_SSH_TARGET is not set.";
-   return false;
+   // Wait in the background for the logged-in guest agent, then launch.
+   // The shortcut/Manager click must not need a second click after boot.
+   hint="macOS is starting; "+info.name+" will open when the guest agent connects.";
+   std::thread([this,info]{
+     auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(4);
+     while(std::chrono::steady_clock::now()<deadline){
+       ensure_compositor();
+       add_hostfwds();
+       if(bridge.is_connected()&&send_launch_app(info)){
+         daemon_log("launch_app: sent "+info.id+" after guest agent connected");
+         return;
+       }
+       std::this_thread::sleep_for(std::chrono::seconds(2));
+     }
+     daemon_log("launch_app: guest agent did not connect within 4 minutes for "+info.id+
+                "; check auto-login and Screen Recording permission in macOS");
+   }).detach();
+   return true;
  }
  void install_async(const std::string& path,bool builtin){
    int job=next_job++;
@@ -366,6 +467,9 @@ struct Daemon{
      if(builtin){
        info.bundle_path=path;info.name=fs::path(path).stem().string();info.id=builtin_id_for_path(path);
        if(info.id.empty())info.id="local.builtin."+info.name;
+       info.source="builtin";
+       fs::path cached=fs::path(apps.icon_cache_dir())/(info.id+".png");
+       if(fs::exists(cached)){info.icon_path=cached.string();info.icon_source="guest";}
        {std::lock_guard<std::mutex> lk(mu);apps.load();apps.upsert(info);ok=apps.save();}
        if(!ok)err="could not save app registry";
      }else{
@@ -373,19 +477,26 @@ struct Daemon{
        {std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.register_app(path,info,err);}
      }
      if(ok){
-       std::string icon=(fs::path(root)/"runtime"/"apps"/"icons"/(info.id+".png")).string();
+       std::string icon=(fs::path(apps.icon_cache_dir())/(info.id+".png")).string();
        if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
-       std::string out;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,icon,out);
+       std::string shortcut_icon=fs::exists(icon)?icon:
+         (fs::exists(fs::path(root)/"manager"/"lsm.png")?(fs::path(root)/"manager"/"lsm.png").string():"");
+       std::string out;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,shortcut_icon,out);
      }
      std::lock_guard<std::mutex> lk(install.mu);
      if(install.job==job){install.running=false;install.done=true;install.ok=ok;install.percent=100;install.stage=ok?"Done":"Failed";install.error=err;if(ok)install.apps={info};}
    }).detach();
  }
  std::string builtin_id_for_path(const std::string& path){
-   std::string js=read_file(fs::path(ui_dir)/"app.js");
-   auto p=js.find("path: \""+path+"\"");if(p==std::string::npos)return {};
-   auto begin=js.rfind("{ id: \"",p);if(begin==std::string::npos)return {};
-   begin+=7;auto end=js.find('"',begin);return end==std::string::npos?"":js.substr(begin,end-begin);
+   // Explicit table: scraping app.js matched the previous SYSTEM_APPS
+   // entry (App Store was registered as com.apple.Dictionary).
+   static const std::pair<const char*,const char*> kBuiltins[]={
+     {"/Applications/Safari.app","com.apple.Safari"},
+     {"/System/Applications/App Store.app","com.apple.AppStore"},
+     {"/System/Library/CoreServices/Finder.app","com.apple.finder"},
+   };
+   for(auto&[p,id]:kBuiltins)if(path==p)return id;
+   return {};
  }
  std::string install_status_json(){
    std::lock_guard<std::mutex> lk(install.mu);std::ostringstream o;
@@ -399,26 +510,7 @@ struct Daemon{
    // lsmd is often started outside the graphical session; without
    // DISPLAY/WAYLAND_DISPLAY zenity/kdialog exit instantly and the
    // button looks dead. Recover the standard per-user locations.
-   std::string runtime="/run/user/"+std::to_string(::getuid());
-   if(fs::exists(runtime)){
-     if(!std::getenv("XDG_RUNTIME_DIR"))::setenv("XDG_RUNTIME_DIR",runtime.c_str(),1);
-     if(!std::getenv("DBUS_SESSION_BUS_ADDRESS"))::setenv("DBUS_SESSION_BUS_ADDRESS",("unix:path="+runtime+"/bus").c_str(),1);
-     if(!std::getenv("DISPLAY"))::setenv("DISPLAY",":0",1);
-     if(!std::getenv("WAYLAND_DISPLAY")){
-       std::error_code ec;
-       for(auto& e:fs::directory_iterator(runtime,ec)){
-         std::string n=e.path().filename().string();
-         if(n.rfind("wayland-",0)==0&&n.find(".lock")==std::string::npos){::setenv("WAYLAND_DISPLAY",n.c_str(),1);break;}
-       }
-     }
-     if(!std::getenv("XAUTHORITY")){
-       std::error_code ec;
-       for(auto& e:fs::directory_iterator(runtime,ec)){
-         std::string n=e.path().filename().string();
-         if(n.rfind("xauth_",0)==0){::setenv("XAUTHORITY",e.path().string().c_str(),1);break;}
-       }
-     }
-   }
+   recover_graphical_env();
    std::string out;
    if(has_cmd("zenity")){
      std::vector<std::string> a={"zenity","--file-selection",directory?"--directory":"--title=Choose a Mac app"};
@@ -480,6 +572,12 @@ struct Daemon{
    if(!f)return false;
    f<<"display_mode="<<mode<<"\n";
    return static_cast<bool>(f);
+ }
+ void set_display_mode(const std::string& mode){
+   // Global settings and the per-VM file must never disagree.
+   build_cfg();
+   settings.display_mode=mode;save_settings();
+   save_vm_display_mode(cfg.name,mode);
  }
  bool wait_vm_stopped(const std::string& name,int seconds=100){
    for(int i=0;i<seconds;++i){
@@ -1653,7 +1751,7 @@ struct Daemon{
      if(!fs::exists(cfg.system_disk)||!fs::exists(cfg.opencore_disk)){
        code=409;return err_json("macOS is not installed yet. Finish setup before opening the desktop.");
      }
-     settings.display_mode="desktop";save_settings();
+     set_display_mode("desktop");
      std::string show;int show_rc=provisioner.reims("show "+cfg.name,&show);
      if(show_rc!=0){code=409;return err_json("Could not open the macOS desktop for "+cfg.name+": "+failure_detail(show,show_rc,"reims-ctl show"));}
      bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
@@ -1700,6 +1798,8 @@ struct Daemon{
    }
    if(method=="POST"&&path=="/api/vm/start"){
      build_cfg();
+     settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
+     if(settings.display_mode=="window")ensure_compositor();
      {lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
       if(qmp.execute("{\"execute\":\"cont\"}",resp,1500)){
         add_hostfwds();
@@ -1778,6 +1878,7 @@ struct Daemon{
      o<<"]";return o.str();
    }
    if(method=="GET"&&path=="/api/apps")return apps_json();
+   if(method=="GET"&&path=="/api/apps/status")return apps_status_json();
    if(method=="GET"&&path=="/api/apps/icon"){
      std::string png=icon_png(query_get(query,"id"));type="image/png";
      if(png.empty()){code=404;type="text/plain";return {};}return png;
@@ -1800,7 +1901,7 @@ struct Daemon{
      int synced=0;std::string err;bool ok=false;
      {std::lock_guard<std::mutex> lk(mu);ok=lsm::runtime::sync_guest_apps(apps,cfg.ssh_forward_port,synced,err);}
      if(!ok){code=409;return err_json(err);}
-     return ok_json(true,",\"synced\":"+std::to_string(synced));
+     return ok_json(true,",\"synced\":"+std::to_string(synced)+",\"status\":"+apps_status_json());
    }
    if(method=="POST"&&path=="/api/apps/remove"){
      bool ok=false;{std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.remove_app(body);}
@@ -1829,7 +1930,8 @@ struct Daemon{
        std::string mode=body;
        while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
        if(mode!="window"&&mode!="desktop"){code=400;return err_json("display mode must be window or desktop");}
-       settings.display_mode=mode;save_settings();
+       set_display_mode(mode);
+       if(mode=="window")ensure_compositor();
        bool running=vm.status().pid!=0;
        return ok_json(true,",\"display_mode\":\""+mode+"\",\"applies\":\""+(running?"next-start":"immediately")+"\"");
      }
@@ -2054,13 +2156,14 @@ struct Daemon{
      if(!lsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
      return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
    }
-   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
+   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
    code=404;return err_json("unknown route: "+method+" "+path);
  }
  void idle_loop(){
    while(!g_stop){
      std::this_thread::sleep_for(std::chrono::seconds(10));
      csr_restore_tick();
+     if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&
         std::chrono::steady_clock::now()-last_window_seen>std::chrono::minutes(10)){

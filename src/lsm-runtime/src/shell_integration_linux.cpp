@@ -104,6 +104,19 @@ fs::path desktop_dir(){
 bool convert_icns_to_ico(const std::string& icns_path,const std::string& out_path){
  std::ifstream f(icns_path,std::ios::binary);if(!f)return false;
  std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+ const uint8_t png_magic[8]={0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+ if(data.size()>8&&std::memcmp(data.data(),png_magic,8)==0){
+   std::error_code ec;fs::create_directories(fs::path(out_path).parent_path(),ec);
+   std::ofstream out(out_path,std::ios::binary|std::ios::trunc);if(!out)return false;
+   if(fs::path(out_path).extension()==".ico"){
+     uint8_t hdr[22]={};hdr[2]=1;hdr[4]=1;hdr[10]=1;hdr[12]=32;
+     uint32_t sz=static_cast<uint32_t>(data.size()),off=22;
+     std::memcpy(hdr+14,&sz,4);std::memcpy(hdr+18,&off,4);
+     out.write(reinterpret_cast<const char*>(hdr),sizeof(hdr));
+   }
+   out.write(reinterpret_cast<const char*>(data.data()),data.size());
+   return out.good();
+ }
  if(data.size()<8||std::memcmp(data.data(),"icns",4)!=0)return false;
  const uint8_t png_sig[8]={0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
  std::vector<uint8_t> best;int best_rank=-1;size_t pos=8;

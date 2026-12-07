@@ -164,21 +164,40 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
             }
         }
 
+        fs::path res_dir = fs::path(path) / "Contents" / "Resources";
         std::string icon_name = extract_plist_string(xml, "CFBundleIconFile");
         if (!icon_name.empty()) {
-            if (icon_name.find('.') == std::string::npos) icon_name += ".icns";
-            fs::path icon_p = fs::path(path) / "Contents" / "Resources" / icon_name;
-            if (fs::exists(icon_p)) out.icon_path = icon_p.string();
+            fs::path icon_p = res_dir / icon_name;
+            if (!fs::exists(icon_p) && icon_name.find('.') == std::string::npos)
+                icon_p = res_dir / (icon_name + ".icns");
+            if (fs::exists(icon_p)) {
+                out.icon_path = icon_p.string();
+                out.icon_source = "CFBundleIconFile";
+            }
+        }
+        if (out.icon_path.empty()) {
+            std::string named_icon = extract_plist_string(xml, "CFBundleIconName");
+            fs::path assets = res_dir / "Assets.car";
+            if (!named_icon.empty() && fs::exists(assets)) {
+                out.icon_path = assets.string();
+                out.icon_source = "CFBundleIconName";
+            }
         }
         if (out.icon_path.empty()) {
             std::error_code ec;
-            fs::path res_dir = fs::path(path) / "Contents" / "Resources";
             if (fs::is_directory(res_dir, ec)) {
                 for (const auto& entry : fs::directory_iterator(res_dir, ec)) {
-                    if (entry.is_regular_file(ec) && entry.path().extension() == ".icns") {
+                    if (!entry.is_regular_file(ec)) continue;
+                    std::string ext = entry.path().extension().string();
+                    if (ext == ".icns" || ext == ".png") {
                         out.icon_path = entry.path().string();
+                        out.icon_source = ext == ".icns" ? "icns" : "png";
                         break;
                     }
+                }
+                if (out.icon_path.empty() && fs::exists(res_dir / "Assets.car")) {
+                    out.icon_path = (res_dir / "Assets.car").string();
+                    out.icon_source = "Assets.car";
                 }
             }
         }
@@ -239,6 +258,10 @@ bool AppRegistry::load() {
             else if (line.find("\"min_macos\"") != std::string::npos) cur.min_macos = extract_val(line);
             else if (line.find("\"bundle_path\"") != std::string::npos) cur.bundle_path = extract_val(line);
             else if (line.find("\"executable_path\"") != std::string::npos) cur.executable_path = extract_val(line);
+            else if (line.find("\"icon_path\"") != std::string::npos) cur.icon_path = extract_val(line);
+            else if (line.find("\"icon_source\"") != std::string::npos) cur.icon_source = extract_val(line);
+            else if (line.find("\"source\"") != std::string::npos) cur.source = extract_val(line);
+            else if (line.find("\"last_synced_at\"") != std::string::npos) cur.last_synced_at = extract_val(line);
             else if (line.find("\"arch\"") != std::string::npos) {
                 std::string a = extract_val(line);
                 if (a == "x86_64") cur.arch = BinaryArch::X86_64;
@@ -419,6 +442,7 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     }
 
     if (!inspect_macos_app(target_path, out, err)) return false;
+    if (out.source.empty()) out.source = "local";
     apps_.erase(std::remove_if(apps_.begin(), apps_.end(),
                                [&](const AppBundleInfo& a) { return a.id == out.id; }),
                 apps_.end());
@@ -456,6 +480,12 @@ std::string AppRegistry::to_json() const {
             << "    \"min_macos\": \"" << json_escape(a.min_macos) << "\",\n"
             << "    \"bundle_path\": \"" << json_escape(a.bundle_path) << "\",\n"
             << "    \"executable_path\": \"" << json_escape(a.executable_path) << "\",\n"
+            << "    \"icon_path\": \"" << json_escape(a.icon_path) << "\",\n"
+            << "    \"icon_source\": \"" << json_escape(a.icon_source) << "\",\n"
+            << "    \"has_icon\": " << (!a.icon_path.empty() && std::filesystem::exists(a.icon_path) ? "true" : "false") << ",\n"
+            << "    \"icon_url\": \"/api/apps/icon?id=" << json_escape(a.id) << "\",\n"
+            << "    \"source\": \"" << json_escape(a.source) << "\",\n"
+            << "    \"last_synced_at\": \"" << json_escape(a.last_synced_at) << "\",\n"
             << "    \"arch\": \"" << arch_to_string(a.arch) << "\",\n"
             << "    \"requires_arm64_translation\": " << (a.requires_arm64_translation ? "true" : "false") << "\n"
             << "  }" << (i + 1 < apps_.size() ? "," : "") << "\n";
@@ -470,9 +500,26 @@ namespace lsm::runtime {
 
 void AppRegistry::upsert(const AppBundleInfo& info) {
     for (auto& a : apps_) {
-        if (a.id == info.id) { a = info; return; }
+        if (a.id == info.id) {
+            AppBundleInfo merged = info;
+            if (merged.icon_path.empty()) {
+                merged.icon_path = a.icon_path;
+                merged.icon_source = a.icon_source;
+            }
+            if (merged.last_synced_at.empty()) merged.last_synced_at = a.last_synced_at;
+            if (merged.source.empty()) merged.source = a.source;
+            a = merged;
+            return;
+        }
     }
     apps_.push_back(info);
+}
+
+std::string AppRegistry::icon_cache_dir() const {
+    namespace fs = std::filesystem;
+    fs::path parent = fs::path(storage_file_).parent_path();
+    if (parent.filename() == "config") parent = parent.parent_path();
+    return (parent / "apps" / "icons").string();
 }
 
 } // namespace lsm::runtime

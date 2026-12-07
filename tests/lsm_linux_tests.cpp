@@ -148,12 +148,28 @@ int main(){
  // App registry with synthetic .app + Mach-O
  fs::path app=root/"Demo.app";fs::create_directories(app/"Contents"/"MacOS");fs::create_directories(app/"Contents"/"Resources");
  {std::ofstream f(app/"Contents"/"Info.plist");f<<"<plist><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string>"
-  <<"<key>CFBundleName</key><string>Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>";}
+  <<"<key>CFBundleName</key><string>Demo</string><key>CFBundleExecutable</key><string>Demo</string>"
+  <<"<key>CFBundleShortVersionString</key><string>1.2</string>"
+  <<"<key>CFBundleIconFile</key><string>DemoIcon</string></dict></plist>";}
+ { // Minimal .icns carrying one PNG chunk (ic08).
+   const unsigned char png[]={0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,0,0,0,0};
+   std::ofstream f(app/"Contents"/"Resources"/"DemoIcon.icns",std::ios::binary);
+   auto be32=[&](uint32_t v){unsigned char b[4]={(unsigned char)(v>>24),(unsigned char)(v>>16),(unsigned char)(v>>8),(unsigned char)v};f.write((char*)b,4);};
+   f.write("icns",4);be32(8+8+sizeof(png));f.write("ic08",4);be32(8+sizeof(png));
+   f.write((const char*)png,sizeof(png));}
  {std::ofstream f(app/"Contents"/"MacOS"/"Demo",std::ios::binary);uint32_t magic=0xFEEDFACF,cpu=0x01000007;f.write((char*)&magic,4);f.write((char*)&cpu,4);}
  lsm::runtime::AppRegistry reg((root/"apps.json").string());lsm::runtime::AppBundleInfo info;std::string err;
  CHECK(reg.register_app(app.string(),info,err));
  CHECK(info.id=="com.example.Demo");CHECK(info.arch==lsm::runtime::BinaryArch::X86_64);
+ CHECK(info.version=="1.2");CHECK(info.icon_source=="CFBundleIconFile");
+ CHECK(info.icon_path.find("DemoIcon.icns")!=std::string::npos);
+ {auto png_out=(root/"demo-icon.png").string();
+  CHECK(lsm::runtime::convert_icns_to_ico(info.icon_path,png_out));
+  std::ifstream pf(png_out,std::ios::binary);unsigned char magic[4]{};pf.read((char*)magic,4);
+  CHECK(magic[0]==0x89&&magic[1]=='P'&&magic[2]=='N'&&magic[3]=='G');}
  lsm::runtime::AppRegistry reg2((root/"apps.json").string());CHECK(reg2.load());CHECK(reg2.list().size()==1);
+ CHECK(reg2.list()[0].icon_path==info.icon_path);
+ CHECK(reg2.to_json().find("\"has_icon\": true")!=std::string::npos);
  // Shared folder safety
  lsm::services::SharedFolderManager shares;std::string out;
  CHECK(shares.add_mapping({"home",root.string(),"/Volumes/Linux",false},err));
@@ -683,12 +699,45 @@ int main(){
 
  {
    auto apps=lsm::runtime::parse_guest_app_list(
-     "com.apple.Safari\tSafari\t26.0\t/Applications/Safari.app\n"
-     "bad;id\tBad\t1\t/Applications/Bad.app\n"
-     "com.example.App\tExample\t2\t/System/Applications/Example.app\n");
-   CHECK(apps.size()==2);
+     "com.apple.Safari\tSafari\t26.0\t/Applications/Safari.app\tSafari\t\t1\n"
+     "bad;id\tBad\t1\t/Applications/Bad.app\t\t\t0\n"
+     "com.example.App\tExample\t2\t/System/Applications/Utilities/Example.app\t\tAppIcon\t1\n"
+     "com.apple.Safari\tSafari Duplicate\t26.0\t/System/Applications/Safari.app\t\t\t1\n"
+     "com.example.User\tUser App\t3\t/Users/alice/Applications/User App.app\t\t\t0\n");
+   CHECK(apps.size()==3);
    CHECK(apps[0].id=="com.apple.Safari");
-   CHECK(apps[1].bundle_path=="/System/Applications/Example.app");
+   CHECK(apps[0].icon_source=="CFBundleIconFile");
+   CHECK(apps[1].bundle_path=="/System/Applications/Utilities/Example.app");
+   CHECK(apps[1].icon_source=="CFBundleIconName");
+   CHECK(apps[2].source=="guest");
+   std::string list_cmd=lsm::runtime::guest_app_list_remote_command();
+   CHECK(list_cmd.find("/System/Applications 3")!=std::string::npos);
+   CHECK(list_cmd.find("Finder.app")!=std::string::npos);
+   std::string icon_cmd=lsm::runtime::guest_app_icon_archive_remote_command(apps);
+   CHECK(icon_cmd.find("NSWorkspace")!=std::string::npos);
+   CHECK(icon_cmd.find("com.apple.Safari.png")!=std::string::npos);
+   // Guest icon archive installs only validated flat PNG entries.
+   {
+     auto stage=root/"icon-stage";fs::create_directories(stage);
+     const unsigned char png[]={0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,1,2,3};
+     {std::ofstream f(stage/"com.apple.Safari.png",std::ios::binary);f.write((const char*)png,sizeof(png));}
+     auto archive=(root/"guest-icons.tgz").string();
+     std::string cmd="tar -czf '"+archive+"' -C '"+stage.string()+"' .";
+     CHECK(std::system(cmd.c_str())==0);
+     auto cache=(root/"icon-cache").string();
+     CHECK(lsm::runtime::install_guest_app_icons(archive,cache,apps)==1);
+     CHECK(apps[0].icon_path==cache+"/com.apple.Safari.png");
+     CHECK(apps[0].icon_source=="guest");
+     CHECK(fs::exists(apps[0].icon_path));
+     // Existing shortcut gains Icon= on the next sync.
+     setenv("XDG_DATA_HOME",(root/"xdg-icons").string().c_str(),1);
+     setenv("XDG_DESKTOP_DIR",(root/"no-desktop").string().c_str(),1);
+     std::string desktop;
+     CHECK(lsm::runtime::create_app_start_menu_shortcut("Safari","com.apple.Safari","",desktop));
+     CHECK(lsm::runtime::create_app_start_menu_shortcut("Safari","com.apple.Safari",apps[0].icon_path,desktop));
+     std::ifstream df(desktop);std::string body((std::istreambuf_iterator<char>(df)),std::istreambuf_iterator<char>());
+     CHECK(body.find("Icon="+apps[0].icon_path)!=std::string::npos);
+   }
    lsm::runtime::SmbiosIdentity id;std::string e;
    CHECK(lsm::runtime::smbios_generate("iMac20,1",7,id,e));
    std::string red=lsm::runtime::smbios_redacted_json(id);

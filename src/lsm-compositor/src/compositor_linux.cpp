@@ -153,7 +153,13 @@ bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
  impl_->screen=impl_->x.default_screen(impl_->dpy);
  impl_->wm_protocols=impl_->x.intern_atom(impl_->dpy,"WM_PROTOCOLS",0);
  impl_->wm_delete=impl_->x.intern_atom(impl_->dpy,"WM_DELETE_WINDOW",0);
- impl_->running=true; impl_->pump=std::thread([this]{impl_->event_loop();}); return true;
+ impl_->running=true; impl_->pump=std::thread([this]{impl_->event_loop();});
+ // Windows tracked while headless get real X windows now.
+ std::vector<std::pair<proto::WindowDescriptor,std::string>> existing;
+ {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+  for(auto&kv:impl_->wins)if(!kv.second.win)existing.push_back({kv.second.desc,kv.second.title});}
+ for(auto&item:existing)create_or_update_window(item.first,item.second);
+ return true;
 }
 void RootlessCompositor::stop(){
  if(!impl_->running.exchange(false)){return;}

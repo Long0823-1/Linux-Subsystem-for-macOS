@@ -20,7 +20,10 @@ struct AppBundleInfo {
     std::string min_macos;         // LSMinimumSystemVersion
     std::string bundle_path;       // Path to .app or Mach-O binary
     std::string executable_path;   // Resolved Contents/MacOS/<exec>
-    std::string icon_path;         // Resolved Contents/Resources/<icon>.icns
+    std::string icon_path;         // Host-cached PNG, or a local .icns/.png/Assets.car
+    std::string icon_source;       // CFBundleIconFile, CFBundleIconName, Assets.car, guest, generic
+    std::string source;            // guest, builtin, local
+    std::string last_synced_at;    // UTC ISO-8601, empty until guest sync
     BinaryArch arch = BinaryArch::Unknown;
     bool requires_arm64_translation = false;
 };
@@ -45,6 +48,8 @@ public:
     std::vector<AppBundleInfo> list() const;
     bool find(const std::string& id, AppBundleInfo& out) const;
     std::string to_json() const;
+    const std::string& storage_file() const { return storage_file_; }
+    std::string icon_cache_dir() const;
 
 private:
     std::string storage_file_;

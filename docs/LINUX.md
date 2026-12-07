@@ -349,7 +349,7 @@ export LSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
 export LSM_GUEST_USER=<macos-user>
 lsm guest-agent install     # builds/registers lsm-guest-agent (sudo prompt in guest)
 lsm guest-session enable    # auto-login + no sleep/display-off/screen-lock
-lsm apps-sync               # discover /Applications, create Linux .desktop shortcuts
+lsm apps-sync               # discover installed apps + icons, create Linux .desktop shortcuts
 lsm guest-session verify    # logged-in Finder session check
 ```
 
@@ -359,6 +359,15 @@ captures prior non-secret settings, and `lsm guest-session disable`
 restores them. Screen Recording for `lsm-guest-agent` is auto-granted
 during guest-agent install; the Manager shows a manual fallback only
 if auto-grant fails.
+
+App discovery covers `/Applications`, `/System/Applications`
+(including Utilities), `~/Applications`, and Finder. Name, bundle ID,
+version, and path come from `Info.plist`; icons are rendered inside
+macOS through `NSWorkspace` (covering `CFBundleIconFile`,
+`CFBundleIconName`, and `Assets.car`, with `sips` as an `.icns`
+fallback), transferred as one PNG archive, and cached under
+`runtime/apps/icons/`. Manager search/Refresh apps and Linux shortcut
+`Icon=` entries use that cache; cached apps remain visible offline.
 
 The same agent can be delivered as an ISO (generation, mount/unmount
 and guest visibility verified; installing from it inside an imported
