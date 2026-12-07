@@ -63,6 +63,16 @@ public:
 
     bool is_running() const noexcept;
     std::string gpu_adapter_name() const;
+    // Rootless host-window backend: "auto" (native Wayland in a Wayland
+    // session, X11 otherwise), "x11" (X11/Xwayland, undecorated), or
+    // "wayland" (native xdg-shell surfaces, no Xwayland). Takes effect on
+    // the next start(); the daemon restarts the compositor to apply it
+    // immediately without touching the VM.
+    void set_backend_pref(const std::string& pref);
+    std::string backend_pref() const;
+    std::string active_backend() const;   // "x11", "wayland", or "" stopped
+    std::string started_pref() const;     // pref the running backend used
+    std::string backend_note() const;     // fallback reason, if any
 
     // Guest -> Host window lifecycle & frame submission
     bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title);

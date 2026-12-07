@@ -44,6 +44,18 @@ Documentation-only changes do not need a full macOS setup. Explain that scope
 and validate links, examples and rendering. Maintainers decide the appropriate
 validation for each change; do not mark irrelevant tests as passed.
 
+## Keep the guest agent, agent ISO and fresh-install payload in sync
+
+Every LSM change must update the guest side in the same change: the guest
+agent code (`src/lsm-guest-agent/`), the agent ISO inputs/manifest
+(`packaging/linux/agent-iso.sh`) and the fresh-install offline payload
+(`src/lsm-guest/provision/`, `prepare_fresh_install_payload`). This applies
+not only to guest-visible behavior but also to version, protocol, permission
+and guidance-text changes. Bump the version consistently (CMake project,
+agent `Info.plist`, installer fallback, agent stats) and update the
+manifest/version consistency tests so a stale ISO or payload is detected
+instead of silently reused.
+
 ## Review and merging
 
 Keep the PR mergeable with current `main`. Resolve conflicts and rerun affected

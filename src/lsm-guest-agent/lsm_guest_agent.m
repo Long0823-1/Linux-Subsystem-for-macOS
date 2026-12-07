@@ -21,6 +21,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
+#define LSM_AGENT_VERSION "0.2.7"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -432,10 +433,12 @@ int main(int argc, const char *argv[]) {
                             lastPerm = state;
                             char msg[160];
                             snprintf(msg, sizeof(msg),
-                                "screen_recording=%s accessibility=%s post_event=%s",
+                                "agent_version=%s screen_recording=%s accessibility=%s post_event=%s",
+                                LSM_AGENT_VERSION,
                                 granted ? "granted" : "denied",
                                 ax ? "granted" : "denied",
                                 post ? "granted" : "denied");
+                            NSLog(@"[lsm-guest-agent] %s", msg);
                             send_frame(client, 1 /* Control */, 0x0017 /* GuestStats */,
                                        msg, (uint32_t)strlen(msg));
                         }

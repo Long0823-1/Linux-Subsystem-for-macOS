@@ -1,0 +1,281 @@
+#!/bin/sh
+# Runs in macOS Recovery against an already-installed (usually imported)
+# system's Data volume. Repairs LSM guest integration without the user's
+# password and without touching account credentials:
+#
+#   - grants Accessibility + PostEvent to lsm-guest-agent by copying the
+#     csreq from its existing ScreenCapture TCC row (same signed identity),
+#     so rootless mouse/keyboard input works;
+#   - enables Remote Login (launchd override) and installs LSM's SSH key
+#     for the primary user, so apps-sync / agent update work over the
+#     loopback-only host forward;
+#   - stages the current guest-agent payload into the user's home for the
+#     host-driven update that follows over SSH;
+#   - if codesign+csreq exist in Recovery, also installs the new agent
+#     bundle system-wide and writes fresh TCC rows for all services.
+#
+# It never resets a password, never adds a sudoers entry, and backs up
+# TCC.db (and the old agent bundle / LaunchAgent) before changing them.
+# A machine-readable result is written to <payload>/lsm-repair-result.txt
+# when the payload volume is writable, and to the user's home otherwise.
+#
+#   sh lsm-offline-repair.sh <payload dir> [macos-user]
+set -u
+P=${1:?payload dir}
+WANT_USER=${2:-}
+log() { echo "lsm-repair: $*"; }
+
+RESULT_USER=""
+RESULT_AGENT_UPDATED=false
+RESULT_CODESIGN=false
+RESULT_TCC=unknown
+RESULT_SSH=false
+write_result() {
+  out="user=$RESULT_USER
+agent_updated=$RESULT_AGENT_UPDATED
+codesign_in_recovery=$RESULT_CODESIGN
+tcc=$RESULT_TCC
+ssh_enabled=$RESULT_SSH
+"
+  printf '%s' "$out" >"$P/lsm-repair-result.txt" 2>/dev/null || true
+  if [ -n "${H:-}" ] && [ -d "$H" ]; then
+    mkdir -p "$H/.local/share/lsm" 2>/dev/null || true
+    printf '%s' "$out" >"$H/.local/share/lsm/repair-result.txt" 2>/dev/null || true
+  fi
+}
+
+# --- Data volume (same discovery as lsm-offline-setup.sh) ---
+D=${LSM_OFFLINE_DATA_VOLUME:-}
+if [ -z "$D" ]; then
+  for v in /Volumes/*; do
+    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/LSM_AGENT) continue ;; esac
+    if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then D=$v; fi
+    if [ -z "$D" ] && [ -d "$v - Data/private/var" ]; then D="$v - Data"; fi
+  done
+fi
+if [ -z "$D" ]; then
+  for dev in $(diskutil apfs list 2>/dev/null | awk '/APFS Volume Disk \(Role\):/ && /Data/ {print $6}'); do
+    diskutil mount "$dev" >/dev/null 2>&1 || true
+    D=$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}')
+  done
+fi
+if [ -z "$D" ] || [ ! -d "$D/private/var" ] || [ ! -d "$D/Users" ]; then
+  log "no unlocked Data volume found (FileVault may require the user's password in Recovery)"
+  ls -1 /Volumes 2>/dev/null || true
+  RESULT_TCC=no-data-volume; write_result; exit 2
+fi
+log "data volume: $D"
+
+# --- Primary user ---
+U=""
+valid_user() {
+  case "$1" in ''|root|daemon|nobody|loginwindow|_mbsetupuser|Shared|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ -d "$D/Users/$1" ]
+}
+if [ -n "$WANT_USER" ] && valid_user "$WANT_USER"; then U=$WANT_USER; fi
+if [ -z "$U" ]; then
+  cand=$(defaults read "$D/Library/Preferences/com.apple.loginwindow" autoLoginUser 2>/dev/null || true)
+  if valid_user "$cand"; then U=$cand; fi
+fi
+if [ -z "$U" ]; then
+  for h in "$D"/Users/*; do
+    cand=$(basename "$h")
+    if valid_user "$cand" && [ -f "$h/Library/LaunchAgents/com.lsm.guestagent.plist" ]; then U=$cand; break; fi
+  done
+fi
+if [ -z "$U" ]; then
+  for h in "$D"/Users/*; do
+    cand=$(basename "$h")
+    if valid_user "$cand" && [ -d "$h/Library" ]; then U=$cand; break; fi
+  done
+fi
+if [ -z "$U" ]; then
+  log "no macOS user home found on the Data volume"
+  RESULT_TCC=no-user; write_result; exit 2
+fi
+H="$D/Users/$U"
+RESULT_USER=$U
+UID_=$(stat -f %u "$H" 2>/dev/null || echo 501)
+case "$UID_" in ''|*[!0-9]*) UID_=501 ;; esac
+log "primary user: $U (uid $UID_)"
+
+TS=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo unknown)
+BACKUP="$D/Library/LSM/repair-backup-$TS"
+mkdir -p "$BACKUP" 2>/dev/null || BACKUP=""
+
+# --- Stage current agent payload into the user's home ---
+mkdir -p "$H/.local/share/lsm/guest-agent" "$H/Library/LaunchAgents" "$H/.ssh"
+for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m \
+         com.lsm.guestagent.plist install-in-guest-linux.sh \
+         lsm-guest-agent Info.plist lsm.png VERSION.txt; do
+  [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f" 2>/dev/null || true
+done
+[ -f "$H/.local/share/lsm/guest-agent/lsm-session-policy.sh" ] && \
+  cp "$H/.local/share/lsm/guest-agent/lsm-session-policy.sh" \
+     "$H/.local/share/lsm/lsm-session-policy.sh" 2>/dev/null || true
+[ -f "$H/.local/share/lsm/guest-agent/lsm-tcc-grant.sh" ] && \
+  cp "$H/.local/share/lsm/guest-agent/lsm-tcc-grant.sh" \
+     "$H/.local/share/lsm/lsm-tcc-grant.sh" 2>/dev/null || true
+chmod +x "$H/.local/share/lsm/guest-agent/"*.sh 2>/dev/null || true
+if [ -f "$H/Library/LaunchAgents/com.lsm.guestagent.plist" ] && [ -n "$BACKUP" ]; then
+  cp "$H/Library/LaunchAgents/com.lsm.guestagent.plist" "$BACKUP/" 2>/dev/null || true
+fi
+log "agent payload staged in $H/.local/share/lsm/guest-agent"
+
+# --- Remote Login + LSM SSH key (loopback forward only on the host) ---
+OVR="$D/private/var/db/com.apple.xpc.launchd/disabled.plist"
+mkdir -p "$(dirname "$OVR")"
+[ -f "$OVR" ] || defaults write "$OVR" _lsm -bool true 2>/dev/null || true
+if defaults write "$OVR" com.openssh.sshd -bool false 2>/dev/null; then
+  RESULT_SSH=true
+fi
+# Allow this user through the SSH access group when it exists.
+DS="$D/private/var/db/dslocal/nodes/Default"
+if [ -d "$DS" ]; then
+  dscl -f "$DS" localonly -append /Local/Target/Groups/com.apple.access_ssh \
+    GroupMembership "$U" >/dev/null 2>&1 || true
+fi
+touch "$H/.ssh/authorized_keys"
+if [ -f "$P/authorized_keys" ]; then
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    grep -qxF "$key" "$H/.ssh/authorized_keys" || printf '%s\n' "$key" >>"$H/.ssh/authorized_keys"
+  done <"$P/authorized_keys"
+fi
+chmod 700 "$H/.ssh"; chmod 600 "$H/.ssh/authorized_keys"
+chown -R "$UID_:20" "$H/.ssh" "$H/.local/share/lsm" 2>/dev/null || true
+log "remote login enabled, LSM key installed for $U"
+
+# --- TCC: Accessibility + PostEvent for the agent identity ---
+TCC_DB="$D/Library/Application Support/com.apple.TCC/TCC.db"
+IDENTIFIER=com.lsm.guestagent
+BUNDLE_REL="usr/local/lib/lsm/lsm-guest-agent.app"
+if command -v codesign >/dev/null 2>&1 && command -v csreq >/dev/null 2>&1; then
+  RESULT_CODESIGN=true
+fi
+
+# If Recovery can sign, install the new bundle system-wide first so its
+# final identity is what the TCC rows below key on.
+if [ "$RESULT_CODESIGN" = true ] && [ -f "$P/lsm-guest-agent" ]; then
+  STAGE=$(mktemp -d /tmp/lsm-repair.XXXXXX)
+  mkdir -p "$STAGE/lsm-guest-agent.app/Contents/MacOS" \
+           "$STAGE/lsm-guest-agent.app/Contents/Resources"
+  cp "$P/lsm-guest-agent" "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+  chmod 755 "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+  [ -f "$P/Info.plist" ] && cp "$P/Info.plist" "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
+  [ -f "$P/lsm.png" ] && cp "$P/lsm.png" "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"
+  chmod 644 "$STAGE/lsm-guest-agent.app/Contents/Info.plist" 2>/dev/null || true
+  if codesign --force --deep --sign - --identifier "$IDENTIFIER" \
+       "-r=designated => identifier \"$IDENTIFIER\"" \
+       "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1 && \
+     codesign --verify --deep --strict "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1; then
+    if [ -d "$D/$BUNDLE_REL" ] && [ -n "$BACKUP" ]; then
+      cp -R "$D/$BUNDLE_REL" "$BACKUP/lsm-guest-agent.app.old" 2>/dev/null || true
+    fi
+    mkdir -p "$D/usr/local/lib/lsm" "$D/usr/local/bin"
+    rm -rf "$D/$BUNDLE_REL"
+    cp -R "$STAGE/lsm-guest-agent.app" "$D/$BUNDLE_REL"
+    chmod -R a+rX "$D/$BUNDLE_REL"
+    chmod 755 "$D/$BUNDLE_REL/Contents/MacOS/lsm-guest-agent"
+    ln -sfn "/$BUNDLE_REL/Contents/MacOS/lsm-guest-agent" \
+      "$D/usr/local/bin/lsm-guest-agent"
+    RESULT_AGENT_UPDATED=true
+    log "new guest agent bundle installed system-wide"
+  else
+    log "codesign present but bundle signing failed; keeping existing agent"
+  fi
+  rm -rf "$STAGE"
+fi
+
+if [ ! -f "$TCC_DB" ]; then
+  log "system TCC.db not found yet (created after first login)"
+  RESULT_TCC=no-tcc-db; write_result; exit 3
+fi
+if [ -n "$BACKUP" ]; then
+  cp "$TCC_DB" "$BACKUP/TCC.db" 2>/dev/null && chmod 600 "$BACKUP/TCC.db" 2>/dev/null || true
+  log "TCC.db backup: $BACKUP/TCC.db"
+fi
+NOW=$(date +%s)
+SQLITE=${LSM_REPAIR_SQLITE3:-sqlite3}
+if ! command -v "$SQLITE" >/dev/null 2>&1; then
+  log "sqlite3 not available in Recovery"
+  RESULT_TCC=no-sqlite3; write_result; exit 3
+fi
+
+grant_ok=false
+if [ "$RESULT_AGENT_UPDATED" = true ]; then
+  # Fresh rows for the newly signed bundle, all services/clients.
+  REQ=$(codesign -d -r- "$D/$BUNDLE_REL" 2>/dev/null \
+        | sed -n 's/^#* *designated => //p' | head -1)
+  CSREQ_FILE=$(mktemp /tmp/lsm-csreq.XXXXXX)
+  if [ -n "$REQ" ] && csreq "-r=$REQ" -b "$CSREQ_FILE" >/dev/null 2>&1 && [ -s "$CSREQ_FILE" ]; then
+    CSREQ_HEX=$(od -An -tx1 "$CSREQ_FILE" | tr -d ' \n')
+    SQL="BEGIN IMMEDIATE;"
+    for service in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServicePostEvent; do
+      for client in "$IDENTIFIER|0" \
+                    "/$BUNDLE_REL/Contents/MacOS/lsm-guest-agent|1" \
+                    "/usr/local/bin/lsm-guest-agent|1"; do
+        c=${client%|*}; t=${client#*|}
+        SQL="$SQL INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
+          VALUES ('$service','$c',$t,2,4,1,X'$CSREQ_HEX',0,$NOW)
+          ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
+            auth_value=2,auth_reason=4,auth_version=1,csreq=excluded.csreq,flags=0,last_modified=$NOW;"
+      done
+    done
+    SQL="$SQL COMMIT;"
+    if "$SQLITE" "$TCC_DB" "$SQL" >/dev/null 2>&1; then grant_ok=true; fi
+  fi
+  rm -f "$CSREQ_FILE"
+fi
+if [ "$grant_ok" != true ]; then
+  # Copy the csreq from the agent's existing ScreenCapture row: the same
+  # signed identity then holds Accessibility + PostEvent too. This is the
+  # path when Recovery has no codesign (the usual case).
+  ROWS=$("$SQLITE" "$TCC_DB" \
+    "SELECT count(*) FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    2>/dev/null || echo 0)
+  case "$ROWS" in ''|*[!0-9]*) ROWS=0 ;; esac
+  if [ "$ROWS" -gt 0 ]; then
+    SQL="BEGIN IMMEDIATE;
+      INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
+        SELECT 'kTCCServiceAccessibility',client,client_type,2,auth_reason,auth_version,csreq,flags,$NOW
+        FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2
+          AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%')
+        ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
+          auth_value=2,csreq=excluded.csreq,last_modified=$NOW;
+      INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
+        SELECT 'kTCCServicePostEvent',client,client_type,2,auth_reason,auth_version,csreq,flags,$NOW
+        FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2
+          AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%')
+        ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
+          auth_value=2,csreq=excluded.csreq,last_modified=$NOW;
+      COMMIT;"
+    if "$SQLITE" "$TCC_DB" "$SQL" >/dev/null 2>&1; then grant_ok=true; fi
+  else
+    log "no granted ScreenCapture row for lsm-guest-agent to copy csreq from"
+  fi
+fi
+
+if [ "$grant_ok" = true ]; then
+  AX=$("$SQLITE" "$TCC_DB" \
+    "SELECT count(*) FROM access WHERE service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    2>/dev/null || echo 0)
+  PE=$("$SQLITE" "$TCC_DB" \
+    "SELECT count(*) FROM access WHERE service='kTCCServicePostEvent' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    2>/dev/null || echo 0)
+  log "tcc rows granted: accessibility=$AX post_event=$PE"
+  case "$AX" in ''|*[!0-9]*) AX=0 ;; esac
+  case "$PE" in ''|*[!0-9]*) PE=0 ;; esac
+  if [ "$AX" -gt 0 ] && [ "$PE" -gt 0 ]; then
+    RESULT_TCC=granted
+  else
+    RESULT_TCC=verify-failed
+  fi
+else
+  RESULT_TCC=grant-failed
+fi
+
+chown -R "$UID_:20" "$H/.local/share/lsm" 2>/dev/null || true
+write_result
+log "repair done: user=$RESULT_USER agent_updated=$RESULT_AGENT_UPDATED tcc=$RESULT_TCC ssh=$RESULT_SSH"
+[ "$RESULT_TCC" = granted ]

@@ -66,9 +66,9 @@ else
   sed -n 's/.*kLsmVersion = "\([^"]*\)".*/\1/p' "$SRC_DIR/src/lsm-runtime/include/lsm/version.hpp" > "$PREFIX/share/lsm/VERSION"
   cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$SRC_DIR/packaging/linux/preserve-settings.sh" "$PREFIX/share/lsm/"
   chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh" "$PREFIX/share/lsm/preserve-settings.sh"
-  cp "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-setup.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-stage-installer.sh" "$PREFIX/share/lsm/guest/"
-  chmod +x "$PREFIX/share/lsm/guest/lsm-session-policy.sh" "$PREFIX/share/lsm/guest/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest/lsm-offline-setup.sh" "$PREFIX/share/lsm/guest/lsm-stage-installer.sh"
-  cp "$SRC_DIR/src/lsm-guest-agent/lsm_guest_agent.m" "$SRC_DIR/src/lsm-guest-agent/com.lsm.guestagent.plist" "$SRC_DIR/src/lsm-guest-agent/Info.plist" "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest-agent/"
+  cp "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-setup.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-repair.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-stage-installer.sh" "$PREFIX/share/lsm/guest/"
+  chmod +x "$PREFIX/share/lsm/guest/lsm-session-policy.sh" "$PREFIX/share/lsm/guest/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest/lsm-offline-setup.sh" "$PREFIX/share/lsm/guest/lsm-offline-repair.sh" "$PREFIX/share/lsm/guest/lsm-stage-installer.sh"
+  cp "$SRC_DIR/src/lsm-guest-agent/lsm_guest_agent.m" "$SRC_DIR/src/lsm-guest-agent/com.lsm.guestagent.plist" "$SRC_DIR/src/lsm-guest-agent/Info.plist" "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-repair.sh" "$PREFIX/share/lsm/guest-agent/"
   cp "$SRC_DIR/src/lsm-manager/lsm.png" "$PREFIX/share/lsm/guest-agent/" 2>/dev/null || true
   cp "$SRC_DIR/src/lsm-guest-agent/install-in-guest-linux.sh" "$PREFIX/share/lsm/guest-agent/"
   chmod +x "$PREFIX/share/lsm/guest-agent/install-in-guest-linux.sh"

@@ -87,6 +87,14 @@ public:
     // runtime, in the background: repairs a runtime LSM can't log in to, and tests the step on a
     // copy (vm/ssh_port of that copy). Progress and result come through snapshot().
     bool repair_first_boot(const std::string& vm, int ssh_port, std::string& err);
+    // Offline guest-integration repair for an installed/imported macOS:
+    // boots Recovery once (no user password), grants Accessibility/PostEvent
+    // to lsm-guest-agent from its existing ScreenCapture TCC identity,
+    // enables Remote Login with LSM's SSH key, stages/updates the guest
+    // agent, then restarts macOS and syncs the installed app list + icons.
+    // Progress/result through snapshot(). user_hint may be empty (detected).
+    bool offline_agent_repair(const std::string& vm, int ssh_port,
+                              const std::string& user_hint, std::string& err);
     // Linux: run reims-ctl (doctor/create/start/show/command/...) with the
     // LSM runtime layout as XDG_DATA_HOME/XDG_CACHE_HOME, capturing output.
     int reims(const std::string& args, std::string* out = nullptr) const;

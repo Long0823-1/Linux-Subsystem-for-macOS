@@ -865,4 +865,241 @@ bool Provisioner::repair_first_boot(const std::string& vm,int ssh_port,std::stri
  err="Imported/existing disks use the manual guest-session steps; see docs/LINUX.md.";
  return false;
 }
+bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
+                                       const std::string& user_hint,std::string& err){
+ if(!user_hint.empty()&&(user_hint.size()>64||
+    user_hint.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=std::string::npos)){
+   err="macOS user name contains unsupported characters.";return false;
+ }
+ if(running_.exchange(true)){err="macOS setup/repair is already running";return false;}
+ if(worker_.joinable())worker_.join();
+ {std::lock_guard<std::mutex> lk(mu_);
+  snap_.started_epoch=static_cast<int64_t>(std::time(nullptr));
+  snap_.stage_started_epoch=snap_.started_epoch;snap_.resumable=false;}
+ set(ProvState::Preparing,-1,"Repairing guest integration",
+     "Recovery will grant mouse/keyboard permission and enable app sync; no macOS password is needed");
+ worker_=std::thread([this,vm,ssh_port,user_hint]{
+  auto finish_fail=[this](const std::string& why){
+    // Always leave macOS running again for the user, even on failure.
+    std::string out;reims_argv({"set",vm_,"--extra-args",""},&out);
+    if(!vm_running())reims("start --headless "+vm_,&out);
+    fail(why);
+  };
+  vm_=vm;ssh_port_=ssh_port;
+  vm_dir_=(fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_).string();
+  if(!fs::exists(fs::path(vm_dir_)/"disk.qcow2")){
+    finish_fail("VM "+vm_+" has no macOS disk to repair.");running_=false;return;
+  }
+  // Payload: repair script + current agent files + LSM SSH public key.
+  fs::path payload=fs::path(root_)/"cache"/"tmp"/"lsm-repair-payload";
+  std::error_code ec;fs::remove_all(payload,ec);fs::create_directories(payload,ec);
+  ::chmod(payload.c_str(),0700);
+  auto find_asset=[this](const std::vector<std::string>& rels)->fs::path{
+    std::vector<fs::path> bases;
+    bases.push_back(exe_dir()/".."/"share"/"lsm");
+    bases.push_back(fs::path(root_)/"share"/"lsm");
+    if(const char* h=std::getenv("HOME");h&&*h)
+      bases.push_back(fs::path(h)/".local"/"share"/"lsm");
+    bases.push_back(fs::path(root_)/"src");
+    bases.push_back(exe_dir()/".."/".."/"src");
+    bases.push_back(fs::current_path()/"src");
+    for(auto&rel:rels)for(auto&b:bases){
+      std::error_code e2;auto p=fs::weakly_canonical(b/rel,e2);
+      if(fs::is_regular_file(p,e2))return p;
+    }
+    return {};
+  };
+  struct Asset{std::vector<std::string> rels;const char* name;bool required;};
+  const Asset assets[]={
+    {{"guest/lsm-offline-repair.sh","lsm-guest/provision/lsm-offline-repair.sh"},"lsm-offline-repair.sh",true},
+    {{"guest-agent/lsm-guest-agent","lsm-guest-agent/prebuilt/lsm-guest-agent"},"lsm-guest-agent",false},
+    {{"guest-agent/Info.plist","lsm-guest-agent/Info.plist"},"Info.plist",false},
+    {{"guest-agent/com.lsm.guestagent.plist","lsm-guest-agent/com.lsm.guestagent.plist"},"com.lsm.guestagent.plist",false},
+    {{"guest-agent/install-in-guest-linux.sh","lsm-guest-agent/install-in-guest-linux.sh"},"install-in-guest-linux.sh",false},
+    {{"guest-agent/lsm_guest_agent.m","lsm-guest-agent/lsm_guest_agent.m"},"lsm_guest_agent.m",false},
+    {{"guest/lsm-session-policy.sh","lsm-guest/agent/lsm-session-policy.sh"},"lsm-session-policy.sh",false},
+    {{"guest/lsm-tcc-grant.sh","lsm-guest/agent/lsm-tcc-grant.sh"},"lsm-tcc-grant.sh",false},
+    {{"guest-agent/lsm.png","manager/lsm.png"},"lsm.png",false},
+  };
+  for(auto&a:assets){
+    fs::path src=find_asset(a.rels);
+    if(src.empty()){
+      if(a.required){finish_fail(std::string(a.name)+" was not found; reinstall LSM.");running_=false;return;}
+      continue;
+    }
+    fs::copy_file(src,payload/a.name,fs::copy_options::overwrite_existing,ec);
+    ::chmod((payload/a.name).c_str(),0755);
+  }
+  fs::path key=fresh_install_ssh_key_path(root_);
+  fs::create_directories(key.parent_path(),ec);::chmod(key.parent_path().c_str(),0700);
+  if(!fs::exists(key)||!fs::exists(key.string()+".pub")){
+    std::string out;
+    if(run_capture({"ssh-keygen","-q","-t","ed25519","-N","","-C","lsm-runtime",
+                    "-f",key.string()},out)!=0){
+      finish_fail("ssh-keygen is not available to create the LSM guest key.");
+      running_=false;return;
+    }
+  }
+  ::chmod(key.c_str(),0600);
+  {std::ofstream f(payload/"authorized_keys",std::ios::trunc);
+   f<<read_all(key.string()+".pub");}
+  {std::ofstream f(payload/"VERSION.txt",std::ios::trunc);
+   f<<"Linux Subsystem for macOS guest agent\nversion: 0.2.7\n";}
+
+  set(ProvState::BootingRecovery,-1,"Restarting macOS into Recovery",
+      "Granting Accessibility/PostEvent and enabling Remote Login offline");
+  if(vm_running()){
+    std::string out;reims("stop "+vm_,&out);
+    for(int i=0;i<90&&vm_running();++i)sleep_s(1);
+    if(vm_running()){reims("stop "+vm_+" --force",&out);
+      for(int i=0;i<30&&vm_running();++i)sleep_s(1);}
+  }
+  if(vm_running()){finish_fail("macOS did not stop for the Recovery repair.");running_=false;return;}
+  {
+    std::string out;
+    if(reims_argv({"set",vm_,"--extra-args",payload_extra_args_rw(payload.string())},&out)!=0){
+      finish_fail("LSM couldn't attach its repair files to Recovery: "+out);
+      running_=false;return;
+    }
+  }
+  bool ok=false;
+  if(boot_into_recovery()){
+    std::string cmd="P=$(dirname \"$(ls /Volumes/*/lsm-offline-repair.sh 2>/dev/null | head -1)\") && "
+      "[ -n \"$P\" ] && { sh \"$P/lsm-offline-repair.sh\" \"$P\"";
+    if(!user_hint.empty())cmd+=" '"+user_hint+"'";
+    cmd+=" > /tmp/lsm-repair.log 2>&1; rc=$?; tail -n 20 /tmp/lsm-repair.log; "
+         "cp /tmp/lsm-repair.log \"$P/lsm-repair.log\" 2>/dev/null; sleep 5; [ $rc -eq 0 ]; }";
+    ok=guest_shell(cmd)&&
+       wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},300)==Verdict::Green;
+  }
+  if(ok){guest_shell("sync; sync");sleep_s(8);
+    core::QmpUnixClient q(vm_dir_+"/qmp.sock");std::string r;
+    q.execute("{\"execute\":\"stop\"}",r,30000);
+    q.execute("{\"execute\":\"quit\"}",r,30000);
+    for(int i=0;i<60&&vm_running();++i)sleep_s(1);
+  }
+  {std::string out;reims("stop "+vm_+" --force",&out);
+   reims_argv({"set",vm_,"--extra-args",""},&out);}
+  for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+
+  // Result written back through the payload volume.
+  std::string result=read_all(payload/"lsm-repair-result.txt");
+  std::string repair_log=read_all(payload/"lsm-repair.log");
+  if(!repair_log.empty())log("offline repair log:\n"+repair_log);
+  auto result_value=[&](const std::string& k)->std::string{
+    std::istringstream in(result);std::string line;
+    while(std::getline(in,line))
+      if(line.rfind(k+"=",0)==0)return line.substr(k.size()+1);
+    return {};
+  };
+  std::string user=result_value("user");
+  if(user.empty())user=user_hint;
+  bool agent_updated=result_value("agent_updated")=="true";
+  if(!ok||result_value("tcc")!="granted"||user.empty()){
+    std::string why="Offline repair did not complete";
+    if(!result.empty())why+=" ("+result+")";
+    why+=". If FileVault is on, Recovery needs your macOS password once: "
+         "open the LSM_AGENT volume in macOS and run install.command, or "
+         "allow lsm-guest-agent in Privacy & Security > Accessibility.";
+    finish_fail(why);running_=false;return;
+  }
+  log("offline repair granted for user "+user+
+      (agent_updated?" (agent updated in Recovery)":" (agent update continues over SSH)"));
+  // Persist SSH target/key so Refresh apps works without env vars.
+  {
+    fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
+    fs::create_directories(cfg.parent_path(),ec);
+    std::ofstream f(cfg,std::ios::trunc);
+    f<<"target="<<user<<"@127.0.0.1\nkey="<<key.string()<<"\nuser="<<user<<"\n";
+    ::chmod(cfg.c_str(),0600);
+  }
+  set(ProvState::FirstBoot,-1,"Starting macOS","Waiting for Remote Login and the guest agent");
+  {
+    std::string out;
+    reims_argv({"set",vm_,"--ssh-port",std::to_string(ssh_port_)},&out);
+    if(reims("start --headless "+vm_,&out)!=0){
+      finish_fail("macOS did not restart after repair: "+out);running_=false;return;
+    }
+  }
+  bool ssh_ready=false;
+  for(int t=0;t<900&&!ssh_ready;t+=5){
+    hostfwd_add(vm_dir_,ssh_port_);
+    std::string out;
+    if(ssh_run(root_,user,ssh_port_,"true",out)==0)ssh_ready=true;
+    else sleep_s(5);
+  }
+  if(!ssh_ready){
+    finish_fail("macOS restarted but Remote Login did not answer. "
+                "Accessibility was granted; enable Remote Login in macOS "
+                "Settings > General > Sharing, then use Refresh apps.");
+    running_=false;return;
+  }
+  // Agent update over SSH (user-level bundle, no sudo): sign with the same
+  // identifier-only requirement the TCC rows key on, switch the LaunchAgent,
+  // and roll back automatically if the new agent does not report granted
+  // permissions after the host reconnects.
+  if(!agent_updated){
+    set(ProvState::Finishing,-1,"Updating the guest agent",
+        "Installing the current agent for "+user+" over SSH (no sudo)");
+    const std::string remote_update=
+      "set -u; D=\"$HOME/.local/share/lsm/guest-agent\"; "
+      "B=\"$HOME/.local/share/lsm/lsm-guest-agent.app\"; "
+      "command -v codesign >/dev/null 2>&1 || { echo agent_update=skipped-no-codesign; exit 0; }; "
+      "[ -f \"$D/lsm-guest-agent\" ] || { echo agent_update=skipped-no-payload; exit 0; }; "
+      "rm -rf \"$B.new\"; mkdir -p \"$B.new/Contents/MacOS\" \"$B.new/Contents/Resources\"; "
+      "cp \"$D/lsm-guest-agent\" \"$B.new/Contents/MacOS/lsm-guest-agent\"; "
+      "chmod 755 \"$B.new/Contents/MacOS/lsm-guest-agent\"; "
+      "[ -f \"$D/Info.plist\" ] && cp \"$D/Info.plist\" \"$B.new/Contents/Info.plist\"; "
+      "[ -f \"$D/lsm.png\" ] && cp \"$D/lsm.png\" \"$B.new/Contents/Resources/lsm.png\"; "
+      "chmod 644 \"$B.new/Contents/Info.plist\" 2>/dev/null; "
+      "codesign --force --deep --sign - --identifier com.lsm.guestagent "
+      "\"-r=designated => identifier \\\"com.lsm.guestagent\\\"\" \"$B.new\" >/dev/null 2>&1 || "
+      "{ echo agent_update=sign-failed; exit 0; }; "
+      "codesign --verify --deep --strict \"$B.new\" >/dev/null 2>&1 || "
+      "{ echo agent_update=verify-failed; exit 0; }; "
+      "PLIST=\"$HOME/Library/LaunchAgents/com.lsm.guestagent.plist\"; "
+      "cp \"$PLIST\" \"$PLIST.lsm-backup\" 2>/dev/null; "
+      "rm -rf \"$B.old\"; [ -d \"$B\" ] && mv \"$B\" \"$B.old\"; mv \"$B.new\" \"$B\"; "
+      "cat > \"$PLIST\" <<EOF\n"
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      "<plist version=\"1.0\"><dict>\n"
+      "<key>Label</key><string>com.lsm.guestagent</string>\n"
+      "<key>ProgramArguments</key><array><string>$B/Contents/MacOS/lsm-guest-agent</string><string>4445</string></array>\n"
+      "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n"
+      "<key>StandardOutPath</key><string>/tmp/lsm-guest-agent.log</string>\n"
+      "<key>StandardErrorPath</key><string>/tmp/lsm-guest-agent.err</string>\n"
+      "</dict></plist>\n"
+      "EOF\n"
+      ": > /tmp/lsm-guest-agent.err; "
+      "launchctl bootout \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; "
+      "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; "
+      "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 2; "
+      "grep -q 'accessibility=granted' /tmp/lsm-guest-agent.err 2>/dev/null && break; done; "
+      "if grep -q 'accessibility=granted' /tmp/lsm-guest-agent.err 2>/dev/null && "
+      "grep -q 'screen_recording=granted' /tmp/lsm-guest-agent.err 2>/dev/null; then "
+      "echo agent_update=ok; grep 'lsm-guest-agent]' /tmp/lsm-guest-agent.err | tail -2; "
+      "else echo agent_update=rollback; "
+      "cp \"$PLIST.lsm-backup\" \"$PLIST\" 2>/dev/null; "
+      "launchctl bootout \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; "
+      "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; fi";
+    std::string out;
+    int rc=ssh_run(root_,user,ssh_port_,remote_update,out);
+    log("agent update rc="+std::to_string(rc)+"\n"+out);
+  }
+  set(ProvState::Finishing,-1,"Syncing installed apps",
+      "Fetching the macOS app list and icons");
+  {
+    AppRegistry registry;int synced=0;std::string sync_err;
+    if(sync_guest_apps(registry,ssh_port_,user+"@127.0.0.1",key.string(),synced,sync_err))
+      log("apps-sync: "+std::to_string(synced)+" apps");
+    else
+      log("apps-sync deferred: "+sync_err);
+  }
+  set(ProvState::Ready,100,"Guest integration repaired",
+      "Accessibility/PostEvent granted, Remote Login on, apps synced for "+user);
+  running_=false;
+ });
+ return true;
+}
 } // namespace lsm::runtime

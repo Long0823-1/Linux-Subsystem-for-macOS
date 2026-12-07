@@ -75,6 +75,7 @@ inputs() {
     "guest-agent/install-in-guest-linux.sh" \
     "guest-agent/lsm_guest_agent.m" \
     "guest-agent/lsm-tcc-grant.sh" \
+    "guest-agent/lsm-offline-repair.sh" \
     "guest-agent/Info.plist" \
     "manager/lsm.png" \
     "VERSION"
@@ -142,6 +143,7 @@ build() {
   cp "$SHARE/guest-agent/install-in-guest-linux.sh" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/lsm_guest_agent.m" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/lsm-tcc-grant.sh" "$stage/LSM Guest Agent/"
+  cp "$SHARE/guest-agent/lsm-offline-repair.sh" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/Info.plist" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/manager/lsm.png" "$stage/LSM Guest Agent/" 2>/dev/null || true
   printf 'Linux Subsystem for macOS guest agent\nversion: %s\nbuilt: %s\n' \
@@ -164,7 +166,9 @@ echo "automatically via one temporary csr-active-config=0x02 boot,"
 echo "restored afterwards) or allow lsm-guest-agent in System Settings >"
 echo "Privacy & Security > Screen & System Audio Recording and Accessibility."
 echo "Then use Refresh apps in the LSM Manager to fetch the installed"
-echo "app list and icons."
+echo "app list and icons. (LSM Manager also has Repair guest integration:"
+echo "one Recovery restart that grants permissions and enables Remote"
+echo "Login without a macOS password.)"
 EOS
   chmod +x "$stage/install.command"
   cat > "$stage/README.txt" <<'EOS'

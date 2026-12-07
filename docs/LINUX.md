@@ -67,12 +67,16 @@ ctest --test-dir build-linux --output-on-failure
   (`wl-copy`/`xclip`/`xsel`, KDE Klipper via `qdbus6`, or native
   X11/Xwayland selection; verified with the real guest in both
   directions) and audio (`pw-cat`/`pacat`).
-- Rootless windows through X11/Xwayland (libX11 is loaded dynamically; no X11
-  development headers are required). Screen Recording for
+- Rootless windows through a selectable backend: Auto (native Wayland in
+  a Wayland session, X11 otherwise), X11/Xwayland, or native Wayland
+  (xdg-shell surfaces + wl_shm + wl_seat, no Xwayland). libX11 and
+  libwayland-client are loaded dynamically; no development headers are
+  required. Switching applies immediately without stopping the VM.
+  Wayland limits: the compositor owns window position, so host-side moves
+  are visual only and guest coordinates follow the descriptor stream;
+  clipboard uses wl-copy/wl-paste or KDE Klipper. Screen Recording for
   `lsm-guest-agent` is auto-granted during setup / guest-agent install
-  (no user toggle) and live rootless frames are verified. Native
-  Wayland window management is not implemented yet; on KDE Wayland the
-  windows appear through Xwayland.
+  (no user toggle) and live rootless frames are verified.
 - WebDAV share of `$HOME` for the guest (`~/Linux/home`), token-protected.
 - Provisioning asset discovery and `reims-ctl` invocation when a Linux
   runtime is installed.
@@ -251,8 +255,12 @@ password, and neither is bypassed.
 Like Parallels' Coherence vs full-screen desktop:
 
 - `window` mode: macOS apps appear as individual rootless windows on the
-  Linux desktop (guest bridge + X11/Xwayland compositor); the VM starts
-  headless (`reims-ctl start --headless`). Live frames verified.
+  Linux desktop (guest bridge + rootless compositor); the VM starts
+  headless (`reims-ctl start --headless`). Live frames verified. The
+  window backend (`auto`/`x11`/`wayland`) is chosen in VM Settings or
+  `lsm display-backend`, saved as `rootless_backend=` in
+  `runtime/config/linux-settings.txt`, preserved across reinstall, and
+  applied immediately by recreating host windows on the new backend.
 - `desktop` mode: the whole macOS desktop in one window
   (`reims-ctl start` with its display window).
 
@@ -382,6 +390,24 @@ packaging/linux/agent-iso.sh unmount
 
 macOS never auto-runs ISO content: install over SSH (above) or
 double-click `install.command` in Finder.
+
+For an imported macOS whose agent is old or whose Accessibility/PostEvent
+permission is missing (mouse/keyboard dead in rootless windows), use
+**Repair guest integration** in the Manager banner, or:
+
+```sh
+lsm guest-agent offline-repair [--user USER]
+```
+
+LSM restarts macOS into Recovery once (no macOS password), grants
+Accessibility/PostEvent from the agent's existing ScreenCapture TCC
+identity (TCC.db backed up first), enables Remote Login with LSM's SSH
+key, stages/updates the guest agent, restarts macOS, and syncs the
+installed app list + icons. It never resets a password or adds a sudoers
+entry. If FileVault locks the Data volume in Recovery, the repair reports
+that and the one manual action left is running `install.command` on the
+LSM_AGENT volume (or allowing lsm-guest-agent in Privacy & Security >
+Accessibility) after logging in.
 
 Linux shortcuts run `lsmlaunch <bundle-id>`: the daemon wakes the VM
 (QMP `cont`/`system_wakeup`, loopback SSH/agent host forwards), verifies a

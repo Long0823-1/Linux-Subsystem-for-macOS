@@ -186,6 +186,8 @@ void usage(){
   <<"                          Adjust SIP after install; backup kept, applies at next start\n"
   <<"  lsm vm sip restore <name> [--queue]  Restore the original SIP setting (backup kept)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
+  <<"  lsm display-backend [auto|x11|wayland]  Rootless window backend (Wayland = native xdg-shell)\n"
+  <<"  lsm guest-agent offline-repair [--user USER]  Recovery repair: grant Accessibility/PostEvent, enable Remote Login, update agent, sync apps (no macOS password)\n"
   <<"  lsm guest-session status|script  Show auto-login/keep-awake script and SSH route (host only)\n"
   <<"  lsm guest-session install-script  Copy the session-policy script into macOS over SSH\n"
   <<"  lsm guest-session enable [--user USER] [--replace-existing]  Interactive in macOS; password never leaves the guest prompt\n"
@@ -948,8 +950,23 @@ int main(int argc,char** argv){
 
  if(cmd=="guest-agent"){
    std::string sub=argc>=3?argv[2]:"";
+   if(sub=="offline-repair"){
+     std::string user;
+     for(int i=3;i<argc;++i){
+       std::string a=argv[i];
+       if(a=="--user"&&i+1<argc)user=argv[++i];
+       else {std::cerr<<"usage: lsm guest-agent offline-repair [--user USER]\n";return 2;}
+     }
+     if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
+     std::string body=user.empty()?"{}":"{\"user\":\""+user+"\"}";
+     std::string resp=http_request("POST","/api/guest/offline-repair",body);
+     std::cout<<resp<<"\n";
+     if(resp.find("\"ok\":true")==std::string::npos)return 1;
+     std::cout<<"Repair running; progress: lsm setup-progress --watch\n";
+     return 0;
+   }
    if(sub!="install"){
-     std::cerr<<"usage: lsm guest-agent install\n";return 2;}
+     std::cerr<<"usage: lsm guest-agent install|offline-repair\n";return 2;}
    const char* target=(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
    if(!target||!*target){
      std::cerr<<"Error: LSM_GUEST_SSH_TARGET is not set. Fresh installs install the guest agent automatically; for an imported disk, enable Remote Login, "
@@ -1088,6 +1105,18 @@ int main(int argc,char** argv){
      return resp.find("\"ok\":true")!=std::string::npos?0:1;
    }
    std::cout<<http_request("GET","/api/settings/display-mode")<<"\n";return 0;
+ }
+ if(cmd=="display-backend"){
+   if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
+   if(argc>=3){
+     std::string backend=argv[2];
+     if(backend!="auto"&&backend!="x11"&&backend!="wayland"){
+       std::cerr<<"Error: display backend must be auto, x11 or wayland\n";return 2;}
+     std::string resp=http_request("POST","/api/settings/display-backend",backend);
+     std::cout<<resp<<"\n";
+     return resp.find("\"ok\":true")!=std::string::npos?0:1;
+   }
+   std::cout<<http_request("GET","/api/settings/display-backend")<<"\n";return 0;
  }
  usage();return cmd=="--help"||cmd=="-h"||cmd=="help"?0:2;
 }

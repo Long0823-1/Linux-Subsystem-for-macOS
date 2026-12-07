@@ -10,6 +10,9 @@ if(NOT WIN32)
         add_test(NAME lsm_offline_setup_tests COMMAND "${LSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-offline-setup-tests.sh"
             "${PROJECT_SOURCE_DIR}/src/lsm-guest/provision/lsm-offline-setup.sh")
+        add_test(NAME lsm_offline_repair_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-offline-repair-tests.sh"
+            "${PROJECT_SOURCE_DIR}/src/lsm-guest/provision/lsm-offline-repair.sh")
         add_test(NAME lsm_session_policy_tests COMMAND "${LSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-session-policy-tests.sh"
             "${PROJECT_SOURCE_DIR}/src/lsm-guest/agent/lsm-session-policy.sh")

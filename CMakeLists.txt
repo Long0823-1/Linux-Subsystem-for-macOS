@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(LSM VERSION 0.2.6 LANGUAGES C CXX)
+project(LSM VERSION 0.2.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,12 +41,13 @@ if(UNIX AND NOT APPLE)
     install(FILES packaging/linux/lsm.desktop packaging/linux/lsmd.service
             DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
     install(PROGRAMS packaging/linux/install-user.sh packaging/linux/agent-iso.sh packaging/linux/installer.sh packaging/linux/install-reims.sh packaging/linux/preserve-settings.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
-    install(PROGRAMS src/lsm-guest/agent/lsm-session-policy.sh src/lsm-guest/agent/lsm-tcc-grant.sh src/lsm-guest/provision/lsm-offline-setup.sh src/lsm-guest/provision/lsm-stage-installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest)
+    install(PROGRAMS src/lsm-guest/agent/lsm-session-policy.sh src/lsm-guest/agent/lsm-tcc-grant.sh src/lsm-guest/provision/lsm-offline-setup.sh src/lsm-guest/provision/lsm-offline-repair.sh src/lsm-guest/provision/lsm-stage-installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest)
     install(FILES src/lsm-guest-agent/lsm_guest_agent.m
                   src/lsm-guest-agent/com.lsm.guestagent.plist
                   src/lsm-guest-agent/Info.plist
                   src/lsm-guest/agent/lsm-session-policy.sh
                   src/lsm-guest/agent/lsm-tcc-grant.sh
+                  src/lsm-guest/provision/lsm-offline-repair.sh
                   src/lsm-manager/lsm.png
             DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
     install(PROGRAMS src/lsm-guest-agent/install-in-guest-linux.sh

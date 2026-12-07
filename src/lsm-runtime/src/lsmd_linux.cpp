@@ -129,6 +129,7 @@ std::string vm_state_name(lsm::core::VmState s){
 struct Settings{
  uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
  std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
+ std::string rootless_backend="auto"; // auto, x11, wayland (native)
  std::string current_vm; // imported VM chosen in setup; empty = env/default
  std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
@@ -171,6 +172,7 @@ struct Daemon{
      else if(k=="ui_scale")settings.ui_scale=v;else if(k=="idle_shutdown")settings.idle_shutdown=(v=="on");
      else if(k=="auto_start")settings.auto_start=(v=="on");
      else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;
+     else if(k=="rootless_backend"&&(v=="auto"||v=="x11"||v=="wayland"))settings.rootless_backend=v;
      else if(k=="current_vm")settings.current_vm=v;
      else if(k=="settings_version"){}
      else known=false;}catch(...){known=false;}
@@ -193,7 +195,9 @@ struct Daemon{
    {std::ofstream f(tmp,std::ios::trunc);if(!f)return;
     f<<"settings_version=1\ncpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
      <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
-     <<"\ndisplay_mode="<<settings.display_mode<<"\ncurrent_vm="<<settings.current_vm<<"\n";
+     <<"\ndisplay_mode="<<settings.display_mode
+     <<"\nrootless_backend="<<settings.rootless_backend
+     <<"\ncurrent_vm="<<settings.current_vm<<"\n";
     for(auto&line:settings.preserved_lines)f<<line<<"\n";
     f.close();if(!f){fs::remove(tmp,ec);return;}}
    fs::rename(tmp,file,ec);
@@ -267,10 +271,24 @@ struct Daemon{
    }
  }
  bool ensure_compositor(){
-   if(compositor.is_running())return true;
    recover_graphical_env();
-   if(!std::getenv("DISPLAY")){
+   compositor.set_backend_pref(settings.rootless_backend);
+   if(compositor.is_running()){
+     if(compositor.started_pref()==settings.rootless_backend)return true;
+     // Backend switch applies immediately: host windows are recreated on
+     // the new backend from the tracked guest windows; the VM is untouched.
+     daemon_log("compositor: switching rootless backend to "+settings.rootless_backend);
+     compositor.stop();
+   }
+   bool want_wayland=settings.rootless_backend=="wayland"||
+     (settings.rootless_backend=="auto"&&std::getenv("WAYLAND_DISPLAY")&&
+      *std::getenv("WAYLAND_DISPLAY"));
+   if(!want_wayland&&!std::getenv("DISPLAY")){
      daemon_log("compositor: no DISPLAY/Xwayland found; rootless windows cannot be shown yet");
+     return false;
+   }
+   if(want_wayland&&!std::getenv("WAYLAND_DISPLAY")&&!std::getenv("DISPLAY")){
+     daemon_log("compositor: no Wayland or X11 display found; rootless windows cannot be shown yet");
      return false;
    }
    lsm::compositor::InputCallbacks cb;
@@ -279,12 +297,15 @@ struct Daemon{
    cb.on_mouse_button=[this](const lsm::proto::InputMouseButtonEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputMouseButton,&e,sizeof(e));};
    cb.on_scroll=[this](const lsm::proto::InputScrollEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputScroll,&e,sizeof(e));};
    cb.on_window_action=[this](const lsm::proto::WindowActionEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::WindowAction,&e,sizeof(e));};
+   cb.on_focus_lost=[this](uint64_t){};
    std::string err;
    if(!compositor.start(cb,err)){
      daemon_log("compositor start failed: "+err);
      return false;
    }
-   daemon_log(std::string("compositor started on DISPLAY=")+std::getenv("DISPLAY"));
+   daemon_log("compositor started: backend="+compositor.active_backend()+
+     " pref="+settings.rootless_backend+
+     (compositor.backend_note().empty()?"":" ("+compositor.backend_note()+")"));
    return true;
  }
  void start_services(){
@@ -410,7 +431,7 @@ struct Daemon{
    build_cfg();
    settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
    if(settings.display_mode=="window"&&!ensure_compositor()){
-     err="Window mode cannot show macOS apps because no Linux display (DISPLAY/Xwayland) was found for the LSM daemon. Log in to the graphical desktop, then try again.";
+     err="Window mode cannot show macOS apps because no Linux display (Wayland/X11) was found for the LSM daemon. Log in to the graphical desktop, then try again.";
      return false;
    }
    wake_vm_best_effort();
@@ -725,7 +746,11 @@ struct Daemon{
    o<<"{\"ok\":true,\"name\":\""<<esc(name)<<"\",\"current\":"<<(current?"true":"false")
     <<",\"state\":\""<<(running?(headless?"running_headless":"running"):"stopped")<<"\""
     <<",\"running\":"<<(running?"true":"false")<<",\"headless\":"<<(headless?"true":"false")
-    <<",\"display_mode\":\""<<display<<"\",\"cpus\":"<<cpus<<",\"memory_mib\":"<<memory
+    <<",\"display_mode\":\""<<display<<"\""
+    <<",\"rootless_backend\":\""<<settings.rootless_backend<<"\""
+    <<",\"rootless_backend_active\":\""<<compositor.active_backend()<<"\""
+    <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
+    <<",\"cpus\":"<<cpus<<",\"memory_mib\":"<<memory
     <<",\"disk_path\":\""<<esc((dir/"disk.qcow2").string())<<"\""
     <<",\"disk_virtual_bytes\":"<<(disk_ok?disk.virtual_bytes:0)
     <<",\"disk_file_bytes\":"<<(disk_ok?disk.file_bytes:0)
@@ -735,7 +760,7 @@ struct Daemon{
     <<",\"agent_iso\":{\"path\":\""<<esc(iso.string())<<"\",\"built\":"<<(fs::exists(iso)?"true":"false")
     <<",\"mounted\":"<<(iso_mounted?"true":"false")<<",\"applies\":\"next-start\""
     <<",\"auto_run_in_macos\":false"
-    <<",\"install_routes\":[\"ssh: lsm guest-agent install (Remote Login + LSM_GUEST_SSH_TARGET)\",\"iso: double-click install.command on the LSM_AGENT volume\"]}"
+    <<",\"install_routes\":[\"offline repair: Repair guest integration in Manager (Recovery, no macOS password)\",\"ssh: lsm guest-agent install (Remote Login)\",\"iso: double-click install.command on the LSM_AGENT volume\"]}"
     <<",\"guest\":{\"agent_connected\":"<<(current&&bridge.is_connected()?"true":"false")
     <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
     <<",\"session_status\":\""<<(current&&bridge.is_connected()?"logged-in session connected":"unknown")<<"\"}"
@@ -744,7 +769,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
     <<"}";
    return o.str();
  }
@@ -1371,6 +1396,14 @@ struct Daemon{
      std::istringstream in(body);std::string vm_name=cfg.name;int port=cfg.ssh_forward_port;std::string v;int p=0;if(in>>v)vm_name=v;if(in>>p&&p>0&&p<65536)port=p;
      std::string err;if(provisioner.repair_first_boot(vm_name,port,err))return ok_json(true);code=400;return err_json(err);
    }
+   if(method=="POST"&&path=="/api/guest/offline-repair"){
+     build_cfg();
+     std::string user=json_string(body,"user");
+     std::string err;
+     if(provisioner.offline_agent_repair(cfg.name,cfg.ssh_forward_port,user,err))
+       return ok_json(true,",\"repair\":\"started\",\"progress\":\"/api/setup/progress\"");
+     code=400;return err_json(err);
+   }
    if(path=="/api/guest/permissions"){
      int perm=bridge.screen_recording();
      int ax=bridge.accessibility();int post=bridge.post_event();
@@ -1380,24 +1413,25 @@ struct Daemon{
      std::string guidance;
      if(ax==0||post==0)
        guidance="Mouse/keyboard input needs Accessibility permission for lsm-guest-agent. "
-         "Automatic grant: in the macOS desktop, open the LSM_AGENT volume and run install.command once "
-         "(it grants Screen Recording, Accessibility and PostEvent for the same agent identity), "
-         "or enable lsm-guest-agent in macOS Settings > Privacy & Security > Accessibility. "
-         "LSM detects the grant automatically.";
+         "Use Repair guest integration below: LSM restarts macOS into Recovery once and grants "
+         "Accessibility/PostEvent automatically (no macOS password). Alternatives: run "
+         "install.command on the LSM_AGENT volume in macOS, or enable lsm-guest-agent in "
+         "macOS Settings > Privacy & Security > Accessibility.";
      else if(perm==1&&ax==1)
        guidance="Screen Recording and Accessibility are granted; rootless windows show live pixels and accept input.";
      else if(perm==1)
-       guidance="Screen Recording is granted. If the mouse/keyboard does not work in rootless windows, Accessibility is not granted yet: run install.command on the LSM_AGENT volume in macOS (automatic grant), or enable lsm-guest-agent in Privacy & Security > Accessibility.";
+       guidance="Screen Recording is granted. If the mouse/keyboard does not work in rootless windows, Accessibility is not granted yet (older guest agent): use Repair guest integration below (one Recovery restart, no macOS password), run install.command on the LSM_AGENT volume, or enable lsm-guest-agent in Privacy & Security > Accessibility.";
      else if(provisioning=="needs_user")
        guidance="Automatic grant did not complete. In macOS Settings > Privacy & Security > Screen & System Audio Recording, enable lsm-guest-agent. LSM detects the grant automatically.";
      else
-       guidance="LSM grants Screen Recording and Accessibility automatically during setup / guest-agent install. If rootless windows stay black or ignore the mouse, run install.command on the LSM_AGENT volume in macOS, or enable lsm-guest-agent under Privacy & Security > Screen & System Audio Recording and Accessibility.";
+       guidance="LSM grants Screen Recording and Accessibility automatically during setup. For an imported macOS, use Repair guest integration below (one Recovery restart, no macOS password), run install.command on the LSM_AGENT volume, or enable lsm-guest-agent under Privacy & Security.";
      std::ostringstream o;o<<"{\"agent_connected\":"<<(bridge.is_connected()?"true":"false")
        <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
        <<",\"accessibility\":\""<<(ax==1?"granted":ax==0?"denied":"unknown")<<"\""
        <<",\"post_event\":\""<<(post==1?"granted":post==0?"denied":"unknown")<<"\""
        <<",\"provisioning\":\""<<esc(provisioning)<<"\""
        <<",\"agent_name\":\"lsm-guest-agent\""
+       <<",\"agent_version\":\""<<esc(bridge.agent_version())<<"\""
        <<",\"guidance\":\""<<esc(guidance)<<"\"}";
      return o.str();
    }
@@ -1430,6 +1464,14 @@ struct Daemon{
        if(kv["display_mode"]!="window"&&kv["display_mode"]!="desktop"){code=400;return err_json("display mode must be window or desktop");}
        if(name==cfg.name){settings.display_mode=kv["display_mode"];save_settings();}
        if(!save_vm_display_mode(name,kv["display_mode"])){code=500;return err_json("could not save VM display mode");}
+     }
+     if(kv.count("rootless_backend")){
+       std::string backend=kv["rootless_backend"];
+       if(backend!="auto"&&backend!="x11"&&backend!="wayland"){
+         code=400;return err_json("rootless backend must be auto, x11 or wayland");
+       }
+       settings.rootless_backend=backend;save_settings();
+       if(settings.display_mode=="window")ensure_compositor();
      }
      if(kv.count("cpus")||kv.count("memory_mib")){
        std::string toml=read_file(dir/"vm.toml");
@@ -1959,6 +2001,26 @@ struct Daemon{
      }
      return "{\"display_mode\":\""+settings.display_mode+"\",\"modes\":[\"window\",\"desktop\"]}";
    }
+   if(path=="/api/settings/display-backend"){
+     if(method=="POST"){
+       std::string backend=body;
+       while(!backend.empty()&&(backend.back()=='\n'||backend.back()=='\r'||backend.back()==' '))backend.pop_back();
+       if(backend!="auto"&&backend!="x11"&&backend!="wayland"){
+         code=400;return err_json("rootless backend must be auto, x11 or wayland");
+       }
+       settings.rootless_backend=backend;save_settings();
+       bool ok=true;
+       if(settings.display_mode=="window")ok=ensure_compositor();
+       return ok_json(ok,",\"rootless_backend\":\""+backend+
+         "\",\"active\":\""+compositor.active_backend()+
+         "\",\"note\":\""+esc(compositor.backend_note())+
+         "\",\"applies\":\"immediately\"");
+     }
+     return "{\"rootless_backend\":\""+settings.rootless_backend+
+       "\",\"active\":\""+compositor.active_backend()+
+       "\",\"note\":\""+esc(compositor.backend_note())+
+       "\",\"backends\":[\"auto\",\"x11\",\"wayland\"]}";
+   }
    if(path=="/api/settings/ui-scale"){
      if(method=="POST"){settings.ui_scale=body.empty()?"auto":body;save_settings();
        float scale=1.0f;try{if(settings.ui_scale!="auto")scale=std::stof(settings.ui_scale)/100.0f;}catch(...){}
@@ -2178,7 +2240,7 @@ struct Daemon{
      if(!lsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
      return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
    }
-   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
+   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
    code=404;return err_json("unknown route: "+method+" "+path);
  }
  void idle_loop(){

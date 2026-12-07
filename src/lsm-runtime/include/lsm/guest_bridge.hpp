@@ -32,6 +32,7 @@ public:
     int screen_recording() const noexcept { return screen_recording_.load(); }
     int accessibility() const noexcept { return accessibility_.load(); }
     int post_event() const noexcept { return post_event_.load(); }
+    std::string agent_version() const { std::lock_guard<std::mutex> lk(version_mutex_); return agent_version_; }
     uint64_t frames_received() const noexcept { return frames_rx_.load(); }
     uint64_t events_sent() const noexcept { return events_tx_.load(); }
 
@@ -55,6 +56,8 @@ private:
     std::atomic<uint64_t> events_tx_{0};
     std::atomic<uint32_t> seq_{1};
 
+    mutable std::mutex version_mutex_;
+    std::string agent_version_;
     std::mutex send_mutex_;
     uintptr_t sock_ = static_cast<uintptr_t>(~0ULL);
     std::thread thread_;

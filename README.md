@@ -87,8 +87,12 @@ Do not treat unverified items as finished features.
   MLB, UUID, ROM) is freely editable and can be auto-generated per
   Mac model.
 - **Display modes**: `window` (rootless individual app windows) or
-  `desktop` (full macOS desktop), both verified and switchable in
-  Manager/CLI.
+  `desktop` (full macOS desktop), switchable in Manager/CLI. The rootless
+  window backend is selectable too: Auto (native Wayland in a Wayland
+  session, X11 otherwise), X11/Xwayland, or native Wayland (xdg-shell
+  surfaces, no Xwayland). Switching applies immediately without stopping
+  the VM. On Wayland the compositor owns window position, so host-side
+  moves are visual only; clipboard uses wl-copy/wl-paste or Klipper.
 - **Integration**: Linux `.desktop` shortcuts launch macOS apps; the
   daemon wakes the VM and verifies a logged-in Finder session first.
 
@@ -98,7 +102,7 @@ One line, Homebrew-style. An install dialog opens (confirmation,
 install location, progress, failure reason + retry, completion,
 Manager launch); without a GUI it explains why and falls back to the
 terminal. Re-running updates in place and preserves existing settings and
-VM data: storage root, current VM, display mode, CPU/memory/HDD settings,
+VM data: storage root, current VM, display mode and window backend, CPU/memory/HDD settings,
 SMBIOS, SIP/boot-args state, agent-ISO state, Mac Apps, shortcuts and
 Manager/daemon settings are backed up before the update, verified after
 it, and restored if anything unexpectedly overwrote them. Settings are
@@ -133,7 +137,8 @@ QEMU is x86_64 only.
 | `bsdtar` (libarchive) **or** `xorriso` | building the guest-agent ISO (`bsdtar` also extracts `.dmg`/app archives) |
 | QEMU host libraries: SPICE server, libslirp, libcacard | the custom reims QEMU binary links them; on Arch LSM can also supply them user-locally under `<LSM root>/deps` automatically |
 | Vulkan loader + GPU ICD (e.g. Mesa RADV/ANV) | reims-vgpu GPU rendering |
-| `libX11.so.6` (runtime library) | rootless (window mode) compositor and X11/Xwayland clipboard, loaded dynamically |
+| `libX11.so.6` (runtime library) | rootless X11/Xwayland backend and X11 clipboard, loaded dynamically |
+| `libwayland-client.so.0` (runtime library) | native Wayland rootless backend (xdg-shell), loaded dynamically; only needed for the Wayland/Auto-in-Wayland backend |
 | `sudo` (or `pkexec` in GUI installs) | only when the installer must install missing dependencies for you |
 
 #### Recommended / optional
@@ -176,7 +181,7 @@ Arch Linux:
 ```sh
 sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine \
   tar openssh qemu-img mtools libarchive spice libslirp libcacard \
-  vulkan-icd-loader libx11
+  vulkan-icd-loader libx11 wayland
 # optional: pipewire wl-clipboard xclip zenity 7zip
 ```
 
@@ -186,7 +191,7 @@ Debian / Ubuntu:
 sudo apt-get update
 sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev \
   libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools \
-  libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6
+  libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6 libwayland-client0
 # optional: pipewire-bin wl-clipboard xclip zenity 7zip
 ```
 
@@ -195,7 +200,7 @@ Fedora:
 ```sh
 sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel \
   qt6-qtwebengine-devel tar openssh-clients qemu-img mtools bsdtar \
-  spice-server libslirp libcacard vulkan-loader libX11
+  spice-server libslirp libcacard vulkan-loader libX11 libwayland-client
 # optional: pipewire-utils wl-clipboard xclip zenity 7zip
 ```
 

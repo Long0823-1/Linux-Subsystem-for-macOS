@@ -253,16 +253,30 @@ int install_guest_app_icons(const std::string& archive_path,
 
 bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
                      std::string& error) {
-  const char* target = (std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
-  const char* key = (std::getenv("LSM_GUEST_SSH_KEY")?std::getenv("LSM_GUEST_SSH_KEY"):std::getenv("WSM_GUEST_SSH_KEY"));
-  if (!target || !*target) {
+  const char* target_env = (std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
+  const char* key_env = (std::getenv("LSM_GUEST_SSH_KEY")?std::getenv("LSM_GUEST_SSH_KEY"):std::getenv("WSM_GUEST_SSH_KEY"));
+  std::string target = target_env ? target_env : "";
+  std::string key = key_env ? key_env : "";
+  if (target.empty()) {
+    // Offline repair / fresh install persist the guest SSH target+key so
+    // Refresh apps works without environment variables.
+    std::ifstream conf(fs::path(core::resolve_lsm_root()) /
+                       "runtime" / "config" / "guest-ssh.conf");
+    std::string line;
+    while (std::getline(conf, line)) {
+      if (line.rfind("target=", 0) == 0) target = line.substr(7);
+      else if (line.rfind("key=", 0) == 0 && key.empty()) key = line.substr(4);
+    }
+  }
+  if (target.empty()) {
     synced = 0;
-    error = "LSM_GUEST_SSH_TARGET is not set. For an imported disk, enable "
-            "Remote Login in macOS and set LSM_GUEST_SSH_TARGET=user@127.0.0.1; "
-            "fresh installs are connected automatically. Cached apps and icons remain available.";
+    error = "macOS app sync is not connected yet. Use Repair guest integration "
+            "in the LSM Manager (one Recovery restart, no macOS password), or "
+            "enable Remote Login in macOS and set LSM_GUEST_SSH_TARGET=user@127.0.0.1. "
+            "Cached apps and icons remain available.";
     return false;
   }
-  return sync_guest_apps(registry, ssh_port, target, key ? key : "", synced, error);
+  return sync_guest_apps(registry, ssh_port, target, key, synced, error);
 }
 
 bool sync_guest_apps(AppRegistry& registry, int ssh_port,

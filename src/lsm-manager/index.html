@@ -43,6 +43,7 @@
       <span id="perm-body">Rootless windows need <b>lsm-guest-agent</b> allowed in macOS
       Privacy &amp; Security. LSM detects the grant automatically.</span>
       <span id="perm-state"></span>
+      <button class="btn primary" id="perm-repair">Repair guest integration</button>
     </div>
     <div class="apps-toolbar">
       <label class="apps-search">
@@ -103,6 +104,12 @@
             <select id="vm-display-mode" aria-label="Display mode">
               <option value="window">Window (rootless apps)</option>
               <option value="desktop">Full desktop</option>
+            </select></div>
+          <div class="row"><div><div class="row-title">Window backend</div><div class="row-sub" id="vm-backend-note">Rootless windows: Auto uses native Wayland in a Wayland session, X11 otherwise. Applies immediately; the VM keeps running.</div></div>
+            <select id="vm-rootless-backend" aria-label="Window backend">
+              <option value="auto">Auto</option>
+              <option value="x11">X11 / Xwayland</option>
+              <option value="wayland">Wayland (native)</option>
             </select></div>
         </div>
       </section>

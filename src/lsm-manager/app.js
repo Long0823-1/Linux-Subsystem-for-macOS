@@ -652,6 +652,11 @@ function renderVmSettings(r) {
   vmSettingsState = r;
   $("vm-state").textContent = `${r.name} · ${vmStateLabel(r.state)}${r.current ? " · current VM" : ""}`;
   $("vm-display-mode").value = r.display_mode || "window";
+  $("vm-rootless-backend").value = r.rootless_backend || "auto";
+  $("vm-backend-note").textContent =
+    `Rootless windows via ${r.rootless_backend_active || "not started"}${r.rootless_backend_note ? " · " + r.rootless_backend_note : ""}. ` +
+    "Auto uses native Wayland in a Wayland session, X11 otherwise. Applies immediately; the VM keeps running. " +
+    "On Wayland, host window position is compositor-controlled, so moves are visual only.";
   $("vm-cpus").value = r.cpus || "";
   $("vm-memory").value = r.memory_mib ? String(r.memory_mib / 1024) : "";
   const hddGib = r.disk_virtual_bytes ? Math.round(r.disk_virtual_bytes / 1073741824) : "";
@@ -660,7 +665,18 @@ function renderVmSettings(r) {
   $("vm-hdd-note").textContent =
     `${gib(r.disk_virtual_bytes)} virtual · ${gib(r.disk_file_bytes)} on host · ${r.disk_format || "unknown format"}. ` +
     (r.running ? "Stop the VM before changing capacity." : "Capacity can be changed while stopped; expand the APFS container inside macOS after growing.");
-  for (const button of document.querySelectorAll("[data-vm-action]")) {
+  $("vm-rootless-backend").onchange = async () => {
+  const name = $("vm-select").value;
+  const backend = $("vm-rootless-backend").value;
+  const r = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`, {
+    method: "POST", body: `rootless_backend=${backend}\n`,
+  }).catch(() => ({ ok: false }));
+  if (!r.ok) { toast(r.error || "Couldn't save the window backend.", "bad"); await refreshVmSettings(name); return; }
+  toast(`Window backend: ${r.rootless_backend_active || backend}${r.rootless_backend_note ? " (" + r.rootless_backend_note + ")" : ""}. Applied immediately.`);
+  await refreshVmSettings(name);
+};
+
+for (const button of document.querySelectorAll("[data-vm-action]")) {
     const action = button.dataset.vmAction;
     button.disabled = (action === "start" && r.running) || ((action === "stop" || action === "restart") && !r.running);
   }
@@ -1476,7 +1492,9 @@ async function pollPermissions() {
     const banner = $("perm-banner");
     if (banner) {
       const inputDenied = j.accessibility === "denied" || j.post_event === "denied";
-      banner.hidden = !(inputDenied || j.screen_recording === "denied");
+      const inputUnknown = j.agent_connected &&
+        (j.accessibility === "unknown" || j.post_event === "unknown");
+      banner.hidden = !(inputDenied || inputUnknown || j.screen_recording === "denied");
       const title = $("perm-title");
       if (title) title.textContent = inputDenied
         ? "Mouse/keyboard permission needed."
@@ -1492,3 +1510,17 @@ async function pollPermissions() {
 }
 pollPermissions();
 setInterval(() => { if (!document.hidden) pollPermissions(); }, 15000);
+$("perm-repair")?.addEventListener("click", async () => {
+  if (!confirm("Repair guest integration? macOS will restart into Recovery once, grant Accessibility/PostEvent, enable Remote Login, update the guest agent and sync apps/icons. No macOS password is needed. Open Mac apps will close.")) return;
+  const button = $("perm-repair");
+  button.disabled = true;
+  try {
+    const r = await api("/api/guest/offline-repair", { method: "POST", body: "{}" });
+    if (!r.ok) { toast(r.error || "Couldn't start guest repair.", "bad"); return; }
+    toast("Repair started. Watch setup progress; macOS will restart into Recovery and back.");
+  } catch {
+    toast("Couldn't start guest repair.", "bad");
+  } finally {
+    button.disabled = false;
+  }
+});

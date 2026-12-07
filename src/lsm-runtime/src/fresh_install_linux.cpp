@@ -346,6 +346,8 @@ bool prepare_fresh_install_payload(const std::string& root,
     struct Asset { const char* rel; const char* name; bool required; };
     const Asset assets[] = {
         {"guest/lsm-offline-setup.sh", "lsm-offline-setup.sh", true},
+        {"guest/lsm-offline-repair.sh", "lsm-offline-repair.sh", false},
+        {"lsm-guest/provision/lsm-offline-repair.sh", "lsm-offline-repair.sh", false},
         {"lsm-guest/provision/lsm-offline-setup.sh", "lsm-offline-setup.sh", false},
         {"guest/lsm-session-policy.sh", "lsm-session-policy.sh", false},
         {"lsm-guest/agent/lsm-session-policy.sh", "lsm-session-policy.sh", false},
