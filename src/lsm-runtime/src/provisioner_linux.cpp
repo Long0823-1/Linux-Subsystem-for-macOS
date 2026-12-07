@@ -430,6 +430,25 @@ bool Provisioner::boot_into_recovery(){
      if(settled>=3)break;
      if(t>=295)sig=0;
    }
+   // Imported systems can stop at the Recovery Language picker (no menu
+   // bar, so Utilities > Terminal is unreachable). English is preselected;
+   // Return confirms it. Detect that screen (dark corners, blue selection
+   // row in the centre) so Return is never sent to the main Recovery UI.
+   for(int i=0;i<6;++i){
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(!screen_dump(px,w,h)||w<100||h<100)break;
+     auto at=[&](int x,int y){return &px[(static_cast<size_t>(y)*w+x)*3];};
+     const uint8_t* c1=at(10,10);const uint8_t* c2=at(w-10,h-10);
+     size_t blue=0,n=0;
+     for(int y=h*2/5;y<h*3/5;y+=4)for(int x=w*2/5;x<w*3/5;x+=4,++n){
+       const uint8_t* q=at(x,y);
+       if(q[2]>140&&q[0]<90&&q[1]<140)++blue;
+     }
+     bool language=c1[0]+c1[1]+c1[2]<90&&c2[0]+c2[1]+c2[2]<90&&n&&blue*20>n;
+     if(!language)break;
+     log("Recovery Language picker detected; confirming preselected language");
+     q.send_key_qcode("ret");sleep_s(10);
+   }
    if(open_recovery_terminal())return true;
    log("Recovery boot attempt failed");
  }
