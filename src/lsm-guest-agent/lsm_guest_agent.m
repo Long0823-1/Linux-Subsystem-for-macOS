@@ -344,7 +344,7 @@ static void sync_visible_windows(int fd) {
             CGRectNull,
             kCGWindowListOptionIncludingWindow,
             (CGWindowID)wid,
-            kCGWindowImageBoundsIgnoreFraming | (1u << 3) /* kCGWindowImageBestResolution: capture at the guest display backing scale so HiDPI guests render sharp on high-DPI host monitors */
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution /* BestResolution (1<<3) triggers Tahoe's private-window-picker bypass prompt; nominal keeps capture unattended. Guest density is reported to the host so scaling stays honest. */
         ) : NULL;
         if (img) {
             uint32_t w = (uint32_t)CGImageGetWidth(img);

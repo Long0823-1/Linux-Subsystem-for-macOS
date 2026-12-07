@@ -930,6 +930,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);
  auto& e=impl_->wins[desc.window_id];
  bool is_new=impl_->use_wayland()?e.wl_surface==nullptr:e.win==0;
+ int old_x=e.desc.bounds.x,old_y=e.desc.bounds.y;
  e.desc=desc;e.title=title;
  double zoom=impl_->entry_zoom(e)*impl_->scale.load();
  int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
@@ -973,6 +974,13 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    }
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
  } else {
+   // Guest-initiated move (title-bar drag inside macOS): adopt the new
+   // descriptor position as requested/client so the host-move sync loop
+   // does not fight it and snap the guest window back.
+   if(desc.bounds.x!=old_x||desc.bounds.y!=old_y){
+     e.requested_x=desc.bounds.x;e.requested_y=desc.bounds.y;
+     e.client_x=desc.bounds.x;e.client_y=desc.bounds.y;
+   }
    bool resize_pending=(e.requested_w>0&&(std::abs(w-e.requested_w)>2||std::abs(h-e.requested_h)>2)&&
                         std::chrono::steady_clock::now()-e.resize_sent<std::chrono::seconds(3));
    bool move_pending=((std::abs(desc.bounds.x-e.requested_x)>2||std::abs(desc.bounds.y-e.requested_y)>2)&&
