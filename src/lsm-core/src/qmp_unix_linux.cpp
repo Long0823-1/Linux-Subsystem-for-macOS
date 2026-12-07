@@ -69,6 +69,23 @@ std::string build_input_key_event_cmd(const std::vector<std::pair<std::string,bo
 }
 QmpUnixClient::QmpUnixClient(std::string socket_path):socket_path_(std::move(socket_path)){
  if(socket_path_.empty()){const char* e=(std::getenv("LSM_QMP_SOCKET")?std::getenv("LSM_QMP_SOCKET"):std::getenv("WSM_QMP_SOCKET"));socket_path_=e&&*e?e:resolve_vm_dir(resolve_lsm_root())+"/qmp.sock";}
+ // reims-ctl puts QMP in $XDG_RUNTIME_DIR/reims-ctl/<vm>.qmp, not in the
+ // VM folder. A missing vm_dir/qmp.sock used to make vm_running() always
+ // false (installer capture dead, TCC csr restore attempted while running).
+ const std::string suffix="/qmp.sock";
+ if(socket_path_.size()>suffix.size()&&
+    socket_path_.compare(socket_path_.size()-suffix.size(),suffix.size(),suffix)==0&&
+    ::access(socket_path_.c_str(),F_OK)!=0){
+  std::string dir=socket_path_.substr(0,socket_path_.size()-suffix.size());
+  std::string vm=dir.substr(dir.find_last_of('/')+1);
+  std::vector<std::string> bases;
+  if(const char* x=std::getenv("XDG_RUNTIME_DIR");x&&*x)bases.push_back(x);
+  bases.push_back("/run/user/"+std::to_string(::getuid()));
+  for(auto&b:bases){
+   std::string cand=b+"/reims-ctl/"+vm+".qmp";
+   if(::access(cand.c_str(),F_OK)==0){socket_path_=cand;break;}
+  }
+ }
 }
 bool QmpUnixClient::execute(const std::string& cmd,std::string& resp,uint32_t timeout_ms)const{Conn c;return c.open_path(socket_path_,timeout_ms)&&c.command(cmd,resp);}
 bool QmpUnixClient::capture_screendump_ppm(const std::string& out,std::string& err)const{

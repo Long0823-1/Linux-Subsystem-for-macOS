@@ -29,7 +29,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.1"
+#define LSM_AGENT_VERSION "0.3.2"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -107,6 +107,7 @@ typedef struct {
 static NSMutableDictionary<NSNumber *, NSValue *> *g_window_bounds = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_window_pids = nil;
 static NSMutableSet<NSNumber *> *g_known_windows = nil;
+static NSMutableDictionary<NSNumber *, NSString *> *g_desc_cache = nil;
 // Host-requested capture density (frame pixels per macOS point), set from
 // the host monitor scale. 1 = nominal capture; >1 uses ScreenCaptureKit
 // scaled capture (public API, existing Screen Recording grant) instead
@@ -708,7 +709,20 @@ static void sync_visible_windows(int fd) {
         // sheets and popovers are visible and clickable. Desktop
         // elements, the Dock, menu bar and notification layers stay out.
         if (!(layerValue == 0 || layerValue == 3 || layerValue == 8 ||
-              layerValue == 25 || layerValue == 101)) continue;
+              layerValue == 25 || layerValue == 101)) {
+            NSDictionary *bd = info[(id)kCGWindowBounds];
+            CGRect br = CGRectZero;
+            if (bd) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &br);
+            static NSDate *lastDropLog = nil;
+            if (br.size.width >= 200 && br.size.height >= 100 &&
+                (!lastDropLog || [lastDropLog timeIntervalSinceNow] < -10.0)) {
+                lastDropLog = [NSDate date];
+                NSLog(@"[lsm-guest-agent] window dropped by layer filter owner=%@ layer=%d rect=%@",
+                      info[(id)kCGWindowOwnerName] ?: @"", layerValue,
+                      NSStringFromRect(NSRectFromCGRect(br)));
+            }
+            continue;
+        }
 
         NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
         if ([owner isEqualToString:@"Window Server"] ||
@@ -780,14 +794,18 @@ static void sync_visible_windows(int fd) {
         // Descriptors only when something changed (or every ~2 s as a
         // heartbeat): re-sending every window every tick churned the
         // host compositor and the link for no visible gain.
-        static NSMutableDictionary<NSNumber *, NSString *> *descCache = nil;
-        if (!descCache) descCache = [NSMutableDictionary dictionary];
+        if (!g_desc_cache) g_desc_cache = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSNumber *, NSString *> *descCache = g_desc_cache;
         char sigBuf[640];
         snprintf(sigBuf, sizeof(sigBuf), "%d,%d,%d,%d,%d,%u,%.2f,%s",
             desc.x, desc.y, desc.width, desc.height, desc.focused,
             desc.style_flags, desc.scale_factor, titleUtf8);
         NSString *sig = [NSString stringWithUTF8String:sigBuf];
-        if (![descCache[@(wid)] isEqualToString:sig] || (syncTick % 120) == 0) {
+        BOOL isNewWindow = ![g_known_windows containsObject:@(wid)];
+        if (isNewWindow)
+            NSLog(@"[lsm-guest-agent] window appeared wid=%llu owner=%@ title=%@ layer=%d rect=%@",
+                  wid, owner, name, layerValue, NSStringFromRect(NSRectFromCGRect(rect)));
+        if (isNewWindow || ![descCache[@(wid)] isEqualToString:sig] || (syncTick % 120) == 0) {
             descCache[@(wid)] = sig;
             NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
             [buf appendBytes:&desc length:sizeof(desc)];
@@ -799,7 +817,7 @@ static void sync_visible_windows(int fd) {
         // unfocused windows every 3rd tick so animation in the window
         // being used is not starved by background windows.
         if (desc.focused) { focusedWid = wid; focusedRect = rect; }
-        BOOL urgent = desc.focused || layerValue != 0;
+        BOOL urgent = desc.focused || layerValue != 0 || isNewWindow;
         [captureQueue addObject:@{
             @"wid": @(wid),
             @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
@@ -999,6 +1017,8 @@ static void sync_visible_windows(int fd) {
             [g_window_pids removeObjectForKey:known];
             [g_prev_frames removeObjectForKey:known];
             [g_prev_dims removeObjectForKey:known];
+            [g_desc_cache removeObjectForKey:known];
+            NSLog(@"[lsm-guest-agent] window destroyed wid=%llu", wid);
         }
     }
     [g_known_windows setSet:current];

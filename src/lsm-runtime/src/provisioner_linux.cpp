@@ -46,6 +46,27 @@ std::string find_reims_ctl(const std::string& root){
  for(auto&c:candidates)if(executable(c))return c.string();
  return find_in_path("reims-ctl");
 }
+
+// reims-ctl places the QMP socket in $XDG_RUNTIME_DIR/reims-ctl/<vm>.qmp,
+// not in the VM folder. Looking only for vm_dir/qmp.sock made vm_running()
+// always false: installer screen capture never worked and the TCC csr
+// restore ran while the VM was still up. Resolve env override, then the
+// in-folder socket (direct QEMU), then the reims-ctl runtime socket.
+std::string qmp_socket_for(const std::string& vm_dir){
+ if(const char* e=std::getenv("LSM_QMP_SOCKET");e&&*e)return e;
+ std::string local=vm_dir+"/qmp.sock";
+ std::error_code ec;
+ if(fs::exists(local,ec))return local;
+ std::string vm=fs::path(vm_dir).filename().string();
+ std::vector<std::string> dirs;
+ if(const char* x=std::getenv("XDG_RUNTIME_DIR");x&&*x)dirs.push_back(x);
+ dirs.push_back("/run/user/"+std::to_string(::getuid()));
+ for(auto&d:dirs){
+   std::string cand=d+"/reims-ctl/"+vm+".qmp";
+   if(fs::exists(cand,ec))return cand;
+ }
+ return dirs.front()+"/reims-ctl/"+vm+".qmp";
+}
 int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
  int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
  if(pid==0){if(!root.empty()){::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
@@ -333,12 +354,12 @@ int Provisioner::reims(const std::string& args,std::string* out) const {
  return reims_argv(argv,out);
 }
 bool Provisioner::vm_running() const {
- std::string resp;return core::QmpUnixClient(vm_dir_+"/qmp.sock").execute("{\"execute\":\"query-status\"}",resp,1500);
+ std::string resp;return core::QmpUnixClient(qmp_socket_for(vm_dir_)).execute("{\"execute\":\"query-status\"}",resp,1500);
 }
 bool Provisioner::screen_dump(std::vector<uint8_t>& rgb,int& w,int& h) const {
  std::string ppm=root_+"/cache/tmp/prov_screen.ppm",err;
  std::error_code ec;fs::create_directories(fs::path(ppm).parent_path(),ec);
- if(!core::QmpUnixClient(vm_dir_+"/qmp.sock").capture_screendump_ppm(ppm,err))return false;
+ if(!core::QmpUnixClient(qmp_socket_for(vm_dir_)).capture_screendump_ppm(ppm,err))return false;
  std::ifstream f(ppm,std::ios::binary);std::string magic;int maxv=0;
  f>>magic>>w>>h>>maxv;f.get();
  if(magic!="P6"||w<=0||h<=0||maxv!=255)return false;
@@ -356,7 +377,7 @@ bool Provisioner::terminal_visible() const {
  return n&&hit*20>n;
 }
 bool Provisioner::guest_shell(const std::string& cmd,const std::string& failure_log){
- core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ core::QmpUnixClient q(qmp_socket_for(vm_dir_));
  std::string failure=failure_log.empty()?"R":"{ R; tail -n 20 '"+failure_log+"'; }";
  std::string line=std::string(kColourFns)+" printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H';\n( "+cmd+"\n) && G || "+failure;
  log("guest$ "+cmd);
@@ -376,7 +397,7 @@ Verdict wait_verdict(const std::function<bool(std::vector<uint8_t>&,int&,int&)>&
 }
 }
 bool Provisioner::open_recovery_terminal(){
- core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ core::QmpUnixClient q(qmp_socket_for(vm_dir_));
  for(int attempt=0;attempt<4;++attempt){
    q.send_key_qcode("esc");std::this_thread::sleep_for(std::chrono::milliseconds(800));
    q.send_key_combo({"shift","meta_l","t"},100);sleep_s(6);
@@ -396,7 +417,7 @@ bool Provisioner::open_recovery_terminal(){
  return false;
 }
 bool Provisioner::boot_into_recovery(){
- core::QmpUnixClient q(vm_dir_+"/qmp.sock");
+ core::QmpUnixClient q(qmp_socket_for(vm_dir_));
  for(int attempt=0;attempt<4;++attempt){
    reims("stop "+vm_+" --force");
    for(int i=0;i<30&&vm_running();++i)sleep_s(1);
@@ -507,7 +528,7 @@ void hostfwd_add(const std::string& vm_dir,int ssh_port){
  // reims option, so add both loopback forwards through QMP (duplicates
  // are harmless errors). Without this the agent never connects after a
  // plain vm/start.
- core::QmpUnixClient q(vm_dir+"/qmp.sock");std::string resp;
+ core::QmpUnixClient q(qmp_socket_for(vm_dir));std::string resp;
  auto add=[&](int host_port,int guest_port){
    q.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
      +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}",resp,1500);
@@ -710,7 +731,7 @@ void Provisioner::run(){
  }
  if(offline_ok){
    guest_shell("sync; sync");sleep_s(10);
-   core::QmpUnixClient q(vm_dir_+"/qmp.sock");std::string r;
+   core::QmpUnixClient q(qmp_socket_for(vm_dir_));std::string r;
    q.execute("{\"execute\":\"stop\"}",r,30000);
    q.execute("{\"execute\":\"quit\"}",r,30000);
    for(int i=0;i<60&&vm_running();++i)sleep_s(1);
@@ -1025,7 +1046,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     // Graceful QMP quit (not force stop) so the writable payload volume
     // flushes the result/log files back to the host directory.
     guest_shell("sync; sync");sleep_s(5);
-    core::QmpUnixClient q(vm_dir_+"/qmp.sock");std::string r;
+    core::QmpUnixClient q(qmp_socket_for(vm_dir_));std::string r;
     q.execute("{\"execute\":\"stop\"}",r,30000);
     q.execute("{\"execute\":\"quit\"}",r,30000);
     for(int i=0;i<60&&vm_running();++i)sleep_s(1);

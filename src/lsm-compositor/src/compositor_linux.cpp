@@ -1692,6 +1692,10 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      }
    }
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
+   // A newly opened app/folder window must come to the front, not open
+   // behind the window it was launched from.
+   if((desc.focused||(desc.style_flags&0x20))&&impl_->x.raise_window)
+     impl_->x.raise_window(impl_->dpy,e.win);
    if(impl_->xim&&!e.xic){
      // XIMPreeditNothing|XIMStatusNothing = 0x0008|0x0400
      e.xic=impl_->x.create_ic(impl_->xim,"inputStyle",static_cast<unsigned long>(0x0008|0x0400),
