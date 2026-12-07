@@ -23,9 +23,9 @@ std::string guest_app_list_remote_command() {
   // location, plus Finder. -prune keeps find out of bundle internals.
   // Explicit finds: the guest login shell is zsh, which does not
   // word-split unquoted variables, so a spec-list loop finds nothing.
-  return "find /Applications -maxdepth 2 -type d -name '*.app' -prune -print 2>/dev/null; "
-         "find /System/Applications -maxdepth 3 -type d -name '*.app' -prune -print 2>/dev/null; "
-         "[ -d \"$HOME/Applications\" ] && find \"$HOME/Applications\" -maxdepth 2 -type d -name '*.app' -prune -print 2>/dev/null; "
+  return "find /Applications -maxdepth 2 \( -type d -o -type l \) -name '*.app' -prune -print 2>/dev/null; "
+         "find /System/Applications -maxdepth 3 \( -type d -o -type l \) -name '*.app' -prune -print 2>/dev/null; "
+         "[ -d \"$HOME/Applications\" ] && find \"$HOME/Applications\" -maxdepth 2 \( -type d -o -type l \) -name '*.app' -prune -print 2>/dev/null; "
          "[ -d /System/Library/CoreServices/Finder.app ] && echo /System/Library/CoreServices/Finder.app; "
          "true";
 }
