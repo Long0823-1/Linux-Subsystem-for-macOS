@@ -24,6 +24,15 @@ set -u
 P=${1:?payload dir}
 WANT_USER=${2:-}
 log() { echo "lsm-repair: $*"; }
+# Recovery's own PATH lacks sqlite3/codesign/csreq; the installed system
+# volume (mounted beside Data) ships them under usr/bin.
+find_tool() {
+  if command -v "$1" >/dev/null 2>&1; then command -v "$1"; return 0; fi
+  for v in /Volumes/*; do
+    if [ -x "$v/usr/bin/$1" ]; then echo "$v/usr/bin/$1"; return 0; fi
+  done
+  return 1
+}
 
 RESULT_USER=""
 RESULT_AGENT_UPDATED=false
@@ -37,6 +46,7 @@ codesign_in_recovery=$RESULT_CODESIGN
 tcc=$RESULT_TCC
 ssh_enabled=$RESULT_SSH
 "
+  mount -u -w "$P" >/dev/null 2>&1 || true
   printf '%s' "$out" >"$P/lsm-repair-result.txt" 2>/dev/null || true
   if [ -n "${H:-}" ] && [ -d "$H" ]; then
     mkdir -p "$H/.local/share/lsm" 2>/dev/null || true
@@ -150,8 +160,11 @@ log "remote login enabled, LSM key installed for $U"
 TCC_DB="$D/Library/Application Support/com.apple.TCC/TCC.db"
 IDENTIFIER=com.lsm.guestagent
 BUNDLE_REL="usr/local/lib/lsm/lsm-guest-agent.app"
-if command -v codesign >/dev/null 2>&1 && command -v csreq >/dev/null 2>&1; then
+CODESIGN=$(find_tool codesign || true)
+CSREQ=$(find_tool csreq || true)
+if [ -n "$CODESIGN" ] && [ -n "$CSREQ" ]; then
   RESULT_CODESIGN=true
+  log "codesign/csreq: $CODESIGN"
 fi
 
 # If Recovery can sign, install the new bundle system-wide first so its
@@ -165,10 +178,10 @@ if [ "$RESULT_CODESIGN" = true ] && [ -f "$P/lsm-guest-agent" ]; then
   [ -f "$P/Info.plist" ] && cp "$P/Info.plist" "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
   [ -f "$P/lsm.png" ] && cp "$P/lsm.png" "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"
   chmod 644 "$STAGE/lsm-guest-agent.app/Contents/Info.plist" 2>/dev/null || true
-  if codesign --force --deep --sign - --identifier "$IDENTIFIER" \
+  if "$CODESIGN" --force --deep --sign - --identifier "$IDENTIFIER" \
        "-r=designated => identifier \"$IDENTIFIER\"" \
        "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1 && \
-     codesign --verify --deep --strict "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1; then
+     "$CODESIGN" --verify --deep --strict "$STAGE/lsm-guest-agent.app" >/dev/null 2>&1; then
     if [ -d "$D/$BUNDLE_REL" ] && [ -n "$BACKUP" ]; then
       cp -R "$D/$BUNDLE_REL" "$BACKUP/lsm-guest-agent.app.old" 2>/dev/null || true
     fi
@@ -196,19 +209,19 @@ if [ -n "$BACKUP" ]; then
   log "TCC.db backup: $BACKUP/TCC.db"
 fi
 NOW=$(date +%s)
-SQLITE=${LSM_REPAIR_SQLITE3:-sqlite3}
-if ! command -v "$SQLITE" >/dev/null 2>&1; then
-  log "sqlite3 not available in Recovery"
+SQLITE=${LSM_REPAIR_SQLITE3:-$(find_tool sqlite3 || true)}
+if [ -z "$SQLITE" ] || [ ! -x "$SQLITE" ]; then
+  log "sqlite3 not available in Recovery or on the system volume"
   RESULT_TCC=no-sqlite3; write_result; exit 3
 fi
 
 grant_ok=false
 if [ "$RESULT_AGENT_UPDATED" = true ]; then
   # Fresh rows for the newly signed bundle, all services/clients.
-  REQ=$(codesign -d -r- "$D/$BUNDLE_REL" 2>/dev/null \
+  REQ=$("$CODESIGN" -d -r- "$D/$BUNDLE_REL" 2>/dev/null \
         | sed -n 's/^#* *designated => //p' | head -1)
   CSREQ_FILE=$(mktemp /tmp/lsm-csreq.XXXXXX)
-  if [ -n "$REQ" ] && csreq "-r=$REQ" -b "$CSREQ_FILE" >/dev/null 2>&1 && [ -s "$CSREQ_FILE" ]; then
+  if [ -n "$REQ" ] && "$CSREQ" "-r=$REQ" -b "$CSREQ_FILE" >/dev/null 2>&1 && [ -s "$CSREQ_FILE" ]; then
     CSREQ_HEX=$(od -An -tx1 "$CSREQ_FILE" | tr -d ' \n')
     SQL="BEGIN IMMEDIATE;"
     for service in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServicePostEvent; do

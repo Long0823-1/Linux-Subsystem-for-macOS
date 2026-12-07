@@ -1031,7 +1031,10 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   std::string user=result_value("user");
   if(user.empty())user=user_hint;
   bool agent_updated=result_value("agent_updated")=="true";
-  if(!ok||result_value("tcc")!="granted"||user.empty()){
+  // The payload volume can mount read-only in Recovery, so the result
+  // file is best-effort: a green verdict (script exit 0) is the grant
+  // signal, and the user falls back to the hint / SSH verification.
+  if(!ok||(!result.empty()&&result_value("tcc")!="granted")||user.empty()){
     std::string why="Offline repair did not complete";
     if(!result.empty())why+=" ("+result+")";
     why+=". If FileVault is on, Recovery needs your macOS password once: "
