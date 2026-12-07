@@ -270,6 +270,71 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
         uint32_t dy = bands[bi].y, dh = bands[bi].h;
         size_t spanBytes = (size_t)stride * dh;
         if (spanBytes >= 64 * 1024) {
+            // Fast RLE first: UI frames are mostly flat runs (white
+            // backgrounds, solid chrome) and zlib level 1 still cost
+            // ~15 ms/band-set in this VM, capping scroll at ~23 fps.
+            // RLE encode is a single pixel scan; if it does not beat
+            // 60% of raw (photo/video content) fall through to zlib.
+            // Format (flags bit1): records of {uint32 count,
+            // uint32 pixel}; count==0xFFFFFFFF means literal:
+            // {0xFFFFFFFF, uint32 n, n pixels}.
+            {
+                size_t cap = spanBytes / 2 + 4096;
+                uint8_t *rle = malloc(cap);
+                size_t out = 0;
+                BOOL overflow = NO;
+                const uint32_t *litStart = NULL;
+                uint32_t litCount = 0;
+                // Literal staging across rows is awkward with strided
+                // rows; flush literals at row ends (runs may span
+                // rows, literals may not -- decoder is a flat stream
+                // either way).
+                for (uint32_t y = 0; y < dh && !overflow; y++) {
+                    const uint32_t *row = (const uint32_t *)
+                        (pixels + (size_t)(dy + y) * srcStride);
+                    uint32_t x = 0;
+                    while (x < w) {
+                        uint32_t px = row[x];
+                        uint32_t run = 1;
+                        while (x + run < w && row[x + run] == px) run++;
+                        if (run >= 4) {
+                            if (litCount) {
+                                if (out + 8 + (size_t)litCount * 4 > cap) { overflow = YES; break; }
+                                uint32_t hdr[2] = {0xFFFFFFFFu, litCount};
+                                memcpy(rle + out, hdr, 8); out += 8;
+                                memcpy(rle + out, litStart, (size_t)litCount * 4);
+                                out += (size_t)litCount * 4;
+                                litCount = 0;
+                            }
+                            if (out + 8 > cap) { overflow = YES; break; }
+                            uint32_t rec[2] = {run, px};
+                            memcpy(rle + out, rec, 8); out += 8;
+                            x += run;
+                        } else {
+                            if (!litCount) litStart = row + x;
+                            litCount += run;
+                            x += run;
+                        }
+                    }
+                    if (!overflow && litCount) {
+                        if (out + 8 + (size_t)litCount * 4 > cap) overflow = YES;
+                        else {
+                            uint32_t hdr[2] = {0xFFFFFFFFu, litCount};
+                            memcpy(rle + out, hdr, 8); out += 8;
+                            memcpy(rle + out, litStart, (size_t)litCount * 4);
+                            out += (size_t)litCount * 4;
+                            litCount = 0;
+                        }
+                    }
+                }
+                if (!overflow && out < spanBytes * 3 / 5) {
+                    bands[bi].data = rle;
+                    bands[bi].len = (uint32_t)out;
+                    bands[bi].flags = 2; // RLE
+                    return;
+                }
+                free(rle);
+            }
             // Feed deflate row by row straight from the strided
             // source: packing a contiguous copy first cost another
             // full-span memcpy per band per frame.

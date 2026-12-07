@@ -128,7 +128,30 @@ void GuestBridge::io_loop(){
               size_t band_need=static_cast<size_t>(fh.stride)*b.h;
               raw.assign(band_need,0);
               bool ok=true;
-              if(b.flags&1){
+              if(b.flags&2){
+                // RLE band (guest agent 0.3.6+): {uint32 count,
+                // uint32 pixel} records; count==0xFFFFFFFF is a
+                // literal {0xFFFFFFFF, uint32 n, n pixels}.
+                size_t total_px=band_need/4, produced=0;
+                const uint8_t* rp=b.data; size_t remain=b.len;
+                uint32_t* dst=reinterpret_cast<uint32_t*>(raw.data());
+                while(ok&&remain>=8){
+                  uint32_t count=0,px=0;
+                  std::memcpy(&count,rp,4);std::memcpy(&px,rp+4,4);
+                  rp+=8;remain-=8;
+                  if(count==0xFFFFFFFFu){
+                    if(px==0||produced+px>total_px||remain<static_cast<size_t>(px)*4)ok=false;
+                    else{std::memcpy(dst+produced,rp,static_cast<size_t>(px)*4);
+                      produced+=px;rp+=static_cast<size_t>(px)*4;
+                      remain-=static_cast<size_t>(px)*4;}
+                  }else{
+                    if(count==0||produced+count>total_px)ok=false;
+                    else{for(uint32_t i=0;i<count;i++)dst[produced+i]=px;
+                      produced+=count;}
+                  }
+                }
+                if(produced!=total_px)ok=false;
+              }else if(b.flags&1){
                 if(b.len!=band_need)ok=false;
                 else std::memcpy(raw.data(),b.data,band_need);
               }else{
