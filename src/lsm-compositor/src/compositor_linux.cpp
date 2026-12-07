@@ -98,7 +98,6 @@ struct WlApi{
  void* lib=nullptr;
  WlDisplay* (*display_connect)(const char*)=nullptr;
  void (*display_disconnect)(WlDisplay*)=nullptr;
- WlProxy* (*display_get_registry)(WlDisplay*)=nullptr;
  int (*display_roundtrip)(WlDisplay*)=nullptr;
  int (*display_dispatch)(WlDisplay*)=nullptr;
  int (*display_dispatch_pending)(WlDisplay*)=nullptr;
@@ -118,7 +117,7 @@ struct WlApi{
    lib=dlopen("libwayland-client.so.0",RTLD_NOW|RTLD_LOCAL);
    if(!lib){err="libwayland-client.so.0 not found";return false;}
    bool ok=sym(display_connect,"wl_display_connect")&&sym(display_disconnect,"wl_display_disconnect")
-     &&sym(display_get_registry,"wl_display_get_registry")&&sym(display_roundtrip,"wl_display_roundtrip")
+     &&sym(display_roundtrip,"wl_display_roundtrip")
      &&sym(display_dispatch,"wl_display_dispatch")&&sym(display_dispatch_pending,"wl_display_dispatch_pending")
      &&sym(display_flush,"wl_display_flush")&&sym(display_get_fd,"wl_display_get_fd")
      &&sym(display_prepare_read,"wl_display_prepare_read")&&sym(display_read_events,"wl_display_read_events")
@@ -133,6 +132,11 @@ struct WlApi{
      &&iface(keyboard_i,"wl_keyboard_interface")&&iface(shm_pool_i,"wl_shm_pool_interface");
    if(!ok)err="libwayland-client missing required symbols/interfaces";
    return ok;
+ }
+ // wl_display_get_registry is a header inline, not a library symbol:
+ // wl_display.get_registry is request opcode 1.
+ WlProxy* display_get_registry(WlDisplay* dpy){
+   return proxy_marshal_flags(reinterpret_cast<WlProxy*>(dpy),1,registry_i,1,0,nullptr);
  }
 };
 // xdg-shell interface definitions (stable protocol, version 2+).
