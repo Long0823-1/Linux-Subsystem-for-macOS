@@ -105,35 +105,34 @@ void GuestBridge::io_loop(){
              else{b.data=p+off;off+=b.len;bands.push_back(b);}
            }
            if(valid&&off==fh.iosurface_id){
-             static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
-             using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
-             static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
-             size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
-             thread_local std::vector<uint8_t> raw;
-             raw.assign(span_need,0);
-             std::atomic<bool> ok{true};
-             auto decode=[&](const Band& b){
-               uint8_t* dst=raw.data()+static_cast<size_t>(b.y-fh.dirty_y)*fh.stride;
-               size_t band_need=static_cast<size_t>(fh.stride)*b.h;
-               if(b.flags&1){
-                 if(b.len!=band_need){ok=false;return;}
-                 std::memcpy(dst,b.data,band_need);
-               }else{
-                 if(!uncompress_fn){ok=false;return;}
-                 unsigned long raw_len=band_need;
-                 if(uncompress_fn(dst,&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;
-               }
-             };
-             // Serial decode: parallel uncompress of bands crashed
-             // inside libz inflate on this host; serial inflate of a
-             // frame is ~1-2 ms and not the bottleneck (guest-side
-             // band-parallel compress is the win).
-             for(auto&b:bands)decode(b);
-             if(ok)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
-           }
-         }
-       }
-       else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){
+            static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
+            using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
+            static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
+            // Present each band at its own dirty_y: rows between band
+            // spans are unchanged and must keep the retained frame.
+            // (Assembling one union span zero-filled those gaps and
+            // showed a black band across the window.)
+            thread_local std::vector<uint8_t> raw;
+            bool first=true;
+            for(auto&b:bands){
+              size_t band_need=static_cast<size_t>(fh.stride)*b.h;
+              raw.assign(band_need,0);
+              bool ok=true;
+              if(b.flags&1){
+                if(b.len!=band_need)ok=false;
+                else std::memcpy(raw.data(),b.data,band_need);
+              }else{
+                if(!uncompress_fn)ok=false;
+                else{unsigned long raw_len=band_need;
+                  if(uncompress_fn(raw.data(),&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;}
+              }
+              if(ok)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,b.y,fh.width,b.h,true,first);
+              first=false;
+            }
+          }
+        }
+      }
+      else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){
          // zlib-compressed BGRA (guest agent smooth-scroll path)
          static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
          using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);

@@ -29,7 +29,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.3"
+#define LSM_AGENT_VERSION "0.3.5"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -217,6 +217,7 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
     if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 6;
     else if (totalBytes >= 256 * 1024 && h >= 128) bandCount = 4;
     LsmBand *bands = calloc(bandCount, sizeof(LsmBand));
+    // Phase 1 (parallel): per-band changed row span + prev update.
     dispatch_apply(bandCount,
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
         ^(size_t bi) {
@@ -234,20 +235,39 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
         } else {
             y0 = (int32_t)yStart; y1 = (int32_t)yEnd;
         }
-        // Update this band's slice of the previous-frame buffer
-        // (disjoint per band, so no lock needed).
         for (uint32_t y = yStart; y < yEnd; y++)
             memcpy(prev + (size_t)y * stride,
                    pixels + (size_t)y * srcStride, stride);
         if (y0 < 0) return; // band unchanged
-        uint32_t dy = (uint32_t)y0, dh = (uint32_t)(y1 - y0);
+        bands[bi].y = (uint32_t)y0;
+        bands[bi].h = (uint32_t)(y1 - y0);
+    });
+    // Bands must tile the dirty union contiguously: rows between two
+    // changed band spans are unchanged, but if they are not sent the
+    // host span buffer has a zero-filled gap and the window shows a
+    // black band. Extend each changed band to the next changed band.
+    {
+        int32_t prevChanged = -1;
+        for (uint32_t i = 0; i < bandCount; i++) {
+            if (!bands[i].h) continue;
+            if (prevChanged >= 0) {
+                uint32_t end = bands[i].y;
+                bands[prevChanged].h = end - bands[prevChanged].y;
+            }
+            prevChanged = (int32_t)i;
+        }
+    }
+    // Phase 2 (parallel): pack + compress each (now contiguous) band.
+    dispatch_apply(bandCount,
+        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+        ^(size_t bi) {
+        if (!bands[bi].h) return;
+        uint32_t dy = bands[bi].y, dh = bands[bi].h;
         size_t spanBytes = (size_t)stride * dh;
-        // Pack the changed span (source may be strided display rows).
         uint8_t *packed = malloc(spanBytes);
         for (uint32_t y = 0; y < dh; y++)
             memcpy(packed + (size_t)y * stride,
                    pixels + (size_t)(dy + y) * srcStride, stride);
-        bands[bi].y = dy; bands[bi].h = dh;
         if (spanBytes >= 64 * 1024) {
             uLongf bound = compressBound((uLong)spanBytes);
             uint8_t *comp = malloc(bound);
@@ -787,13 +807,20 @@ static void sync_visible_windows(int fd) {
         }
 
         NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
+        NSString *winName = info[(id)kCGWindowName] ?: @"";
+        // Notification banners / Notification Center fragments must
+        // never become rootless windows (owner name is localized,
+        // e.g. 通知センター, and the banner process varies). App
+        // dialogs and context menus do not match these owners.
         if ([owner isEqualToString:@"Window Server"] ||
             [owner isEqualToString:@"Dock"] ||
             [owner isEqualToString:@"Control Center"] ||
-            [owner isEqualToString:@"Notification Center"] ||
-            [owner isEqualToString:@"UserNotificationCenter"] ||
+            [owner containsString:@"Notification"] ||
+            [owner containsString:@"通知"] ||
             [owner isEqualToString:@"universalAccessAuthWarn"] ||
-            [owner isEqualToString:@"lsm-guest-agent"]) continue;
+            [owner isEqualToString:@"lsm-guest-agent"] ||
+            [winName containsString:@"バックグラウンドでのアクティビティ"] ||
+            [winName containsString:@"Background Activity"]) continue;
 
         uint64_t wid = [info[(id)kCGWindowNumber] unsignedLongLongValue];
         uint32_t pid = [info[(id)kCGWindowOwnerPID] unsignedIntValue];
@@ -831,6 +858,8 @@ static void sync_visible_windows(int fd) {
             bundleId = app.bundleIdentifier ?: @"";
             bundleCache[@(pid)] = bundleId;
         }
+        if ([bundleId containsString:@"notificationcenter"] ||
+            [bundleId containsString:@"usernotificationcenter"]) continue;
         NSString *titleWithBundle = bundleId.length
             ? [NSString stringWithFormat:@"%@\n%@", name, bundleId] : name;
         const char *titleUtf8 = titleWithBundle.UTF8String ?: "";
@@ -884,6 +913,7 @@ static void sync_visible_windows(int fd) {
             @"wid": @(wid),
             @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
             @"urgent": @(urgent),
+            @"layer": @(layerValue),
         }];
     }
 
@@ -963,6 +993,10 @@ static void sync_visible_windows(int fd) {
                 g_focus_stream.dirty = NO;
             }
         }
+        NSMutableArray *transientJobs = [NSMutableArray array];
+        for (NSDictionary *job in captureQueue)
+            if ([job[@"layer"] intValue] != 0)
+                [transientJobs addObject:job];
         if (pb) {
             // Crop every window from the streamed region. Crop math
             // uses the density/sourceRect the stream was configured
@@ -972,6 +1006,12 @@ static void sync_visible_windows(int fd) {
             const uint8_t *src = CVPixelBufferGetBaseAddress(pb);
             size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
             for (NSDictionary *job in captureQueue) {
+                // Transient surfaces (dialogs/menus/popovers) are
+                // captured per-window below, not cropped from the
+                // display stream: the stream has no alpha, so their
+                // transparent margins showed the black/desktop behind
+                // them as a huge reflected background.
+                if ([job[@"layer"] intValue] != 0) continue;
                 // Unfocused windows every 10th tick: cropping/diffing
                 // every window every tick starves the focused one.
                 if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
@@ -997,7 +1037,7 @@ static void sync_visible_windows(int fd) {
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             CVPixelBufferRelease(pb);
         }
-        captureQueue = [NSMutableArray array]; // streamed; no polling
+        captureQueue = transientJobs; // normal windows streamed
     } else {
         if (g_focus_stream && g_focus_stream.frameCount == 0 &&
             [g_focus_stream.startedAt timeIntervalSinceNow] < -3.0) {

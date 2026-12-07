@@ -117,7 +117,8 @@ public:
                             uint32_t stride, const uint8_t* bgra_pixels,
                             uint32_t dirty_x = 0, uint32_t dirty_y = 0,
                             uint32_t dirty_w = 0, uint32_t dirty_h = 0,
-                            bool dirty_payload = false);
+                            bool dirty_payload = false,
+                            bool count_frame = true);
     uint64_t presented_total() const;  // frames presented, all windows
     bool ime_active() const;           // host text-input-v3 bound+enabled
 

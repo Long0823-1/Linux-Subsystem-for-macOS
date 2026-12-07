@@ -59,6 +59,10 @@ struct XApi{
  int (*get_window_property)(Display*,Window,Atom,long,long,int,Atom,Atom*,int*,unsigned long*,unsigned long*,unsigned char**)=nullptr;
  int (*free_mem)(void*)=nullptr;
  char* (*get_default)(Display*,const char*,const char*)=nullptr;
+ // ARGB (depth 32) visual for rounded corners/transparency; optional.
+ int (*match_visual_info)(Display*,int,int,int,void*)=nullptr;
+ Window (*create_window)(Display*,Window,int,int,unsigned,unsigned,unsigned,int,unsigned,Visual*,unsigned long,void*)=nullptr;
+ unsigned long (*create_colormap)(Display*,Window,Visual*,int)=nullptr;
  // XIM (host IME on X11): all optional, absence = plain key path.
  void* (*open_im)(Display*,void*,const char*,const char*)=nullptr;
  int (*close_im)(void*)=nullptr;
@@ -83,6 +87,8 @@ struct XApi{
      &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
    sym(get_window_property,"XGetWindowProperty");sym(free_mem,"XFree");sym(raise_window,"XRaiseWindow");
    sym(get_default,"XGetDefault");  // optional: Xft.dpi scale detection
+   sym(match_visual_info,"XMatchVisualInfo");sym(create_window,"XCreateWindow");
+   sym(create_colormap,"XCreateColormap");
    sym(open_im,"XOpenIM");sym(close_im,"XCloseIM");sym(create_ic,"XCreateIC");
    sym(destroy_ic,"XDestroyIC");sym(set_ic_focus,"XSetICFocus");
    sym(unset_ic_focus,"XUnsetICFocus");sym(filter_event,"XFilterEvent");
@@ -112,6 +118,21 @@ uint32_t keysym_to_vk(KeySym ks){
   case 0xffeb:case 0xffec:return 0x5b;case 0xffe1:return 0xa0;case 0xffe2:return 0xa1;case 0xffe9:case 0xffea:return 0xa4;
   case 0xffe3:return 0xa2;case 0xffe4:return 0xa3;case 0xff51:return 0x25;case 0xff53:return 0x27;case 0xff54:return 0x28;case 0xff52:return 0x26;
   case 0xffff:return 0x2e;
+  // Punctuation (unshifted and shifted keysyms share the physical
+  // key): minus is ー in Japanese input and was dropped before.
+  case 0x2d:case 0x5f:return 0xbd;case 0x3d:case 0x2b:return 0xbb;
+  case 0x5b:case 0x7b:return 0xdb;case 0x5d:case 0x7d:return 0xdd;
+  case 0x3b:case 0x3a:return 0xba;case 0x27:case 0x22:return 0xde;
+  case 0x60:case 0x7e:return 0xc0;case 0x5c:case 0x7c:return 0xdc;
+  case 0x2c:case 0x3c:return 0xbc;case 0x2e:case 0x3e:return 0xbe;
+  case 0x2f:case 0x3f:return 0xbf;
+  case 0xffe5:return 0x14; // caps lock
+  case 0xff50:return 0x24;case 0xff57:return 0x23;
+  case 0xff55:return 0x21;case 0xff56:return 0x22;
+  case 0xffbe:return 0x70;case 0xffbf:return 0x71;case 0xffc0:return 0x72;
+  case 0xffc1:return 0x73;case 0xffc2:return 0x74;case 0xffc3:return 0x75;
+  case 0xffc4:return 0x76;case 0xffc5:return 0x77;case 0xffc6:return 0x78;
+  case 0xffc7:return 0x79;case 0xffc8:return 0x7a;case 0xffc9:return 0x7b;
   case 0xff2a:case 0xff22:case 0xff30:return 0xf0; // zenkaku-hankaku/muhenkan/eisu
   case 0xff23:case 0xff27:case 0xff31:return 0xf1; // henkan/hiragana-katakana/kana
   default:return 0;
@@ -317,7 +338,13 @@ uint32_t evdev_to_vk(uint32_t code){
   case 51:return 0xbc;case 52:return 0xbe;case 53:return 0xbf;
   // Japanese keyboard: hankaku/zenkaku, henkan, muhenkan, katakana,
   // hiragana -> guest IME toggle keys (eisu/kana) via private VKs.
-  case 92:case 90:case 91:return 0xf1;case 94:return 0xf0;
+  case 85:case 92:case 90:case 91:case 93:return 0xf1;case 94:return 0xf0;
+  case 124:return 0xf2;case 89:return 0xf3; // yen / ro(underscore)
+  case 58:return 0x14; // caps lock
+  case 59:return 0x70;case 60:return 0x71;case 61:return 0x72;
+  case 62:return 0x73;case 63:return 0x74;case 64:return 0x75;
+  case 65:return 0x76;case 66:return 0x77;case 67:return 0x78;
+  case 68:return 0x79;case 87:return 0x7a;case 88:return 0x7b;
   default:return 0;
  }
 }
@@ -334,7 +361,22 @@ uint32_t vk_to_mac_keycode(uint32_t vk) noexcept {
   case 0x0d:return 0x24;case 0x09:return 0x30;case 0x20:return 0x31;case 0x08:return 0x33;case 0x1b:return 0x35;
   case 0x5b:return 0x37;case 0x10:case 0xa0:return 0x38;case 0x12:case 0xa4:return 0x3A;case 0x11:case 0xa2:return 0x3B;
   case 0x25:return 0x7B;case 0x27:return 0x7C;case 0x28:return 0x7D;case 0x26:return 0x7E;case 0x2e:return 0x75;
+  // Punctuation row: without these, - (=ー in Japanese input), =,
+  // brackets, ; ' ` \ , . / produced mac_keycode 0xFF and were
+  // silently dropped by the guest.
+  case 0xbd:return 0x1B;case 0xbb:return 0x18;case 0xdb:return 0x21;
+  case 0xdd:return 0x1E;case 0xba:return 0x29;case 0xde:return 0x27;
+  case 0xc0:return 0x32;case 0xdc:return 0x2A;case 0xbc:return 0x2B;
+  case 0xbe:return 0x2F;case 0xbf:return 0x2C;
+  case 0x14:return 0x39; // caps lock
+  case 0x24:return 0x73;case 0x23:return 0x77; // home/end
+  case 0x21:return 0x74;case 0x22:return 0x79; // pgup/pgdn
+  case 0x70:return 0x7A;case 0x71:return 0x78;case 0x72:return 0x63;
+  case 0x73:return 0x76;case 0x74:return 0x60;case 0x75:return 0x61;
+  case 0x76:return 0x62;case 0x77:return 0x64;case 0x78:return 0x65;
+  case 0x79:return 0x6D;case 0x7a:return 0x67;case 0x7b:return 0x6F;
   case 0xf0:return 0x66;case 0xf1:return 0x68; // eisu / kana (guest IME)
+  case 0xf2:return 0x5D;case 0xf3:return 0x5E; // JIS yen / underscore
   default:return 0xFF;
  }
 }
@@ -412,6 +454,7 @@ struct RootlessCompositor::Impl{
      uint32_t pend_y=0,pend_h=0;bool pend_valid=false;};
    WlBuf wl_bufs[2]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
+   uint32_t wl_damage_y=0,wl_damage_h=0;
    // Double-click tracking + coalesced mouse-move (latest only, flushed
    // at ~125 Hz and before any button/key/scroll so clicks never queue
    // behind a move flood in the guest).
@@ -420,7 +463,8 @@ struct RootlessCompositor::Impl{
    bool move_pending=false;proto::InputMouseMoveEvent pending_move{};
    std::chrono::steady_clock::time_point move_flushed{};
  };
- InputCallbacks cb; XApi x; XRandRApi xrr; Display* dpy=nullptr; int screen=0; Atom wm_delete=0,wm_protocols=0; void* xim=nullptr;
+ InputCallbacks cb; XApi x; XRandRApi xrr; Display* dpy=nullptr; int screen=0;
+ Visual* x_argb_visual=nullptr; int x_argb_depth=0; unsigned long x_argb_cmap=0; Atom wm_delete=0,wm_protocols=0; void* xim=nullptr;
  std::vector<MonitorInfo> monitor_list;
  double global_x_scale=1.0; bool x_is_xwayland=false;
  std::chrono::steady_clock::time_point x_poll_at{};
@@ -451,7 +495,8 @@ struct RootlessCompositor::Impl{
      }
      iw=tw;ih=th;istride=tw*4;
    }
-   XImage* img=x.create_image(dpy,x.default_visual(dpy,screen),static_cast<unsigned>(x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
+   XImage* img=x.create_image(dpy,x_argb_visual?x_argb_visual:x.default_visual(dpy,screen),
+       static_cast<unsigned>(x_argb_visual?x_argb_depth:x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
    if(!img){if(!borrowed)std::free(copy);return;}
    x.put_image(dpy,e.win,e.gc,img,0,0,0,0,iw,ih);
    if(borrowed)img->data=nullptr;
@@ -930,7 +975,12 @@ struct RootlessCompositor::Impl{
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
    auto it=self->by_surface.find(surface);
    self->wl_keyboard_window=it==self->by_surface.end()?0:it->second;
-   if(self->wl_keyboard_window&&self->cb.on_window_action){
+   // Never send Focus to a transient surface: the guest implements
+   // focus as a title-bar click, which on a context menu selects an
+   // item / closes the menu the instant it appears.
+   auto kbi=self->wins.find(self->wl_keyboard_window);
+   if(self->wl_keyboard_window&&self->cb.on_window_action&&
+      kbi!=self->wins.end()&&!(kbi->second.desc.style_flags&0x20)){
      proto::WindowActionEvent ae{};ae.window_id=self->wl_keyboard_window;
      ae.action=static_cast<uint32_t>(proto::WindowActionKind::Focus);
      self->cb.on_window_action(ae);
@@ -997,7 +1047,8 @@ struct RootlessCompositor::Impl{
      for(size_t i=0;i<states->size/sizeof(uint32_t);++i)
        if(arr[i]==4)activated=true;  // xdg_toplevel.state.activated
    }
-   if(activated&&!e.wl_activated&&self->cb.on_window_action){
+   if(activated&&!e.wl_activated&&self->cb.on_window_action&&
+      !(e.desc.style_flags&0x20)){
      proto::WindowActionEvent ae{};ae.window_id=it->second;
      ae.action=static_cast<uint32_t>(proto::WindowActionKind::Focus);
      self->cb.on_window_action(ae);
@@ -1171,10 +1222,12 @@ struct RootlessCompositor::Impl{
      WlProxy* pool=wl.proxy_marshal_flags(wl_shm,0,wl.shm_pool_i,1,0,nullptr,b.fd,
                                           static_cast<int32_t>(size));
      if(!pool)return;
-     // XRGB8888 = 1: guest BGRA bytes map directly, alpha ignored.
+     // ARGB8888 = 0: guest BGRA bytes map directly and alpha is
+     // honoured, so the macOS rounded corners/shadow show instead of
+     // a square opaque edge (XRGB ignored alpha).
      b.buffer=wl.proxy_marshal_flags(pool,0,wl.buffer_i,1,0,nullptr,0,
          static_cast<int32_t>(e.pw),static_cast<int32_t>(e.ph),
-         static_cast<int32_t>(e.stride),1u);
+         static_cast<int32_t>(e.stride),0u);
      wl.proxy_marshal_flags(pool,1,nullptr,1,1);
      if(!b.buffer)return;
      b.pw=e.pw;b.ph=e.ph;b.stride=e.stride;
@@ -1196,9 +1249,23 @@ struct RootlessCompositor::Impl{
        y1=std::max(y1,std::min(e.ph,b.pend_y+b.pend_h));
      }
      size_t row_bytes=static_cast<size_t>(e.pw)*4;
-     for(uint32_t y=y0;y<y1;++y)
-       std::memcpy(static_cast<uint8_t*>(b.map)+static_cast<size_t>(y)*e.stride,
-                   e.pixels.data()+static_cast<size_t>(y)*e.stride,row_bytes);
+     for(uint32_t y=y0;y<y1;++y){
+       const uint8_t* src=e.pixels.data()+static_cast<size_t>(y)*e.stride;
+       uint8_t* dst=static_cast<uint8_t*>(b.map)+static_cast<size_t>(y)*e.stride;
+       std::memcpy(dst,src,row_bytes);
+       // ARGB8888 is premultiplied; guest pixels are not guaranteed
+       // to be. Scale RGB where alpha<255 (corners/shadow) so no
+       // bright fringe remains around the rounded window edge.
+       for(uint32_t xx=0;xx<e.pw;++xx){
+         uint8_t a=dst[xx*4+3];
+         if(a!=255){
+           dst[xx*4+0]=static_cast<uint8_t>(dst[xx*4+0]*a/255);
+           dst[xx*4+1]=static_cast<uint8_t>(dst[xx*4+1]*a/255);
+           dst[xx*4+2]=static_cast<uint8_t>(dst[xx*4+2]*a/255);
+         }
+       }
+     }
+     e.wl_damage_y=y0;e.wl_damage_h=y1-y0;
      b.pend_valid=false;b.pend_h=0;
      // The other buffer now lags by this frame's dirty span.
      auto&other=e.wl_bufs[1-idx];
@@ -1227,8 +1294,11 @@ struct RootlessCompositor::Impl{
        wl.proxy_marshal_flags(e.wl_surface,8,nullptr,wl_compositor_version,0,scale);
    }
    wl.proxy_marshal_flags(e.wl_surface,1,nullptr,wl_compositor_version,0,b.buffer,0,0);
-   uint32_t dy=std::min(e.last_dirty_y,e.ph);
-   uint32_t dh=e.last_dirty_h?std::min(e.last_dirty_h,e.ph-dy):e.ph;
+   // Damage everything copied into this buffer (dirty union pending
+   // rows); damaging only the dirty span left pending rows stale on
+   // screen when alternating buffers (black/stale bands).
+   uint32_t dy=std::min(e.wl_damage_y,e.ph);
+   uint32_t dh=e.wl_damage_h?std::min(e.wl_damage_h,e.ph-dy):e.ph;
    if(wl_compositor_version>=4)
      wl.proxy_marshal_flags(e.wl_surface,9,nullptr,wl_compositor_version,0,
                             0,static_cast<int32_t>(dy),static_cast<int32_t>(e.pw),
@@ -1525,7 +1595,8 @@ struct RootlessCompositor::Impl{
        } else if(ev.type==FocusIn){
          auto wi=wins.find(id);
          if(wi!=wins.end()&&wi->second.xic&&x.set_ic_focus)x.set_ic_focus(wi->second.xic);
-         if(cb.on_window_action){proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Focus);cb.on_window_action(ae);}
+         auto fwi=wins.find(id);
+         if(cb.on_window_action&&fwi!=wins.end()&&!(fwi->second.desc.style_flags&0x20)){proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Focus);cb.on_window_action(ae);}
        } else if(ev.type==FocusOut){
          auto wi=wins.find(id);
          if(wi!=wins.end()&&wi->second.xic&&x.unset_ic_focus)x.unset_ic_focus(wi->second.xic);
@@ -1566,6 +1637,19 @@ bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
  if(!impl_->dpy){err="XOpenDisplay failed (DISPLAY/Xwayland unavailable)";return false;}
  impl_->active_backend="x11";
  impl_->screen=impl_->x.default_screen(impl_->dpy);
+ // Depth-32 ARGB visual so macOS rounded corners/shadow composite
+ // instead of a square opaque edge; fall back to the default visual.
+ impl_->x_argb_visual=nullptr;impl_->x_argb_depth=0;impl_->x_argb_cmap=0;
+ if(impl_->x.match_visual_info&&impl_->x.create_window&&impl_->x.create_colormap){
+   struct VisualInfo{Visual* visual;unsigned long visualid;int screen;unsigned depth;
+     int c_class;unsigned long red_mask,green_mask,blue_mask;int colormap_size;int bits_per_rgb;};
+   VisualInfo vi{};
+   if(impl_->x.match_visual_info(impl_->dpy,impl_->screen,32,4 /*TrueColor*/,&vi)&&vi.visual){
+     impl_->x_argb_visual=vi.visual;impl_->x_argb_depth=32;
+     impl_->x_argb_cmap=impl_->x.create_colormap(impl_->dpy,
+         impl_->x.root_window(impl_->dpy,impl_->screen),vi.visual,0 /*AllocNone*/);
+   }
+ }
  impl_->x_is_xwayland=std::getenv("WAYLAND_DISPLAY")&&*std::getenv("WAYLAND_DISPLAY");
  {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
   double xft=impl_->x_read_xft_scale_locked();
@@ -1693,7 +1777,19 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    }
    int host_x=static_cast<int>(std::lround(desc.bounds.x*zoom));
    int host_y=static_cast<int>(std::lround(desc.bounds.y*zoom));
-   e.win=impl_->x.create_simple_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),host_x,host_y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,0,0x202020);
+   if(impl_->x_argb_visual){
+     // XSetWindowAttributes subset; CWBackPixel|CWBorderPixel|CWColormap.
+     struct Attrs{unsigned long background_pixmap,background_pixel,border_pixmap,border_pixel;
+       int bit_gravity,win_gravity,backing_store;unsigned long backing_planes,backing_pixel;
+       int save_under;long event_mask,do_not_propagate_mask;int override_redirect;
+       unsigned long colormap;unsigned long cursor;};
+     Attrs at{};at.background_pixel=0;at.border_pixel=0;at.colormap=impl_->x_argb_cmap;
+     e.win=impl_->x.create_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),
+         host_x,host_y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,
+         impl_->x_argb_depth,1 /*InputOutput*/,impl_->x_argb_visual,
+         2|8|8192,&at);
+   }else
+     e.win=impl_->x.create_simple_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),host_x,host_y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,0,0x202020);
    if(!e.win){impl_->wins.erase(desc.window_id);return false;}
    e.gc=impl_->x.create_gc(impl_->dpy,e.win,0,nullptr);
    impl_->x.select_input(impl_->dpy,e.win,KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|ExposureMask|StructureNotifyMask|FocusChangeMask);
@@ -1788,7 +1884,7 @@ bool RootlessCompositor::destroy_window(uint64_t id){
  if(it->second.gc)impl_->x.free_gc(impl_->dpy,it->second.gc);if(it->second.win){impl_->by_win.erase(it->second.win);impl_->x.destroy_window(impl_->dpy,it->second.win);}
  impl_->wins.erase(it);if(impl_->dpy)impl_->x.flush(impl_->dpy);return true;
 }
-bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,uint32_t stride,const uint8_t* pixels,uint32_t dx,uint32_t dy,uint32_t dw,uint32_t dh,bool dirty_payload){
+bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,uint32_t stride,const uint8_t* pixels,uint32_t dx,uint32_t dy,uint32_t dw,uint32_t dh,bool dirty_payload,bool count_frame){
  if(!pixels||w==0||h==0||stride<w*4)return false;
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);auto it=impl_->wins.find(id);
  if(it==impl_->wins.end())return false; // descriptor first; see above
@@ -1809,8 +1905,29 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    for(uint32_t y=0;y<ch;++y)std::memcpy(&e.pixels[static_cast<size_t>(y0+y)*stride],pixels+static_cast<size_t>(y)*stride,static_cast<size_t>(w)*4);
  }else if(dx==0&&dy==0&&cw==w&&ch==h)std::memcpy(e.pixels.data(),pixels,static_cast<size_t>(stride)*h);
  else for(uint32_t y=0;y<ch;++y)std::memcpy(&e.pixels[static_cast<size_t>(y0+y)*stride+x0*4],pixels+static_cast<size_t>(y0+y)*stride+x0*4,static_cast<size_t>(cw)*4);
+ // Rounded-corner alpha mask: display-stream crops have alpha=255
+ // even in the transparent corner triangles (the desktop behind
+ // showed as a square edge/fringe). Clear alpha outside a rounded
+ // rect so only the macOS window shape composites. Radius ~12 pt
+ // at capture density (menus/popups are tighter).
+ {
+   double dens=e.desc.bounds.width>0?
+     static_cast<double>(w)/e.desc.bounds.width:1.0;
+   double rpt=(e.desc.style_flags&0x20)?8.0:12.0;
+   int r=static_cast<int>(std::lround(rpt*dens));
+   r=std::min(r,std::min(static_cast<int>(w),static_cast<int>(h))/2);
+   if(r>1){
+     for(int cy=0;cy<r;++cy)for(int cx=0;cx<r;++cx){
+       double dx=r-cx-0.5,dy=r-cy-0.5;
+       if(dx*dx+dy*dy<=static_cast<double>(r)*r)continue;
+       auto clear=[&](uint32_t px,uint32_t py){
+         if(px<w&&py<h)e.pixels[static_cast<size_t>(py)*stride+px*4+3]=0;};
+       clear(cx,cy);clear(w-1-cx,cy);clear(cx,h-1-cy);clear(w-1-cx,h-1-cy);
+     }
+   }
+ }
  e.last_dirty_y=y0;e.last_dirty_h=ch?ch:h;
- ++e.frames;++impl_->presented_total_v;
+ if(count_frame){++e.frames;++impl_->presented_total_v;}
  // Density from normal windows only: a 50px menu pill once skewed
  // guest_density to 0.055 and with it the capture-density request.
  if(e.desc.bounds.width>=200&&!(e.desc.style_flags&0x20))
