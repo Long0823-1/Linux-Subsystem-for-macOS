@@ -62,6 +62,16 @@ struct ProvPlan {
     int minutes = 45;
 };
 
+// OpenCore picker detection from a screendump (RGB, w*h*3): the picker
+// is almost entirely black (lit fraction < 5%) with a large neutral-gray
+// selection rectangle in the centre band; cx receives the selection
+// centroid as a fraction of the width (macOS entry, leftmost, sits at
+// cx < 0.46; Recovery one step right at cx >= 0.46). Implemented in
+// provisioner_linux.cpp; shared by the Recovery-entry picker selection
+// and the post-repair restart wait.
+bool picker_selection_centroid_from_pixels(const std::vector<uint8_t>& rgb,
+                                           int w, int h, double& cx);
+
 class Provisioner {
 public:
     explicit Provisioner(std::string lsm_root);
@@ -137,6 +147,8 @@ private:
     bool out_of_space(uint64_t reserve_bytes);
     bool recover_paused_setup_vm();
     bool screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const;
+    bool picker_selection_centroid(double& cx) const;  // screendump + centroid above
+    bool send_picker_key(const char* label, const char* qcode) const;  // logged, with fallback
     double screen_fraction_nonblack() const;
     bool open_recovery_terminal();
     bool terminal_visible() const;                // Terminal's window is on the guest screen

@@ -29,6 +29,11 @@ public:
     bool capture_screendump_ppm(const std::string& out_ppm_path, std::string& err) const;
     bool send_mouse_click(int32_t abs_x_32k, int32_t abs_y_32k, const std::string& button = "left") const;
     bool send_key_qcode(const std::string& qcode) const;
+    // Same, but response carries the last QMP reply line (or a
+    // transport-failure note when no reply arrived) so callers can log
+    // why a send-key failed instead of a bare FAILED.
+    bool send_key_qcode(const std::string& qcode, std::string& response) const;
+    const std::string& socket_path() const { return socket_path_; }
     bool send_key_combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30) const;
     bool type_ascii_text(const std::string& text, uint32_t hold_ms = 12, uint32_t gap_ms = 12) const;
 

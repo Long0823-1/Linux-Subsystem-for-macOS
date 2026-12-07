@@ -11,6 +11,7 @@
 #include "lsm/guest_app_sync.hpp"
 #include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
+#include "lsm/provisioner.hpp"
 #include "lsm/tcc_grant.hpp"
 #include "lsm/compositor.hpp"
 #include "lsm/updater.hpp"
@@ -263,6 +264,23 @@ int main(){
          std::istreambuf_iterator<char>());
     CHECK(xml.find("<key>ShowPicker</key>")!=std::string::npos);
     CHECK(xml.find("iMac20,1")!=std::string::npos);}
+   // OpenCore picker centroid (shared by Recovery entry selection and
+   // the post-repair restart wait): leftmost macOS selection sits at
+   // cx<0.46, Recovery one step right at cx>=0.46; a lit desktop and
+   // a plain black screen are not the picker.
+   {auto picker_img=[](int sel_x){int w=1920,h=1080;
+      std::vector<uint8_t> px(static_cast<size_t>(w)*h*3,0);
+      for(int y=420;y<660;++y)for(int x=sel_x;x<sel_x+240;++x){
+        uint8_t* pp=&px[(static_cast<size_t>(y)*w+x)*3];
+        pp[0]=pp[1]=pp[2]=120;}
+      return px;};
+    double cx=0;
+    CHECK(picker_selection_centroid_from_pixels(picker_img(686),1920,1080,cx)&&cx<0.46);
+    CHECK(picker_selection_centroid_from_pixels(picker_img(840),1920,1080,cx)&&cx>=0.46);
+    std::vector<uint8_t> lit(static_cast<size_t>(1920)*1080*3,200);
+    CHECK(!picker_selection_centroid_from_pixels(lit,1920,1080,cx));
+    std::vector<uint8_t> black(static_cast<size_t>(1920)*1080*3,0);
+    CHECK(!picker_selection_centroid_from_pixels(black,1920,1080,cx));}
    // Existing NVRAM without Delete: entry is added exactly once.
    {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n"
      "\t<key>NVRAM</key>\n\t<dict>\n\t\t<key>Add</key>\n\t\t<dict>\n"

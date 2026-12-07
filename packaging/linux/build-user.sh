@@ -123,26 +123,61 @@ lsm_preserve_finish
 # once made a re-import miss the runtime-asset fix). Restart a daemon
 # running from this prefix so the new binary actually takes over. QEMU
 # guests are separate processes and keep running.
+# A zombie counts as exited: kill -0 keeps succeeding on it until its
+# parent reaps it, which would stall the restart and then fail it.
+lsm_pid_alive() {
+  [ -d "/proc/$1" ] || return 1
+  state=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ]
+}
 if command -v systemctl >/dev/null 2>&1 && \
    systemctl --user is-active --quiet lsmd.service 2>/dev/null; then
   systemctl --user restart lsmd.service || \
     echo "WARNING: could not restart lsmd.service; restart it manually." >&2
 else
-  RESTART_DAEMON=0
+  # Signal every lsmd running from this prefix, then wait for exactly
+  # those pids. Waiting on pgrep -x lsmd as a whole and starting the
+  # new daemon after a fixed timeout left the old (deleted-binary)
+  # daemon alive next to the new one when it ignored SIGTERM, and
+  # the two then fought over QMP/agent state (2026-12-07). Escalate
+  # to SIGKILL per pid and start exactly one new daemon only after
+  # all of them are gone.
+  LSMD_PIDS=""
   for pid in $(pgrep -x lsmd 2>/dev/null || true); do
     exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
     case "$exe" in
       "$PREFIX/bin/lsmd"|"$PREFIX/bin/lsmd (deleted)")
         echo "Restarting running lsmd (pid $pid) to load the updated binary."
         kill "$pid" 2>/dev/null || true
-        RESTART_DAEMON=1
+        LSMD_PIDS="$LSMD_PIDS $pid"
         ;;
     esac
   done
-  if [ "$RESTART_DAEMON" = 1 ]; then
-    i=0
-    while [ "$i" -lt 50 ] && pgrep -x lsmd >/dev/null 2>&1; do
-      sleep 0.2; i=$((i+1))
+  if [ -n "$LSMD_PIDS" ]; then
+    for pid in $LSMD_PIDS; do
+      i=0
+      while [ "$i" -lt 50 ] && lsm_pid_alive "$pid"; do
+        sleep 0.2; i=$((i+1))
+      done
+      if lsm_pid_alive "$pid"; then
+        # Re-verify the executable before SIGKILL so a recycled pid
+        # belonging to something else is never killed.
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+        case "$exe" in
+          "$PREFIX/bin/lsmd"|"$PREFIX/bin/lsmd (deleted)")
+            echo "lsmd (pid $pid) did not exit after SIGTERM; sending SIGKILL."
+            kill -9 "$pid" 2>/dev/null || true
+            ;;
+        esac
+        i=0
+        while [ "$i" -lt 50 ] && lsm_pid_alive "$pid"; do
+          sleep 0.2; i=$((i+1))
+        done
+      fi
+      if lsm_pid_alive "$pid"; then
+        echo "ERROR: lsmd (pid $pid) is still running; not starting another daemon." >&2
+        exit 1
+      fi
     done
     nohup "$PREFIX/bin/lsmd" >/dev/null 2>&1 &
   fi

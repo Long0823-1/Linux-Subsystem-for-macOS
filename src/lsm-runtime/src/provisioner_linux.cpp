@@ -67,7 +67,12 @@ std::string qmp_socket_for(const std::string& vm_dir){
    std::string cand=d+"/reims-ctl/"+vm+".qmp";
    if(fs::exists(cand,ec))return cand;
  }
- return dirs.front()+"/reims-ctl/"+vm+".qmp";
+ // Neither exists yet (QEMU still starting): the in-folder socket is
+ // where current reims-ctl puts it, and screendump/send-key must agree
+ // on one path. Returning the runtime path here made picker send-key
+ // connect to a socket that never appears while screendump (built a
+ // moment later, local socket present) worked (Tahoe, 2026-12-08).
+ return local;
 }
 int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
  int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
@@ -369,6 +374,64 @@ bool Provisioner::screen_dump(std::vector<uint8_t>& rgb,int& w,int& h) const {
  f.read(reinterpret_cast<char*>(rgb.data()),static_cast<std::streamsize>(rgb.size()));
  return static_cast<size_t>(f.gcount())==rgb.size();
 }
+bool picker_selection_centroid_from_pixels(const std::vector<uint8_t>& px,
+                                           int w,int h,double& cx){
+ if(w<100||h<100||px.size()<static_cast<size_t>(w)*h*3)return false;
+ size_t lit=0,n=0,gray=0;double sx=0;
+ for(int y=0;y<h;y+=8)for(int x=0;x<w;x+=8,++n){
+   const uint8_t* p=&px[(static_cast<size_t>(y)*w+x)*3];
+   if(p[0]+p[1]+p[2]>60)++lit;
+   if(x>=w/4&&x<3*w/4&&y>=h/3&&y<2*h/3&&
+      p[0]>=80&&p[0]<=180&&std::abs(p[0]-p[1])<18&&
+      std::abs(p[1]-p[2])<18){++gray;sx+=x;}
+ }
+ if(!n||lit*20>=n||gray<300)return false;
+ cx=sx/static_cast<double>(gray)/w;
+ return true;
+}
+bool Provisioner::picker_selection_centroid(double& cx) const {
+ std::vector<uint8_t> px;int w=0,h=0;
+ return screen_dump(px,w,h)&&picker_selection_centroid_from_pixels(px,w,h,cx);
+}
+// Picker/language key with diagnostics: log the QMP response and
+// the socket actually used on failure (Tahoe 2026-12-08: send-key
+// FAILED on every code-path attempt while the identical manual
+// QMP JSON succeeded, and the log held no response to explain
+// it). On send-key failure, fall back to input-send-event
+// down/up held 200 ms with all modifiers released before and
+// after, and log that result too.
+bool Provisioner::send_picker_key(const char* label,const char* qcode) const {
+ core::QmpUnixClient q(qmp_socket_for(vm_dir_));
+ std::string resp;
+ bool sent=q.send_key_qcode(qcode,resp);
+ log(std::string(label)+" send-key "+(sent?"ok":"FAILED")+
+     " socket="+q.socket_path()+" resp="+(resp.empty()?"(empty)":resp));
+ if(sent)return true;
+ auto release_modifiers=[&](const char* when){
+   std::string r;
+   bool ok=q.execute(core::build_input_key_event_cmd(
+     {{"shift",false},{"shift_r",false},{"ctrl",false},{"ctrl_r",false},
+      {"alt",false},{"alt_r",false},{"meta_l",false},{"meta_r",false}}),r,1000);
+   log(std::string(label)+" fallback modifier release ("+when+") "+
+       (ok?"ok":"FAILED")+" resp="+(r.empty()?"(empty)":r));
+   return ok;
+ };
+ release_modifiers("before");
+ std::string down_resp,up_resp;
+ bool down=q.execute(core::build_input_key_event_cmd({{qcode,true}}),
+                     down_resp,1000);
+ std::this_thread::sleep_for(std::chrono::milliseconds(200));
+ bool up=q.execute(core::build_input_key_event_cmd({{qcode,false}}),
+                   up_resp,1000);
+ if(!up){std::string r;q.execute(
+   core::build_input_key_event_cmd({{qcode,false}}),r,1000);}
+ release_modifiers("after");
+ log(std::string(label)+" fallback input-send-event down="+
+     (down?"ok":"FAILED")+" resp="+(down_resp.empty()?"(empty)":down_resp)+
+     " up="+(up?"ok":"FAILED")+" resp="+(up_resp.empty()?"(empty)":up_resp)+
+     " socket="+q.socket_path());
+ return down&&up;
+}
 bool Provisioner::terminal_visible() const {
  std::vector<uint8_t> px;int w=0,h=0;if(!screen_dump(px,w,h))return false;
  size_t hit=0,n=0;
@@ -444,19 +507,7 @@ bool Provisioner::boot_into_recovery(){
    // Recovery entry is taken as already selected and Right is skipped
    // (avoiding stepping onto a tool entry such as Reset NVRAM).
    auto picker_centroid=[this](double& cx)->bool{
-     std::vector<uint8_t> px;int w=0,h=0;
-     if(!screen_dump(px,w,h)||w<100||h<100)return false;
-     size_t lit=0,n=0,gray=0;double sx=0;
-     for(int y=0;y<h;y+=8)for(int x=0;x<w;x+=8,++n){
-       const uint8_t* p=&px[(static_cast<size_t>(y)*w+x)*3];
-       if(p[0]+p[1]+p[2]>60)++lit;
-       if(x>=w/4&&x<3*w/4&&y>=h/3&&y<2*h/3&&
-          p[0]>=80&&p[0]<=180&&std::abs(p[0]-p[1])<18&&
-          std::abs(p[1]-p[2])<18){++gray;sx+=x;}
-     }
-     if(!n||lit*20>=n||gray<300)return false;
-     cx=sx/static_cast<double>(gray)/w;
-     return true;
+     return picker_selection_centroid(cx);
    };
    log("boot_into_recovery attempt "+std::to_string(attempt+1)+
        ": Cmd+R hold + OpenCore picker Recovery selection");
@@ -466,6 +517,11 @@ bool Provisioner::boot_into_recovery(){
      q.execute(core::build_input_key_event_cmd(
        {{"r",false},{"meta_l",false},{"meta_r",false}}),r,1000);
      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+   };
+   // Picker/language keys go through send_picker_key (logged QMP
+   // response/socket, input-send-event fallback on failure).
+   auto send_picker_key=[this](const char* label,const char* qcode)->bool{
+     return Provisioner::send_picker_key(label,qcode);
    };
    auto t0=std::chrono::steady_clock::now();
    while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(90)){
@@ -483,10 +539,11 @@ bool Provisioner::boot_into_recovery(){
        release_cmd_r();
        if(cx<0.46){
          for(int tries=0;tries<5&&!picker_selected;++tries){
-           // send_key_qcode uses QMP send-key: input-send-event
-           // never moved the picker selection (Tahoe 2026-12-07).
-           bool sent=q.send_key_qcode("right");
-           log(std::string("picker Right send-key ")+(sent?"ok":"FAILED"));
+           // send-key first (input-send-event alone never moved
+           // the picker selection, Tahoe 2026-12-07); the helper
+           // logs the QMP response/socket and tries the
+           // input-send-event fallback only if send-key fails.
+           send_picker_key("picker Right","right");
            sleep_s(2);
            double cx2=0;
            if(picker_centroid(cx2)&&cx2>cx+0.015){
@@ -502,8 +559,7 @@ bool Provisioner::boot_into_recovery(){
        }
        if(picker_selected){
          release_cmd_r();
-         bool sent=q.send_key_qcode("ret");
-         log(std::string("picker Return send-key ")+(sent?"ok":"FAILED"));
+         send_picker_key("picker Return","ret");
          sleep_s(5);
          break;
        }
@@ -559,7 +615,7 @@ bool Provisioner::boot_into_recovery(){
      bool language=c1[0]+c1[1]+c1[2]<90&&c2[0]+c2[1]+c2[2]<90&&n&&blue*20>n;
      if(!language)break;
      log("Recovery Language picker detected; confirming preselected language");
-     q.send_key_qcode("ret");sleep_s(10);
+     send_picker_key("Recovery Language Return","ret");sleep_s(10);
    }
    {
      std::vector<uint8_t> px;int w=0,h=0;
@@ -623,17 +679,19 @@ int ssh_run(const std::string& root,const std::string& user,int port,
    "-o","LogLevel=ERROR","-o","ConnectTimeout=8","-p",std::to_string(port),
    user+"@127.0.0.1",remote},out);
 }
-void hostfwd_add(const std::string& vm_dir,int ssh_port){
+bool hostfwd_add(const std::string& vm_dir,int ssh_port){
  // reims-ctl forwards SSH when configured; the guest-agent forward has no
  // reims option, so add both loopback forwards through QMP (duplicates
  // are harmless errors). Without this the agent never connects after a
  // plain vm/start.
  core::QmpUnixClient q(qmp_socket_for(vm_dir));std::string resp;
  auto add=[&](int host_port,int guest_port){
-   q.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
+   return q.execute("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"hostfwd_add net0 tcp:127.0.0.1:"
      +std::to_string(host_port)+"-:"+std::to_string(guest_port)+"\"}}",resp,1500);
  };
- add(ssh_port,22);add(core::resolve_agent_port(),4445);
+ bool ssh_ok=add(ssh_port,22);
+ bool agent_ok=add(core::resolve_agent_port(),4445);
+ return ssh_ok&&agent_ok;
 }
 bool ssh_desktop_ready(const std::string& root,const std::string& user,int port){
  std::string out;
@@ -1071,10 +1129,52 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     }
     restore_picker();
     if(!vm_running())reims("start --headless "+vm_,&out);
+    // The restart above drops the QMP-added host forwards (the
+    // guest-agent 4445 forward has no reims option): re-add them or
+    // the agent stays disconnected after a failed repair (measured
+    // Tahoe 2026-12-08, recovered only by a manual hostfwd_add).
+    // Retry briefly while QMP comes up; duplicates are harmless.
+    if(fs::exists(fs::path(vm_dir_)/"disk.qcow2")){
+      for(int i=0;i<6;++i){
+        if(vm_running()&&hostfwd_add(vm_dir_,ssh_port_))break;
+        sleep_s(2);
+      }
+      log("offline repair failure path: hostfwd_add re-applied for ssh port "+
+          std::to_string(ssh_port_)+" and guest agent port "+
+          std::to_string(core::resolve_agent_port()));
+    }
     fail(why);
   };
   vm_=vm;ssh_port_=ssh_port;
   vm_dir_=(fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_).string();
+  // User fallback: when the caller passes no hint, reuse the user a
+  // previous repair/fresh install persisted in guest-ssh.conf. The
+  // payload result file can fail to come back from Recovery (vvfat
+  // mounts read-only there), and without a known user a completed
+  // repair was reported as failed (Tahoe 2026-12-08: script finished
+  // with user=hirata tcc=granted, provisioner still failed on the
+  // empty user).
+  std::string effective_user_hint=user_hint;
+  if(effective_user_hint.empty()){
+    fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
+    std::istringstream in(read_all(cfg));std::string line;
+    while(std::getline(in,line)){
+      if(!line.empty()&&line.back()=='\r')line.pop_back();
+      if(line.rfind("user=",0)==0){
+        std::string cand=line.substr(5);
+        if(!cand.empty()&&cand.size()<=64&&
+           cand.find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+             ==std::string::npos)
+          effective_user_hint=cand;
+        else
+          log("guest-ssh.conf user= ignored (unsupported characters)");
+        break;
+      }
+    }
+    if(!effective_user_hint.empty())
+      log("offline repair user from guest-ssh.conf: "+effective_user_hint);
+  }
   if(!fs::exists(fs::path(vm_dir_)/"disk.qcow2")){
     finish_fail("VM "+vm_+" has no macOS disk to repair.");running_=false;return;
   }
@@ -1188,7 +1288,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     std::string cmd="{ ls /Volumes; ls /Volumes/*/lsm-offline-repair.sh; } > /tmp/lsm-repair.log 2>&1; "
       "P=$(ls -d /Volumes/*/lsm-offline-repair.sh 2>/dev/null | head -1); P=$(dirname \"$P\"); "
       "[ -f \"$P/lsm-offline-repair.sh\" ] && { sh \"$P/lsm-offline-repair.sh\" \"$P\"";
-    if(!user_hint.empty())cmd+=" '"+user_hint+"'";
+    if(!effective_user_hint.empty())cmd+=" '"+effective_user_hint+"'";
     cmd+=" >> /tmp/lsm-repair.log 2>&1; rc=$?; tail -n 20 /tmp/lsm-repair.log; "
          "cp /tmp/lsm-repair.log \"$P/lsm-repair.log\" 2>/dev/null; sleep 5; [ $rc -eq 0 ]; }";
     ok=guest_shell(cmd,"/tmp/lsm-repair.log")&&
@@ -1231,12 +1331,17 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     return {};
   };
   std::string user=result_value("user");
-  if(user.empty())user=user_hint;
+  if(user.empty())user=effective_user_hint;
   bool agent_updated=result_value("agent_updated")=="true";
+  std::string tcc_status=result_value("tcc");
   // The payload volume can mount read-only in Recovery, so the result
-  // file is best-effort: a green verdict (script exit 0) is the grant
-  // signal, and the user falls back to the hint / SSH verification.
-  if(!ok||(!result.empty()&&result_value("tcc")!="granted")||user.empty()){
+  // file is best-effort: a green verdict (script exit 0) plus a known
+  // user (result, hint, or guest-ssh.conf) is success even when the
+  // payload result never came back; tcc/agent_updated are then
+  // completed from ~/.local/share/lsm/repair-result.txt over SSH
+  // below. A payload result that did come back with tcc!=granted
+  // still fails here.
+  if(!ok||(!result.empty()&&tcc_status!="granted")||user.empty()){
     std::string why="Offline repair did not complete";
     if(!result.empty())why+=" ("+result+")";
     why+=". If FileVault is on, Recovery needs your macOS password once: "
@@ -1264,17 +1369,88 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     }
   }
   bool ssh_ready=false;
+  // Measured on Tahoe (2026-12-08): after restore_picker the normal
+  // restart still stopped at the OpenCore picker and did not
+  // auto-boot even with Timeout=5; a manual Return on the macOS
+  // entry (leftmost, already selected) was required. While waiting
+  // for SSH, watch for the picker screen (same centroid detection
+  // as the Recovery entry) and confirm the leftmost macOS entry
+  // with Return, at most 5 times. If the selection is not leftmost
+  // (centroid right of the macOS position, i.e. Recovery/tool),
+  // step Left instead of booting the wrong entry, also bounded.
+  int picker_returns=0,picker_lefts=0;
+  bool picker_exhausted_logged=false;
   for(int t=0;t<900&&!ssh_ready;t+=5){
     hostfwd_add(vm_dir_,ssh_port_);
     std::string out;
     if(ssh_run(root_,user,ssh_port_,"true",out)==0)ssh_ready=true;
-    else sleep_s(5);
+    else{
+      double cx=0;
+      if(picker_selection_centroid(cx)){
+        if(cx<0.46&&picker_returns<5){
+          ++picker_returns;
+          log("OpenCore picker shown after repair (selection centroid x="+
+              std::to_string(cx)+", macOS entry leftmost); sending Return ("+
+              std::to_string(picker_returns)+"/5) to boot macOS");
+          send_picker_key("post-repair picker Return","ret");
+        }else if(cx>=0.46&&picker_lefts<5){
+          ++picker_lefts;
+          log("OpenCore picker shown after repair but selection is not "+
+              std::string("the leftmost macOS entry (centroid x=")+
+              std::to_string(cx)+"); sending Left ("+
+              std::to_string(picker_lefts)+"/5) instead of Return");
+          send_picker_key("post-repair picker Left","left");
+        }else if(!picker_exhausted_logged){
+          picker_exhausted_logged=true;
+          log("OpenCore picker still shown after repair but picker key "+
+              std::string("budget is exhausted (returns=")+
+              std::to_string(picker_returns)+" lefts="+
+              std::to_string(picker_lefts)+", centroid x="+
+              std::to_string(cx)+"); waiting for SSH only");
+        }
+      }
+      sleep_s(5);
+    }
   }
   if(!ssh_ready){
     finish_fail("macOS restarted but Remote Login did not answer. "
                 "Accessibility was granted; enable Remote Login in macOS "
                 "Settings > General > Sharing, then use Refresh apps.");
     running_=false;return;
+  }
+  {
+    // Complete tcc/agent_updated from the copy of the result the
+    // repair script writes into the user's home; this is the only
+    // copy when the payload volume mounted read-only in Recovery
+    // and no result came back through it.
+    std::string remote_result;
+    if(ssh_run(root_,user,ssh_port_,
+               "cat ~/.local/share/lsm/repair-result.txt 2>/dev/null",
+               remote_result)==0&&!remote_result.empty()){
+      auto remote_value=[&](const std::string& k)->std::string{
+        std::istringstream in(remote_result);std::string line;
+        while(std::getline(in,line)){
+          if(!line.empty()&&line.back()=='\r')line.pop_back();
+          if(line.rfind(k+"=",0)==0)return line.substr(k.size()+1);
+        }
+        return {};
+      };
+      log("offline repair result from guest home:\n"+remote_result);
+      if(tcc_status.empty())tcc_status=remote_value("tcc");
+      if(remote_value("agent_updated")=="true")agent_updated=true;
+      std::string remote_user=remote_value("user");
+      if(!remote_user.empty()&&remote_user!=user)
+        log("offline repair result user="+remote_user+
+            " differs from SSH user="+user+"; keeping the SSH user");
+      log("offline repair completed fields: tcc="+
+          (tcc_status.empty()?"unknown":tcc_status)+
+          " agent_updated="+(agent_updated?"true":"false"));
+    }else{
+      log("offline repair result not readable from guest home; "
+          "continuing with payload fields tcc="+
+          (tcc_status.empty()?"unknown":tcc_status)+
+          " agent_updated="+(agent_updated?"true":"false"));
+    }
   }
   // Agent update over SSH (user-level bundle, no sudo): sign with the same
   // identifier-only requirement the TCC rows key on, switch the LaunchAgent,

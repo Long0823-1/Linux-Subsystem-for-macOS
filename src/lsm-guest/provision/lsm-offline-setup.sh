@@ -168,11 +168,14 @@ for plist in "$MP/com.apple.SetupAssistant.managed.plist" "$MP/$U/com.apple.Setu
 done
 # BTM first-registration advisory: suppress the "background activity"
 # notification before the agent LaunchAgent is first registered.
-# Managed Preferences are read by backgroundtaskmanagement (mcx) and
-# usernotificationsd without an MDM profile: notificationsettings
-# disables com.apple.btmnotificationagent banners, servicemanagement
-# auto-approves the agent label/bundle. Written system-wide and for
-# the LSM user; existing files are merged by defaults write.
+# Layer 1, direct Managed Preferences: notificationsettings disables
+# com.apple.btmnotificationagent banners, servicemanagement
+# auto-approves the agent label/bundle. Measured on Tahoe
+# (2026-12-07): files placed directly are removed at boot when no
+# configuration profile backs them, so this alone does not hold;
+# kept as one layer of several (profile, local MCX, ncprefs below).
+# Written system-wide and for the LSM user; existing files are
+# merged by defaults write.
 for mpdir in "$MP" "$MP/$U"; do
     mkdir -p "$mpdir"
     # Values must keep their MDM payload types: NotificationsEnabled and
@@ -192,15 +195,12 @@ for mpdir in "$MP" "$MP/$U"; do
 done
 log "BTM advisory suppression written (managed preferences)"
 
-# Direct Managed Preferences files are removed by the profile daemon on
-# boot when no configuration profile backs them (measured Tahoe
-# 2026-12-07: /Library/Managed Preferences was empty after the repair
-# reboot and the BTM advisory returned). Stage a real configuration
-# profile in ConfigurationProfiles/Setup instead: macOS installs
-# profiles found there on the next boot, which then materialises the
-# notificationsettings/servicemanagement Managed Preferences itself.
-# Clearing .profileSetupDone makes an already-booted system process
-# the Setup folder again.
+# Layer 2, configuration profile: stage a real profile in
+# ConfigurationProfiles/Setup and clear .profileSetupDone so the
+# Setup folder is processed again. Measured on Tahoe (2026-12-07):
+# macOS did NOT install it (profiles list: none, BTM banner
+# remained), so this layer alone does not hold either; kept in case
+# another macOS version honours the Setup folder.
 CPSETUP="$D/private/var/db/ConfigurationProfiles/Setup"
 mkdir -p "$CPSETUP"
 cat >"$CPSETUP/com.lsm.btm-suppression.mobileconfig" <<'LSM_PROFILE'
@@ -325,11 +325,297 @@ LSM_PROFILE
 chmod 644 "$CPSETUP/com.lsm.btm-suppression.mobileconfig"
 rm -f "$D/private/var/db/ConfigurationProfiles/.profileSetupDone" \
       "$CPSETUP/.profileSetupDone"
-log "BTM suppression profile staged for next-boot install"
+log "BTM suppression profile staged (not installed on measured Tahoe; kept as a layer)"
 
-# User-level notification prefs (see install-in-guest-linux.sh):
-# usernoted honours com.apple.ncprefs per-bundle flags, and flags
-# must be an INTEGER 0; a string "0" is ignored (measured on Tahoe).
+# Layer 3, local MCX: write the same two domains into the local
+# directory's computer record with dscl -mcxset, the pre-MDM way of
+# delivering managed preferences. This is directory data, not a file
+# under Managed Preferences, so the profile daemon has nothing to
+# clean up at boot. Best effort, never fatal -- but every stage's
+# dscl output is logged and the outcome recorded (Tahoe 2026-12-08:
+# -mcxset left no MCXSettings behind and mcxquery showed no data,
+# with no failure reason in the log/result to diagnose from).
+# Fallback order per domain: -mcxset on each computer-record path
+# (/Local/Target/Computers/localhost /Computers/localhost); if a domain still failed, generate an -mcximport
+# plist (domain -> Forced -> mcx_preference_settings) and import it
+# into each record path in turn. The direct dslocal plist edit
+# (Layer 3b below) is the main route; dscl is a secondary layer.
+mcx_notifications=failed; mcx_servicemanagement=failed
+mcx_dscl() { dscl -f "$D/private/var/db/dslocal/nodes/Default" localonly "$@"; }
+mcx_log() { log "BTM local MCX: $*"; }
+mcx_write_plist() {
+  cat >"$1" <<'LSM_MCX_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.notificationsettings</key>
+	<dict>
+		<key>Forced</key>
+		<array>
+			<dict>
+				<key>mcx_preference_settings</key>
+				<dict>
+					<key>NotificationSettings</key>
+					<array>
+						<dict>
+							<key>AlertType</key><integer>0</integer>
+							<key>BadgesEnabled</key><false/>
+							<key>BundleIdentifier</key><string>com.apple.btmnotificationagent</string>
+							<key>CriticalAlertEnabled</key><false/>
+							<key>NotificationsEnabled</key><false/>
+							<key>ShowInLockScreen</key><false/>
+							<key>ShowInNotificationCenter</key><false/>
+							<key>SoundsEnabled</key><false/>
+						</dict>
+						<dict>
+							<key>AlertType</key><integer>0</integer>
+							<key>BadgesEnabled</key><false/>
+							<key>BundleIdentifier</key><string>com.apple.BTMNotificationAgent</string>
+							<key>CriticalAlertEnabled</key><false/>
+							<key>NotificationsEnabled</key><false/>
+							<key>ShowInLockScreen</key><false/>
+							<key>ShowInNotificationCenter</key><false/>
+							<key>SoundsEnabled</key><false/>
+						</dict>
+					</array>
+				</dict>
+			</dict>
+		</array>
+	</dict>
+	<key>com.apple.servicemanagement</key>
+	<dict>
+		<key>Forced</key>
+		<array>
+			<dict>
+				<key>mcx_preference_settings</key>
+				<dict>
+					<key>Rules</key>
+					<array>
+						<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>
+						<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.keepawake</string></dict>
+						<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.powerpolicy</string></dict>
+						<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>
+					</array>
+				</dict>
+			</dict>
+		</array>
+	</dict>
+</dict>
+</plist>
+LSM_MCX_PLIST
+}
+mcx_try_set() {
+  _mcx_label=$1; _mcx_domain=$2; _mcx_key=$3; shift 3
+  for _mcx_record in /Local/Target/Computers/localhost /Computers/localhost; do
+    if _mcx_out=$(mcx_dscl -mcxset "$_mcx_record" "$_mcx_domain" "$_mcx_key" always -array "$@" 2>&1); then
+      mcx_log "$_mcx_label mcxset ok record=$_mcx_record output=${_mcx_out:-no output}"
+      return 0
+    fi
+    mcx_log "$_mcx_label mcxset FAILED record=$_mcx_record output=${_mcx_out:-no output}"
+  done
+  return 1
+}
+if ! command -v dscl >/dev/null 2>&1; then
+  mcx_notifications=skipped-no-dscl; mcx_servicemanagement=skipped-no-dscl
+  mcx_log "skipped: dscl not available"
+else
+  if mcx_try_set notificationsettings com.apple.notificationsettings NotificationSettings \
+       '<dict><key>BundleIdentifier</key><string>com.apple.btmnotificationagent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>' \
+       '<dict><key>BundleIdentifier</key><string>com.apple.BTMNotificationAgent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>'; then
+    mcx_notifications=ok
+  fi
+  if mcx_try_set servicemanagement com.apple.servicemanagement Rules \
+       '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
+       '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.keepawake</string></dict>' \
+       '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.powerpolicy</string></dict>' \
+       '<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>'; then
+    mcx_servicemanagement=ok
+  fi
+  if [ "$mcx_notifications" != ok ] || [ "$mcx_servicemanagement" != ok ]; then
+    MCX_PLIST=$(mktemp /tmp/lsm-mcx.XXXXXX 2>/dev/null || echo "/tmp/lsm-mcx.$$.plist")
+    if mcx_write_plist "$MCX_PLIST" 2>/dev/null; then
+      mcx_log "mcximport plist generated: $MCX_PLIST"
+      for _mcx_record in /Local/Target/Computers/localhost /Computers/localhost; do
+        if _mcx_out=$(mcx_dscl -mcximport "$_mcx_record" "$MCX_PLIST" 2>&1); then
+          mcx_log "mcximport ok record=$_mcx_record output=${_mcx_out:-no output}"
+          [ "$mcx_notifications" = ok ] || mcx_notifications=ok-mcximport
+          [ "$mcx_servicemanagement" = ok ] || mcx_servicemanagement=ok-mcximport
+          break
+        fi
+        mcx_log "mcximport FAILED record=$_mcx_record output=${_mcx_out:-no output}"
+      done
+    else
+      mcx_log "mcximport plist generation FAILED: $MCX_PLIST"
+    fi
+    rm -f "$MCX_PLIST"
+  fi
+fi
+MCX_DSLOCAL_NODE="$D/private/var/db/dslocal/nodes/Default"
+MCX_USER=$U
+MCX_PLIST_BACKUP_DIR="$D/Library/LSM/mcx-plist-backup"
+# Layer 3b, local MCX by direct dslocal plist edit -- the main
+# route. Measured on Tahoe (2026-12-08): dscl -mcxset/-mcximport
+# reported ok yet left no MCXSettings on /Computers/localhost,
+# mcxquery showed no data, /Library/Managed Preferences stayed
+# empty and the BTM banner remained; the dscl route above is a
+# no-op there and is kept only as a secondary layer. The local
+# directory record itself is a plist under
+# dslocal/nodes/Default, so write MCXSettings into
+# computers/localhost.plist and users/<user>.plist directly with
+# PlistBuddy, after the dscl attempt so nothing overwrites it:
+#   MCXSettings:mcx_application_data:<domain>:Forced:0:
+#     mcx_preference_settings:<NotificationSettings|Rules>
+# Existing MCXSettings is merged, not replaced: only the two LSM
+# domains under mcx_application_data are deleted and rewritten,
+# every other key/domain in the record is preserved. The written
+# values are read back with PlistBuddy Print and verified before
+# ok-plist is reported. Best effort, never fatal: if the plist
+# edit fails, the dscl result above stands in btm_mcx and the
+# plist outcome is logged and recorded as plist_computer/user.
+# (Online caller: opendirectoryd may cache the record, so the
+# edit can take effect only from the next login/boot.)
+PLISTBUDDY=${LSM_PLISTBUDDY:-/usr/libexec/PlistBuddy}
+mcx_root() { "$@"; }
+mcx_pb() { mcx_root "$PLISTBUDDY" "$@"; }
+mcx_plist_add() { # file path type [value]
+  _mpa_file=$1; shift
+  if _mpa_out=$(mcx_pb -c "Add $*" "$_mpa_file" 2>&1); then return 0; fi
+  mcx_log "plist Add FAILED file=$_mpa_file cmd=Add $* output=${_mpa_out:-no output}"
+  return 1
+}
+mcx_plist_ensure_dict() { # file path
+  if mcx_pb -c "Print $2" "$1" >/dev/null 2>&1; then return 0; fi
+  mcx_plist_add "$1" "$2" dict
+}
+mcx_plist_apply() { # label file create_if_missing(0/1); rc 2 = missing, skipped
+  _mp_label=$1; _mp_file=$2; _mp_create=$3; _mp_existed=1
+  if ! mcx_root test -f "$_mp_file"; then
+    _mp_existed=0
+    if [ "$_mp_create" != 1 ]; then
+      mcx_log "plist $_mp_label record missing, not creating an account record: $_mp_file"
+      return 2
+    fi
+    mcx_root mkdir -p "$(dirname "$_mp_file")" 2>/dev/null || true
+    mcx_log "plist $_mp_label record missing, creating: $_mp_file"
+  fi
+  if [ "$_mp_existed" = 1 ] && [ -n "${MCX_PLIST_BACKUP_DIR:-}" ]; then
+    mcx_root mkdir -p "$MCX_PLIST_BACKUP_DIR" 2>/dev/null || true
+    if mcx_root cp "$_mp_file" "$MCX_PLIST_BACKUP_DIR/$_mp_label.plist" 2>/dev/null; then
+      mcx_log "plist $_mp_label backup: $MCX_PLIST_BACKUP_DIR/$_mp_label.plist"
+    else
+      mcx_log "plist $_mp_label backup FAILED: $_mp_file"
+    fi
+  fi
+  mcx_plist_ensure_dict "$_mp_file" :MCXSettings || return 1
+  if [ "$_mp_existed" = 0 ] && [ "$_mp_label" = computer ]; then
+    # Minimal localhost computer record (name is an array in dslocal).
+    mcx_plist_add "$_mp_file" :name array || true
+    mcx_plist_add "$_mp_file" :name:0 string localhost || true
+  fi
+  _mp_base=:MCXSettings:mcx_application_data
+  mcx_plist_ensure_dict "$_mp_file" "$_mp_base" || return 1
+  # com.apple.notificationsettings: disable the BTM advisory agent.
+  _mp_dom=$_mp_base:com.apple.notificationsettings
+  mcx_pb -c "Delete $_mp_dom" "$_mp_file" >/dev/null 2>&1 || true
+  mcx_plist_add "$_mp_file" "$_mp_dom" dict || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced" array || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced:0" dict || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced:0:mcx_preference_settings" dict || return 1
+  _mp_ns=$_mp_dom:Forced:0:mcx_preference_settings:NotificationSettings
+  mcx_plist_add "$_mp_file" "$_mp_ns" array || return 1
+  _mp_i=0
+  for _mp_bundle in com.apple.btmnotificationagent com.apple.BTMNotificationAgent; do
+    mcx_plist_add "$_mp_file" "$_mp_ns:$_mp_i" dict || return 1
+    mcx_plist_add "$_mp_file" "$_mp_ns:$_mp_i:BundleIdentifier" string "$_mp_bundle" || return 1
+    for _mp_key in NotificationsEnabled CriticalAlertEnabled ShowInLockScreen \
+                   ShowInNotificationCenter BadgesEnabled SoundsEnabled; do
+      mcx_plist_add "$_mp_file" "$_mp_ns:$_mp_i:$_mp_key" bool false || return 1
+    done
+    mcx_plist_add "$_mp_file" "$_mp_ns:$_mp_i:AlertType" integer 0 || return 1
+    _mp_i=$((_mp_i+1))
+  done
+  # com.apple.servicemanagement: auto-approve the LSM login items.
+  _mp_dom=$_mp_base:com.apple.servicemanagement
+  mcx_pb -c "Delete $_mp_dom" "$_mp_file" >/dev/null 2>&1 || true
+  mcx_plist_add "$_mp_file" "$_mp_dom" dict || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced" array || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced:0" dict || return 1
+  mcx_plist_add "$_mp_file" "$_mp_dom:Forced:0:mcx_preference_settings" dict || return 1
+  _mp_rules=$_mp_dom:Forced:0:mcx_preference_settings:Rules
+  mcx_plist_add "$_mp_file" "$_mp_rules" array || return 1
+  _mp_i=0
+  for _mp_rule in "Label com.lsm.guestagent" "Label com.lsm.keepawake" \
+                  "Label com.lsm.powerpolicy" \
+                  "BundleIdentifier com.lsm.guestagent"; do
+    mcx_plist_add "$_mp_file" "$_mp_rules:$_mp_i" dict || return 1
+    mcx_plist_add "$_mp_file" "$_mp_rules:$_mp_i:RuleType" string "${_mp_rule%% *}" || return 1
+    mcx_plist_add "$_mp_file" "$_mp_rules:$_mp_i:RuleValue" string "${_mp_rule#* }" || return 1
+    _mp_i=$((_mp_i+1))
+  done
+  mcx_root chown 0:0 "$_mp_file" 2>/dev/null || true
+  if [ "$_mp_existed" = 0 ]; then
+    mcx_root chmod 600 "$_mp_file" 2>/dev/null || true
+  fi
+  # Read back and verify the leaf values actually landed.
+  _mp_rb_ns0=$(mcx_pb -c "Print $_mp_ns:0:BundleIdentifier" "$_mp_file" 2>/dev/null) || _mp_rb_ns0=""
+  _mp_rb_enabled=$(mcx_pb -c "Print $_mp_ns:0:NotificationsEnabled" "$_mp_file" 2>/dev/null) || _mp_rb_enabled=""
+  _mp_rb_ns1=$(mcx_pb -c "Print $_mp_ns:1:BundleIdentifier" "$_mp_file" 2>/dev/null) || _mp_rb_ns1=""
+  _mp_rb_rules=""; _mp_i=0
+  while [ "$_mp_i" -lt 4 ]; do
+    _mp_t=$(mcx_pb -c "Print $_mp_rules:$_mp_i:RuleType" "$_mp_file" 2>/dev/null) || _mp_t=""
+    _mp_v=$(mcx_pb -c "Print $_mp_rules:$_mp_i:RuleValue" "$_mp_file" 2>/dev/null) || _mp_v=""
+    _mp_rb_rules="${_mp_rb_rules:+$_mp_rb_rules,}$_mp_t:$_mp_v"
+    _mp_i=$((_mp_i+1))
+  done
+  mcx_log "plist $_mp_label readback file=$_mp_file NotificationSettings[0]=$_mp_rb_ns0 NotificationsEnabled=$_mp_rb_enabled NotificationSettings[1]=$_mp_rb_ns1 Rules=$_mp_rb_rules"
+  if [ "$_mp_rb_ns0" != com.apple.btmnotificationagent ] || \
+     [ "$_mp_rb_enabled" != false ] || \
+     [ "$_mp_rb_ns1" != com.apple.BTMNotificationAgent ] || \
+     [ "$_mp_rb_rules" != "Label:com.lsm.guestagent,Label:com.lsm.keepawake,Label:com.lsm.powerpolicy,BundleIdentifier:com.lsm.guestagent" ]; then
+    mcx_log "plist $_mp_label readback MISMATCH file=$_mp_file"
+    return 1
+  fi
+  return 0
+}
+mcx_plist_computer=failed; mcx_plist_user=failed
+if [ ! -x "$PLISTBUDDY" ]; then
+  mcx_plist_computer=skipped-no-plistbuddy
+  mcx_plist_user=skipped-no-plistbuddy
+  mcx_log "plist skipped: PlistBuddy not available at $PLISTBUDDY"
+else
+  _mp_rc=0
+  mcx_plist_apply computer "$MCX_DSLOCAL_NODE/computers/localhost.plist" 1 || _mp_rc=$?
+  case "$_mp_rc" in
+    0) mcx_plist_computer=ok ;;
+    2) mcx_plist_computer=skipped-missing-record ;;
+    *) mcx_plist_computer=failed ;;
+  esac
+  if [ -n "${MCX_USER:-}" ]; then
+    _mp_rc=0
+    mcx_plist_apply user "$MCX_DSLOCAL_NODE/users/$MCX_USER.plist" 0 || _mp_rc=$?
+    case "$_mp_rc" in
+      0) mcx_plist_user=ok ;;
+      2) mcx_plist_user=skipped-missing-record ;;
+      *) mcx_plist_user=failed ;;
+    esac
+  else
+    mcx_plist_user=skipped-no-user
+  fi
+fi
+mcx_log "plist computer=$mcx_plist_computer user=$mcx_plist_user"
+if [ "$mcx_plist_computer" = ok ] && [ "$mcx_plist_user" = ok ]; then
+  mcx_notifications=ok-plist; mcx_servicemanagement=ok-plist
+elif [ "$mcx_plist_computer" = ok ] || [ "$mcx_plist_user" = ok ]; then
+  mcx_notifications=ok-plist-partial; mcx_servicemanagement=ok-plist-partial
+fi
+mcx_log "notificationsettings=$mcx_notifications servicemanagement=$mcx_servicemanagement plist_computer=$mcx_plist_computer plist_user=$mcx_plist_user"
+log "btm_mcx=notificationsettings=$mcx_notifications,servicemanagement=$mcx_servicemanagement,plist_computer=$mcx_plist_computer,plist_user=$mcx_plist_user"
+# Layer 4, user-level notification prefs (see
+# install-in-guest-linux.sh): com.apple.ncprefs per-bundle flags,
+# as an INTEGER 0 (a string "0" is ignored). Measured on Tahoe
+# (2026-12-07): integer 0 alone still showed the BTM banner; kept
+# as one layer of several.
 NCPREFS="$H/Library/Preferences/com.apple.ncprefs.plist"
 mkdir -p "$(dirname "$NCPREFS")"
 [ -f "$NCPREFS" ] || /usr/libexec/PlistBuddy -c "Add :apps array" "$NCPREFS" 2>/dev/null || true

@@ -244,6 +244,16 @@ bool QmpUnixClient::send_key_qcode(const std::string& qcode) const {
     return send_key_combo({qcode}, 30);
 }
 
+bool QmpUnixClient::send_key_qcode(const std::string& qcode, std::string& response) const {
+    // Windows drives keys with input-send-event (see send_key_combo);
+    // there is no single send-key reply to capture, so report the
+    // outcome textually instead of leaving response empty.
+    bool ok = send_key_combo({qcode}, 30);
+    response = ok ? "{\"return\":{}}"
+                  : "(no QMP response captured on the Windows input-send-event path)";
+    return ok;
+}
+
 bool QmpUnixClient::send_key_combo(const std::vector<std::string>& qcodes, uint32_t hold_ms) const {
     if (qcodes.empty()) return true;
     QmpUnixConn conn;

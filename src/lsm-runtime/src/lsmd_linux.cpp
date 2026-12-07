@@ -25,6 +25,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -44,7 +45,11 @@
 namespace fs=std::filesystem;
 namespace {
 std::atomic<bool> g_stop{false};
-void on_signal(int){g_stop=true;}
+// First SIGINT/SIGTERM asks the accept and idle loops to stop; a
+// second one exits immediately, so a daemon stuck in a blocking call
+// (measured 2026-12-07: idle thread parked in poll, main thread in
+// join, SIGTERM never took effect) can always be terminated.
+void on_signal(int){if(g_stop.exchange(true))std::_Exit(0);}
 std::string esc(const std::string& s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else o+=c;}return o;}
 std::string ok_json(bool ok,const std::string& extra=""){return std::string("{\"ok\":")+(ok?"true":"false")+extra+"}";}
 std::string err_json(const std::string& e){return "{\"ok\":false,\"error\":\""+esc(e)+"\"}";}
@@ -2390,7 +2395,12 @@ struct Daemon{
    int tick=0;
    uint64_t prev_rejected=0,prev_presented=0;
    while(!g_stop){
-     std::this_thread::sleep_for(std::chrono::seconds(2));
+     // Sleep in slices so SIGTERM is observed promptly instead of
+     // after the full tick, and re-check between the steps below so
+     // shutdown does not start another potentially blocking call.
+     for(int i=0;i<20&&!g_stop;++i)
+       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+     if(g_stop)break;
      // Force a resend every ~30 s: a restarted guest agent resets its
      // capture density to 1.0, and a fast restart can slip past the
      // disconnect check, leaving frames at nominal density forever.
@@ -2407,8 +2417,11 @@ struct Daemon{
      // only a reject storm asks the guest to clear its diff base
      // and send a full frame.
      send_capture_density(tick%15==14||reject_storm,reject_storm);
+     if(g_stop)break;
      if(++tick%5==0)csr_restore_tick();
+     if(g_stop)break;
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
+     if(g_stop)break;
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&
         std::chrono::steady_clock::now()-last_window_seen>std::chrono::minutes(10)){
@@ -2442,11 +2455,21 @@ int main(int argc,char** argv){
  uint16_t port=lsm::core::resolve_manager_port();
  for(int i=1;i<argc;++i){std::string a=argv[i];if(a=="--root"&&i+1<argc)root=argv[++i];else if(a=="--port"&&i+1<argc)port=static_cast<uint16_t>(std::stoi(argv[++i]));}
  std::error_code ec;fs::create_directories(root,ec);
- Daemon daemon(root);daemon.start_services();
+ Daemon daemon(root);
+ // Claim the manager port before starting any service. Starting
+ // services first meant a second lsmd (e.g. an old deleted binary
+ // that survived an update restart) grabbed the compositor, guest
+ // bridge and WebDAV ports and kept holding QMP/agent state even
+ // though its manager bind then failed (measured 2026-12-07: old and
+ // new lsmd running side by side). On bind failure, exit without
+ // having started anything.
  int fd=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(fd<0){std::perror("socket");return 1;}
  int one=1;setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
  sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
- if(::bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0||::listen(fd,64)!=0){std::perror("bind/listen manager port");return 1;}
+ if(::bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0||::listen(fd,64)!=0){
+   std::perror("bind/listen manager port");::close(fd);return 1;
+ }
+ daemon.start_services();
  std::cout<<"[lsmd] Linux Subsystem for macOS daemon listening on http://127.0.0.1:"<<port<<" root="<<root<<" ui="<<daemon.ui_dir<<"\n"<<std::flush;
  std::thread idle([&]{daemon.idle_loop();});
  while(!g_stop){
@@ -2455,6 +2478,17 @@ int main(int argc,char** argv){
    int c=::accept(fd,nullptr,nullptr);if(c<0)continue;
    std::thread([&daemon,c]{serve_client(daemon,c);}).detach();
  }
- ::close(fd);if(idle.joinable())idle.join();
+ ::close(fd);
+ // Bounded shutdown: the idle thread (or a service destructor) may
+ // be parked in a blocking call that never observes g_stop, which
+ // left main waiting in join forever after SIGTERM (2026-12-07).
+ // Give the normal path a few seconds, then exit regardless; QEMU
+ // guests are separate processes and keep running.
+ std::thread([]{
+   std::this_thread::sleep_for(std::chrono::seconds(5));
+   std::cerr<<"[lsmd] shutdown timed out; exiting\n"<<std::flush;
+   std::_Exit(0);
+ }).detach();
+ if(idle.joinable())idle.join();
  return 0;
 }
