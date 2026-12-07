@@ -248,11 +248,11 @@ dep_install_command() {
   local sudo="sudo"
   if [ "$USE_GUI" = 1 ] && command -v pkexec >/dev/null 2>&1; then sudo="pkexec"; fi
   if command -v pacman >/dev/null 2>&1; then
-    echo "$sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine tar openssh qemu-img mtools libarchive spice libslirp libcacard vulkan-icd-loader libx11"
+    echo "$sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine tar openssh qemu-img mtools libarchive spice libslirp libcacard vulkan-icd-loader libx11 libxrandr wayland"
   elif command -v apt-get >/dev/null 2>&1; then
-    echo "$sudo apt-get update && $sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6"
+    echo "$sudo apt-get update && $sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6 libxrandr2 libwayland-client0"
   elif command -v dnf >/dev/null 2>&1; then
-    echo "$sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtwebengine-devel tar openssh-clients qemu-img mtools bsdtar spice-server libslirp libcacard vulkan-loader libX11"
+    echo "$sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtwebengine-devel tar openssh-clients qemu-img mtools bsdtar spice-server libslirp libcacard vulkan-loader libX11 libXrandr libwayland-client"
   else
     echo ""
   fi

@@ -654,9 +654,12 @@ function renderVmSettings(r) {
   $("vm-display-mode").value = r.display_mode || "window";
   $("vm-rootless-backend").value = r.rootless_backend || "auto";
   $("vm-rootless-scale").value = r.rootless_scale || "auto";
+  const monitors = (r.monitors || []).map(m =>
+    `${m.name} ${m.width}x${m.height} @ ${Number(m.scale || 1).toFixed(2)}x (${Math.round(m.dpi || 96)} DPI)`).join(" · ");
   $("vm-scale-note").textContent =
     `Host monitor scale ${Number(r.host_scale || 1).toFixed(2)}x - effective ${Number(r.effective_scale || 1).toFixed(2)}x - guest frame density ${Number(r.guest_density || 1).toFixed(2)}x. ` +
-    "Auto follows the monitor the window is on (fractional scale on Wayland, Xft.dpi on X11); manual sizes windows as if the monitor had that scale. Applies immediately.";
+    (monitors ? `Displays: ${monitors}. ` : "") +
+    "Auto follows the display each window is on (fractional scale/output enter-leave on Wayland, RandR/Xft.dpi on X11) and switches when a window moves between displays; manual sizes windows as if the display had that scale. Applies immediately.";
   $("vm-backend-note").textContent =
     `Rootless windows via ${r.rootless_backend_active || "not started"}${r.rootless_backend_note ? " · " + r.rootless_backend_note : ""}. ` +
     "Auto uses native Wayland in a Wayland session, X11 otherwise. Applies immediately; the VM keeps running. " +

@@ -49,6 +49,7 @@ enum class MsgType : uint16_t {
     InputScroll      = 0x0123,
     InputText        = 0x0124,
     WindowAction     = 0x0125, // move, resize, focus, minimize, maximize, close
+    SetCaptureDensity = 0x0126, // host monitor scale -> guest capture pixels per point
 
     // Clipboard channel
     ClipboardOffer   = 0x0200,
@@ -101,7 +102,7 @@ struct WindowFrameHeader {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t stride = 0;
-    uint32_t pixel_format = 0; // 0 = BGRA8888, 1 = RGBA8888, 2 = SharedNtHandle
+    uint32_t pixel_format = 0; // 0 = BGRA8888, 1 = RGBA8888, 2 = SharedNtHandle, 3 = zlib(BGRA8888), iosurface_id = compressed size
     uint32_t dirty_x = 0;
     uint32_t dirty_y = 0;
     uint32_t dirty_w = 0;
@@ -164,6 +165,11 @@ struct WindowActionEvent {
     int32_t arg2 = 0;
     int32_t arg3 = 0;
     int32_t arg4 = 0;
+};
+
+struct CaptureDensityEvent {
+    float density = 1.0f; // requested frame pixels per macOS point (1..2)
+    uint32_t reserved = 0;
 };
 
 struct AudioPcmHeader {

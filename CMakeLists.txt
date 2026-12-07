@@ -38,7 +38,7 @@ if(UNIX AND NOT APPLE)
         install(TARGETS LsmManagerApp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
     install(DIRECTORY src/lsm-manager/ DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/manager)
-    install(FILES packaging/linux/lsm.desktop packaging/linux/lsmd.service
+    install(FILES packaging/linux/lsm.desktop packaging/linux/lsm-mac-app.desktop packaging/linux/lsmd.service
             DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
     install(PROGRAMS packaging/linux/install-user.sh packaging/linux/agent-iso.sh packaging/linux/installer.sh packaging/linux/install-reims.sh packaging/linux/preserve-settings.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
     install(PROGRAMS src/lsm-guest/agent/lsm-session-policy.sh src/lsm-guest/agent/lsm-tcc-grant.sh src/lsm-guest/provision/lsm-offline-setup.sh src/lsm-guest/provision/lsm-offline-repair.sh src/lsm-guest/provision/lsm-stage-installer.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest)

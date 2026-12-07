@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <thread>
@@ -42,12 +43,30 @@ void GuestBridge::io_loop(){
    payload.resize(hdr.payload_size);if(hdr.payload_size&&!recv_exact(s,payload.data(),hdr.payload_size))break;
    frames_rx_++;auto type=static_cast<proto::MsgType>(hdr.type);
    if(type==proto::MsgType::WindowCreated||type==proto::MsgType::WindowUpdated){
-     if(payload.size()>=sizeof(proto::WindowDescriptor)){proto::WindowDescriptor d{};std::memcpy(&d,payload.data(),sizeof(d));size_t max_title=payload.size()-sizeof(d);size_t tlen=std::min<size_t>(d.title_len,max_title);compositor_.create_or_update_window(d,std::string(reinterpret_cast<const char*>(payload.data()+sizeof(d)),tlen));}
+     if(payload.size()>=sizeof(proto::WindowDescriptor)){proto::WindowDescriptor d{};std::memcpy(&d,payload.data(),sizeof(d));size_t max_title=payload.size()-sizeof(d);size_t tlen=std::min<size_t>(d.title_len,max_title);std::string full(reinterpret_cast<const char*>(payload.data()+sizeof(d)),tlen);
+       std::string title=full,identity;
+       auto nl=full.rfind('\n');
+       if(nl!=std::string::npos&&full.find('.',nl)!=std::string::npos){
+         title=full.substr(0,nl);identity=full.substr(nl+1);}
+       compositor_.create_or_update_window(d,title,identity);}
    }else if(type==proto::MsgType::WindowDestroyed){
      if(payload.size()>=sizeof(uint64_t)){uint64_t id=0;std::memcpy(&id,payload.data(),sizeof(id));compositor_.destroy_window(id);}
    }else if(type==proto::MsgType::WindowFrame){
      if(payload.size()>sizeof(proto::WindowFrameHeader)){proto::WindowFrameHeader fh{};std::memcpy(&fh,payload.data(),sizeof(fh));size_t avail=payload.size()-sizeof(fh);size_t need=static_cast<size_t>(fh.stride)*fh.height;
-       if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);}
+       if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);
+       else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){
+         // zlib-compressed BGRA (guest agent smooth-scroll path)
+         static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
+         using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
+         static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
+         if(uncompress_fn){
+           std::vector<uint8_t> raw(need);
+           unsigned long raw_len=need;
+           if(uncompress_fn(raw.data(),&raw_len,payload.data()+sizeof(fh),
+                            static_cast<unsigned long>(fh.iosurface_id))==0&&raw_len==need)
+             compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);
+         }
+       }}
    }else if(type==proto::MsgType::GuestStats){
      std::string msg(payload.begin(),payload.end());
      {auto vp=msg.find("agent_version=");if(vp!=std::string::npos){auto ve=msg.find(' ',vp);std::lock_guard<std::mutex> lk(version_mutex_);agent_version_=msg.substr(vp+14,ve==std::string::npos?std::string::npos:ve-vp-14);}}

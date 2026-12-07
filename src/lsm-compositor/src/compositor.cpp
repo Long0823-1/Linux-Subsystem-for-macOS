@@ -925,7 +925,7 @@ std::string RootlessCompositor::gpu_adapter_name() const {
     return impl_->adapter_name;
 }
 
-bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title) {
+bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title, const std::string&) {
     if (!impl_->running.load() || !impl_->control_hwnd) return false;
     auto* payload = new CreateUpdatePayload{desc, title};
     return PostMessageW(impl_->control_hwnd, WM_LSM_CREATE_OR_UPDATE, 0, reinterpret_cast<LPARAM>(payload)) != 0;
@@ -1097,6 +1097,12 @@ std::vector<WindowSummary> RootlessCompositor::list_windows() const {
         out.push_back(std::move(s));
     }
     return out;
+}
+
+
+std::vector<MonitorInfo> RootlessCompositor::monitors() const { return {}; }
+bool RootlessCompositor::inject_input_for_test(uint64_t, const std::string&, int, int, int) {
+    return false; // Linux verification path only
 }
 
 } // namespace lsm::compositor

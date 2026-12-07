@@ -139,6 +139,7 @@ QEMU is x86_64 only.
 | Vulkan loader + GPU ICD (e.g. Mesa RADV/ANV) | reims-vgpu GPU rendering |
 | `libX11.so.6` (runtime library) | rootless X11/Xwayland backend and X11 clipboard, loaded dynamically |
 | `libwayland-client.so.0` (runtime library) | native Wayland rootless backend (xdg-shell), loaded dynamically; only needed for the Wayland/Auto-in-Wayland backend |
+| `libXrandr.so.2` (runtime library) | per-monitor geometry/DPI detection in the X11 rootless backend, loaded dynamically; without it X11 falls back to the global Xft.dpi scale |
 | `sudo` (or `pkexec` in GUI installs) | only when the installer must install missing dependencies for you |
 
 #### Recommended / optional
@@ -153,6 +154,7 @@ QEMU is x86_64 only.
 | `7z`/`7zz` (7-Zip) | extracting app archives when `bsdtar` is absent |
 | systemd (user session) | optional `lsmd.service` autostart; LSM also runs without it |
 | `sha256sum` (coreutils) | agent-ISO manifest checksums |
+| `ydotool` (plus `/dev/uinput` access) or `kdotool` | only for unattended real-seat input verification on Wayland; normal use needs neither — LSM also exposes `POST /api/stream/input-test` which synthesizes input through the same compositor callback path |
 
 #### Fetched / built automatically (not pre-installed by you)
 
@@ -181,8 +183,8 @@ Arch Linux:
 ```sh
 sudo pacman -S --needed git curl gcc cmake ninja qt6-base qt6-webengine \
   tar openssh qemu-img mtools libarchive spice libslirp libcacard \
-  vulkan-icd-loader libx11 wayland
-# optional: pipewire wl-clipboard xclip zenity 7zip
+  vulkan-icd-loader libx11 libxrandr wayland
+# optional: pipewire wl-clipboard xclip zenity 7zip ydotool
 ```
 
 Debian / Ubuntu:
@@ -191,8 +193,8 @@ Debian / Ubuntu:
 sudo apt-get update
 sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev \
   libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools \
-  libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6 libwayland-client0
-# optional: pipewire-bin wl-clipboard xclip zenity 7zip
+  libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6 libxrandr2 libwayland-client0
+# optional: pipewire-bin wl-clipboard xclip zenity 7zip ydotool
 ```
 
 Fedora:
@@ -200,8 +202,8 @@ Fedora:
 ```sh
 sudo dnf install -y git curl gcc-c++ cmake ninja-build qt6-qtbase-devel \
   qt6-qtwebengine-devel tar openssh-clients qemu-img mtools bsdtar \
-  spice-server libslirp libcacard vulkan-loader libX11 libwayland-client
-# optional: pipewire-utils wl-clipboard xclip zenity 7zip
+  spice-server libslirp libcacard vulkan-loader libX11 libXrandr libwayland-client
+# optional: pipewire-utils wl-clipboard xclip zenity 7zip ydotool
 ```
 
 ## Build and install (Arch Linux, manual)
@@ -297,3 +299,13 @@ Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and
 and documentation are copyright mxhm11cr and WSM contributors;
 third-party components (QEMU, reims-vgpu, and others) retain their
 own licenses.
+
+## Support / 開発支援
+
+開発・保守活動をKo-fiで支援できます。
+
+[Ko-fiで支援する](https://ko-fi.com/long0823)
+
+You can support development and maintenance on Ko-fi.
+
+[Support on Ko-fi](https://ko-fi.com/long0823)

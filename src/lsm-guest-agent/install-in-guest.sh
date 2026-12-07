@@ -34,7 +34,7 @@ launchctl load -w "$HOME/Library/LaunchAgents/com.lsm.mount.plist" 2>/dev/null |
 echo "==> [2/3] Building lsm-guest-agent..."
 clang -O2 -Wall -fobjc-arc "$SCRIPT_DIR/lsm_guest_agent.m" \
     -o /tmp/lsm-guest-agent \
-    -framework Foundation -framework AppKit -framework CoreGraphics
+    -framework Foundation -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -lz
 
 sudo mkdir -p /usr/local/bin
 sudo mv /tmp/lsm-guest-agent /usr/local/bin/lsm-guest-agent

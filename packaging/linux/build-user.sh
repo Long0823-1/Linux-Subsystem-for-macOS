@@ -62,7 +62,7 @@ else
   $CXX $COMMON $LIB_SOURCES "$SRC_DIR/tests/lsm_linux_tests.cpp" -ldl -o "$BUILD_DIR/bin/lsm_linux_tests"
   cp "$BUILD_DIR/bin/lsm" "$BUILD_DIR/bin/lsmlaunch" "$BUILD_DIR/bin/lsmd" "$PREFIX/bin/"
   cp -R "$SRC_DIR/src/lsm-manager/." "$PREFIX/share/lsm/manager/"
-  cp "$SRC_DIR/packaging/linux/lsm.desktop" "$SRC_DIR/packaging/linux/lsmd.service" "$PREFIX/share/lsm/"
+  cp "$SRC_DIR/packaging/linux/lsm.desktop" "$SRC_DIR/packaging/linux/lsm-mac-app.desktop" "$SRC_DIR/packaging/linux/lsmd.service" "$PREFIX/share/lsm/"
   sed -n 's/.*kLsmVersion = "\([^"]*\)".*/\1/p' "$SRC_DIR/src/lsm-runtime/include/lsm/version.hpp" > "$PREFIX/share/lsm/VERSION"
   cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$SRC_DIR/packaging/linux/preserve-settings.sh" "$PREFIX/share/lsm/"
   chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh" "$PREFIX/share/lsm/preserve-settings.sh"
@@ -99,6 +99,9 @@ if [ "$MANAGER_OK" = 1 ]; then
 else
   echo "WARNING: Manager not installed; desktop entry not created/updated." >&2
 fi
+# Generic rootless-window identity (unknown bundle ID): taskbar icon
+# fallback matching the compositor's lsm-mac-app app_id/WM_CLASS.
+lsm_install_preserving_user_file "$PREFIX/share/lsm/lsm-mac-app.desktop" "$HOME/.local/share/applications/lsm-mac-app.desktop" Exec "$PREFIX/bin/LsmManager"
 lsm_install_preserving_user_file "$PREFIX/share/lsm/lsmd.service" "$HOME/.config/systemd/user/lsmd.service" ExecStart "$PREFIX/bin/lsmd"
 # LSM Manager shortcut on the Linux desktop (idempotent; respects the XDG
 # desktop directory and never overwrites a foreign file).

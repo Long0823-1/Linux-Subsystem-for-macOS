@@ -22,6 +22,17 @@ struct WindowSummary {
     bool visible = false;
     bool focused = false;
     uint64_t frames_presented = 0;
+    std::string monitor;      // host display the window is shown on
+    double host_scale = 1.0;  // that display's scale/DPI factor
+    double zoom = 1.0;        // host logical/X pixels per macOS point
+};
+
+struct MonitorInfo {
+    std::string name;
+    int32_t x = 0, y = 0, width = 0, height = 0; // host logical (Wayland) or X pixels
+    double scale = 1.0;
+    double dpi = 96.0;
+    bool primary = false;
 };
 
 struct InputCallbacks {
@@ -81,10 +92,21 @@ public:
     double host_scale() const;       // detected host monitor scale
     double effective_scale() const;  // manual value, or host scale in auto
     double guest_density() const;    // frame pixels per macOS point
+    std::vector<MonitorInfo> monitors() const; // detected host displays
+    // Synthesize one input event through the same callback path the
+    // Wayland/X11 seat handlers use (unattended verification; the guest
+    // sees a normal click/key/scroll/action). action: click, double-click,
+    // right-click, key, scroll, move-window, resize, close, focus.
+    // x/y are window-local macOS points; key is a macOS keycode for "key".
+    bool inject_input_for_test(uint64_t window_id, const std::string& action,
+                               int x, int y, int arg);
     void refresh_windows();          // re-apply size/scale to host windows
 
     // Guest -> Host window lifecycle & frame submission
-    bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title);
+    // identity: guest bundle ID (e.g. com.apple.finder) for taskbar
+    // icon/grouping via Wayland app_id / X11 WM_CLASS; empty = generic.
+    bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title,
+                                 const std::string& identity = "");
     bool destroy_window(uint64_t window_id);
     // Supports full-frame or partial dirty-rect upload + DXGI Present1 damage tracking
     bool present_bgra_frame(uint64_t window_id, uint32_t width, uint32_t height,

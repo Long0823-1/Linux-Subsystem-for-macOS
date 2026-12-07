@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=macOS App
+Comment=macOS app window via Linux Subsystem for macOS
+Exec=LsmManager
+Icon=lsm
+Terminal=false
+Categories=Utility;
+StartupWMClass=lsm-mac-app
+NoDisplay=true

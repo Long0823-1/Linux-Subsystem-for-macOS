@@ -14,6 +14,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <fstream>
+#include <sstream>
 #include <vector>
 // Minimal dynamically-loaded Xlib surface. This keeps the Arch build free of X11
 // development headers while using the real Xwayland/X11 server at runtime.
@@ -45,6 +47,7 @@ struct XApi{
  int (*destroy_window)(Display*,Window)=nullptr; int (*store_name)(Display*,Window,const char*)=nullptr;
  int (*move_resize_window)(Display*,Window,int,int,unsigned,unsigned)=nullptr;
  int (*move_window)(Display*,Window,int,int)=nullptr;
+ int (*raise_window)(Display*,Window)=nullptr;
  GC (*create_gc)(Display*,Window,unsigned long,void*)=nullptr; int (*free_gc)(Display*,GC)=nullptr;
  XImage* (*create_image)(Display*,Visual*,unsigned,int,int,char*,unsigned,unsigned,int,int)=nullptr;
  int (*put_image)(Display*,Window,GC,XImage*,int,int,int,int,unsigned,unsigned)=nullptr;
@@ -53,6 +56,8 @@ struct XApi{
  int (*set_wm_protocols)(Display*,Window,Atom*,int)=nullptr; KeySym (*lookup_keysym)(XKeyEvent*,int)=nullptr;
  int (*connection_number)(Display*)=nullptr;
  int (*change_property)(Display*,Window,Atom,Atom,int,int,const unsigned char*,int)=nullptr;
+ int (*get_window_property)(Display*,Window,Atom,long,long,int,Atom,Atom*,int*,unsigned long*,unsigned long*,unsigned char**)=nullptr;
+ int (*free_mem)(void*)=nullptr;
  char* (*get_default)(Display*,const char*,const char*)=nullptr;
  template<typename T> bool sym(T& fn,const char* n){fn=reinterpret_cast<T>(dlsym(lib,n));return fn!=nullptr;}
  bool load(std::string& err){
@@ -65,8 +70,21 @@ struct XApi{
      &&sym(destroy_image,"XDestroyImage")&&sym(flush,"XFlush")&&sym(pending,"XPending")&&sym(next_event,"XNextEvent")
      &&sym(intern_atom,"XInternAtom")&&sym(set_wm_protocols,"XSetWMProtocols")&&sym(lookup_keysym,"XLookupKeysym")
      &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
+   sym(get_window_property,"XGetWindowProperty");sym(free_mem,"XFree");sym(raise_window,"XRaiseWindow");
    sym(get_default,"XGetDefault");  // optional: Xft.dpi scale detection
    if(!ok)err="libX11 missing required symbols"; return ok;
+ }
+};
+struct XRRMonitorInfo{Atom name;int primary,automatic,noutput,x,y,width,height,mwidth,mheight;Window* outputs;};
+struct XRandRApi{
+ void* lib=nullptr;
+ XRRMonitorInfo* (*get_monitors)(Display*,Window,int,int*)=nullptr;
+ void (*free_monitors)(XRRMonitorInfo*)=nullptr;
+ bool load(){
+   lib=dlopen("libXrandr.so.2",RTLD_NOW|RTLD_LOCAL); if(!lib)return false;
+   get_monitors=reinterpret_cast<decltype(get_monitors)>(dlsym(lib,"XRRGetMonitors"));
+   free_monitors=reinterpret_cast<decltype(free_monitors)>(dlsym(lib,"XRRFreeMonitors"));
+   return get_monitors&&free_monitors;
  }
 };
 uint32_t keysym_to_vk(KeySym ks){
@@ -77,7 +95,10 @@ uint32_t keysym_to_vk(KeySym ks){
   case 0xff0d:return 0x0d;case 0xff09:return 0x09;case 0x0020:return 0x20;case 0xff08:return 0x08;case 0xff1b:return 0x1b;
   case 0xffeb:case 0xffec:return 0x5b;case 0xffe1:return 0xa0;case 0xffe2:return 0xa1;case 0xffe9:case 0xffea:return 0xa4;
   case 0xffe3:return 0xa2;case 0xffe4:return 0xa3;case 0xff51:return 0x25;case 0xff53:return 0x27;case 0xff54:return 0x28;case 0xff52:return 0x26;
-  case 0xffff:return 0x2e;default:return 0;
+  case 0xffff:return 0x2e;
+  case 0xff2a:case 0xff22:case 0xff30:return 0xf0; // zenkaku-hankaku/muhenkan/eisu
+  case 0xff23:case 0xff27:case 0xff31:return 0xf1; // henkan/hiragana-katakana/kana
+  default:return 0;
  }
 }
 uint32_t mods(unsigned state){uint32_t m=0;if(state&1)m|=1;if(state&4)m|=2;if(state&8)m|=4;if(state&64)m|=8;return m;}
@@ -152,9 +173,14 @@ struct XdgInterfaces{
  WlInterface frac{"wp_fractional_scale_v1",1,1,nullptr,1,nullptr};
  WlInterface viewporter{"wp_viewporter",1,2,nullptr,0,nullptr};
  WlInterface viewport{"wp_viewport",1,3,nullptr,0,nullptr};
+ WlInterface xdg_output_mgr{"zxdg_output_manager_v1",3,2,nullptr,0,nullptr};
+ WlInterface xdg_output{"zxdg_output_v1",3,1,nullptr,5,nullptr};
  WlMessage frac_mgr_methods[2]; WlMessage frac_methods[1]; WlMessage frac_events[1];
  WlMessage viewporter_methods[2]; WlMessage viewport_methods[3];
+ WlMessage xdg_output_mgr_methods[2]; WlMessage xdg_output_methods[1];
+ WlMessage xdg_output_events[5];
  const WlInterface* t_frac[4]; const WlInterface* t_viewport[4];
+ const WlInterface* t_xdg_output[4];
  WlMessage wm_base_methods[4]; WlMessage wm_base_events[1];
  WlMessage surface_methods[5]; WlMessage surface_events[1];
  WlMessage toplevel_methods[14]; WlMessage toplevel_events[2];
@@ -185,6 +211,18 @@ struct XdgInterfaces{
    viewport_methods[1]={"set_source","ffff",wl_no_types};
    viewport_methods[2]={"set_destination","ii",wl_no_types};
    viewport.methods=viewport_methods;
+   t_xdg_output[0]=&xdg_output;t_xdg_output[1]=t_xdg_output[2]=t_xdg_output[3]=nullptr;
+   xdg_output_mgr_methods[0]={"destroy","",wl_no_types};
+   xdg_output_mgr_methods[1]={"get_xdg_output","no",t_xdg_output};
+   xdg_output_mgr.methods=xdg_output_mgr_methods;
+   xdg_output_methods[0]={"destroy","",wl_no_types};
+   xdg_output.methods=xdg_output_methods;
+   xdg_output_events[0]={"logical_position","ii",wl_no_types};
+   xdg_output_events[1]={"logical_size","ii",wl_no_types};
+   xdg_output_events[2]={"done","",wl_no_types};
+   xdg_output_events[3]={"name","s",wl_no_types};
+   xdg_output_events[4]={"description","s",wl_no_types};
+   xdg_output.events=xdg_output_events;
    surface_methods[0]={"destroy","",wl_no_types};
    surface_methods[1]={"get_toplevel","n",t_toplevel};
    surface_methods[2]={"get_popup","noo",t_surface};
@@ -235,6 +273,9 @@ uint32_t evdev_to_vk(uint32_t code){
   case 12:return 0xbd;case 13:return 0xbb;case 26:return 0xdb;case 27:return 0xdd;
   case 39:return 0xba;case 40:return 0xde;case 41:return 0xc0;case 43:return 0xdc;
   case 51:return 0xbc;case 52:return 0xbe;case 53:return 0xbf;
+  // Japanese keyboard: hankaku/zenkaku, henkan, muhenkan, katakana,
+  // hiragana -> guest IME toggle keys (eisu/kana) via private VKs.
+  case 92:case 90:case 91:return 0xf1;case 94:return 0xf0;
   default:return 0;
  }
 }
@@ -251,9 +292,60 @@ uint32_t vk_to_mac_keycode(uint32_t vk) noexcept {
   case 0x0d:return 0x24;case 0x09:return 0x30;case 0x20:return 0x31;case 0x08:return 0x33;case 0x1b:return 0x35;
   case 0x5b:return 0x37;case 0x10:case 0xa0:return 0x38;case 0x12:case 0xa4:return 0x3A;case 0x11:case 0xa2:return 0x3B;
   case 0x25:return 0x7B;case 0x27:return 0x7C;case 0x28:return 0x7D;case 0x26:return 0x7E;case 0x2e:return 0x75;
+  case 0xf0:return 0x66;case 0xf1:return 0x68; // eisu / kana (guest IME)
   default:return 0xFF;
  }
 }
+
+namespace {
+std::string slug_id(std::string v){
+ for(char&c:v)if(!(std::isalnum((unsigned char)c)||c=='.'||c=='-'||c=='_'))c='-';
+ return v;
+}
+std::string app_id_for(const std::string& identity){
+ return identity.empty()?"lsm-mac-app":"lsm-"+slug_id(identity);
+}
+// Icon path from the app's desktop entry (apps-sync writes Icon= there);
+// fall back to the generic LSM icon next to the Manager assets.
+std::string icon_path_for(const std::string& app_id){
+ const char* home=std::getenv("HOME");if(!home)return "";
+ std::string desktop=std::string(home)+"/.local/share/applications/"+app_id+".desktop";
+ std::ifstream f(desktop);std::string line;
+ while(std::getline(f,line))
+   if(line.rfind("Icon=",0)==0)return line.substr(5);
+ std::string generic=std::string(home)+"/.local/share/lsm/manager/lsm.png";
+ std::ifstream g(generic);return g?generic:"";
+}
+// Decode a PNG to _NET_WM_ICON cardinals (w,h,ARGB...) via libpng's
+// simplified API, loaded dynamically like libX11/libwayland.
+std::vector<unsigned long> png_to_net_wm_icon(const std::string& path){
+ std::vector<unsigned long> out;
+ if(path.empty())return out;
+ void* lib=dlopen("libpng16.so.16",RTLD_NOW|RTLD_LOCAL);
+ if(!lib)lib=dlopen("libpng.so",RTLD_NOW|RTLD_LOCAL);
+ if(!lib)return out;
+ struct PngImage{void* opaque;uint32_t version,width,height,format,flags,colormap_entries;
+   uint32_t warning_or_error;char message[64];};
+ auto begin=reinterpret_cast<int(*)(PngImage*,const char*)>(dlsym(lib,"png_image_begin_read_from_file"));
+ auto finish=reinterpret_cast<int(*)(PngImage*,void*,void*,int32_t,void*)>(dlsym(lib,"png_image_finish_read"));
+ auto free_img=reinterpret_cast<void(*)(PngImage*)>(dlsym(lib,"png_image_free"));
+ if(!begin||!finish||!free_img)return out;
+ PngImage img{};img.version=1; // PNG_IMAGE_VERSION
+ if(!begin(&img,path.c_str()))return out;
+ img.format=0x03; // PNG_FORMAT_BGRA
+ std::vector<uint8_t> pixels(static_cast<size_t>(img.width)*img.height*4);
+ if(!finish(&img,nullptr,pixels.data(),static_cast<int32_t>(img.width*4),nullptr)){
+   free_img(&img);return out;
+ }
+ out.push_back(img.width);out.push_back(img.height);
+ for(size_t i=0;i<pixels.size();i+=4){
+   uint32_t b=pixels[i],g=pixels[i+1],r=pixels[i+2],a=pixels[i+3];
+   out.push_back((static_cast<unsigned long>(a)<<24)|(r<<16)|(g<<8)|b);
+ }
+ free_img(&img);
+ return out;
+}
+} // namespace
 struct RootlessCompositor::Impl{
  struct Entry{
    proto::WindowDescriptor desc{}; std::string title; Window win=0; GC gc=nullptr;
@@ -264,9 +356,24 @@ struct RootlessCompositor::Impl{
    WlProxy *wl_surface=nullptr,*xdg_surface=nullptr,*xdg_toplevel=nullptr;
    WlProxy *wl_fractional=nullptr,*wl_viewport=nullptr;
    double host_scale=0,zoom=1;
-   bool wl_configured=false,wl_activated=false;
+   bool wl_configured=false,wl_activated=false,frac_received=false;
+   std::string monitor;
+   std::string identity; // guest bundle ID
+   std::string app_id;   // lsm-<bundle> matching the desktop entry
+   std::vector<WlProxy*> wl_outputs; // outputs this surface is on (enter/leave)
+   // Double-click tracking + coalesced mouse-move (latest only, flushed
+   // at ~125 Hz and before any button/key/scroll so clicks never queue
+   // behind a move flood in the guest).
+   std::chrono::steady_clock::time_point last_press{};int last_press_x=0,last_press_y=0;
+   uint32_t last_press_button=99;
+   bool move_pending=false;proto::InputMouseMoveEvent pending_move{};
+   std::chrono::steady_clock::time_point move_flushed{};
  };
- InputCallbacks cb; XApi x; Display* dpy=nullptr; int screen=0; Atom wm_delete=0,wm_protocols=0;
+ InputCallbacks cb; XApi x; XRandRApi xrr; Display* dpy=nullptr; int screen=0; Atom wm_delete=0,wm_protocols=0;
+ std::vector<MonitorInfo> monitor_list;
+ double global_x_scale=1.0; bool x_is_xwayland=false;
+ std::chrono::steady_clock::time_point x_poll_at{};
+ unsigned int x_held_keycode=0;
  std::atomic<bool> running{false}; std::thread pump; mutable std::recursive_mutex mu;
  std::unordered_map<uint64_t,Entry> wins; std::unordered_map<Window,uint64_t> by_win;
  std::atomic<float> scale{1.0f},density{1.0f};
@@ -311,19 +418,113 @@ struct RootlessCompositor::Impl{
  // HiDPI capture). Manual: window sized as if the monitor had that scale.
  double entry_zoom(Entry& e){
    double host=entry_host_scale(e),manual=manual_scale();
-   e.zoom=manual>0?manual/host:1.0;
+   if(use_wayland()){
+     // Logical pixels per point: auto keeps the point size and the
+     // compositor scales to the monitor; manual sizes as if that scale.
+     e.zoom=manual>0?manual/host:1.0;
+   }else if(x_is_xwayland){
+     // Xwayland uses one global X-coordinate scale (Xft.dpi/96) for every
+     // monitor: X pixels per point = desired scale / monitor scale *
+     // global scale, so the logical size stays in points on any display.
+     double g=global_x_scale>0?global_x_scale:host;
+     e.zoom=(manual>0?manual:host)/host*g;
+   }else{
+     e.zoom=manual>0?manual:host;
+   }
    return e.zoom;
+ }
+ void flush_move_locked(Entry& e){
+   if(e.move_pending&&cb.on_mouse_move){cb.on_mouse_move(e.pending_move);}
+   e.move_pending=false;e.move_flushed=std::chrono::steady_clock::now();
+ }
+ void queue_move_locked(Entry& e,const proto::InputMouseMoveEvent& me){
+   e.pending_move=me;e.move_pending=true;
+   if(std::chrono::steady_clock::now()-e.move_flushed>=std::chrono::milliseconds(8))
+     flush_move_locked(e);
+ }
+ uint16_t click_count_locked(Entry& e,uint32_t button,int lx,int ly){
+   auto now=std::chrono::steady_clock::now();
+   bool dbl=e.last_press_button==button&&
+     now-e.last_press<std::chrono::milliseconds(400)&&
+     std::abs(lx-e.last_press_x)<6&&std::abs(ly-e.last_press_y)<6;
+   e.last_press=now;e.last_press_x=lx;e.last_press_y=ly;e.last_press_button=button;
+   return dbl?2:1;
+ }
+ void note_detected_scale_locked(){
+   // Detected scale follows the focused window's monitor, else the
+   // first window, else the primary monitor.
+   double v=0;
+   for(auto&kv:wins)if(kv.second.desc.focused){v=entry_host_scale(kv.second);break;}
+   if(v<=0)for(auto&kv:wins){v=entry_host_scale(kv.second);break;}
+   if(v<=0)for(auto&m:monitor_list)if(m.primary){v=m.scale;break;}
+   if(v<=0&&!monitor_list.empty())v=monitor_list[0].scale;
+   if(v>0)detected_host_scale=v;
  }
  WlApi wl; std::unique_ptr<XdgInterfaces> xdg;
  WlDisplay* wl_dpy=nullptr;
  WlProxy *wl_registry=nullptr,*wl_compositor=nullptr,*wl_shm=nullptr,
    *wl_seat=nullptr,*xdg_wm=nullptr,*wl_pointer=nullptr,*wl_keyboard=nullptr;
- WlProxy *wl_frac_mgr=nullptr,*wl_viewporter=nullptr;
- std::unordered_map<WlProxy*,double> wl_output_scales;
+ WlProxy *wl_frac_mgr=nullptr,*wl_viewporter=nullptr,*wl_xdg_output_mgr=nullptr;
+ struct WlOutputInfo{MonitorInfo mon;int mode_w=0,mode_h=0;int int_scale=1;
+   uint32_t registry_name=0;WlProxy* xdg_output=nullptr;};
+ std::unordered_map<WlProxy*,WlOutputInfo> wl_outputs_info;
+ std::unordered_map<WlProxy*,WlProxy*> wl_xdg_to_output;
+ void rebuild_monitor_list_locked(){
+   monitor_list.clear();
+   for(auto&kv:wl_outputs_info){
+     MonitorInfo m=kv.second.mon;
+     if(m.width<=0&&kv.second.mode_w>0){m.width=kv.second.mode_w;m.height=kv.second.mode_h;}
+     if(kv.second.mode_w>0&&m.width>0)
+       m.scale=std::clamp(static_cast<double>(kv.second.mode_w)/m.width,0.5,4.0);
+     else if(kv.second.int_scale>0)m.scale=kv.second.int_scale;
+     m.dpi=96.0*m.scale;
+     if(m.name.empty())m.name="display";
+     monitor_list.push_back(m);
+   }
+   std::sort(monitor_list.begin(),monitor_list.end(),
+     [](const MonitorInfo&a,const MonitorInfo&b){return a.x<b.x||(a.x==b.x&&a.y<b.y);});
+   if(!monitor_list.empty())monitor_list[0].primary=true;
+   note_detected_scale_locked();
+ }
+ double wl_output_scale_of(WlProxy* out){
+   auto it=wl_outputs_info.find(out);if(it==wl_outputs_info.end())return 0;
+   auto&i=it->second;
+   if(i.mode_w>0&&i.mon.width>0)
+     return std::clamp(static_cast<double>(i.mode_w)/i.mon.width,0.5,4.0);
+   return i.int_scale>0?i.int_scale:1.0;
+ }
+ void wl_apply_entry_output_locked(Entry& e){
+   // Wayland gives no global window position: a surface spanning two
+   // displays gets enter for both. Fractional preferred_scale is the
+   // compositor's own majority-display decision, so once received it
+   // wins over enter order; the monitor name is the entered output
+   // whose scale matches it. Before that, last-entered output rules.
+   if(e.frac_received){
+     double best=1e9;
+     for(WlProxy* out:e.wl_outputs){
+       auto oi=wl_outputs_info.find(out);
+       if(oi==wl_outputs_info.end())continue;
+       double d=std::abs(wl_output_scale_of(out)-e.host_scale);
+       if(d<best){best=d;e.monitor=oi->second.mon.name;}
+     }
+   }else{
+     for(auto it=e.wl_outputs.rbegin();it!=e.wl_outputs.rend();++it){
+       auto oi=wl_outputs_info.find(*it);
+       if(oi==wl_outputs_info.end())continue;
+       double sc=wl_output_scale_of(*it);
+       if(sc>0)e.host_scale=sc;
+       e.monitor=oi->second.mon.name;
+       break;
+     }
+   }
+   entry_zoom(e);note_detected_scale_locked();
+ }
  std::unordered_map<WlProxy*,uint64_t> by_fractional;
  uint32_t wl_compositor_version=0,wl_seat_version=0,wl_wm_version=0;
  uint32_t wl_last_serial=0,wl_mods=0;
  uint64_t wl_pointer_window=0,wl_keyboard_window=0;
+ int32_t wl_repeat_rate=0,wl_repeat_delay=0; // keys/sec, ms (repeat_info)
+ uint32_t wl_held_key=0;std::chrono::steady_clock::time_point wl_held_since{},wl_repeat_at{};
  double wl_pointer_x=0,wl_pointer_y=0;
  std::unordered_map<WlProxy*,uint64_t> by_surface,by_xdg_surface,by_toplevel;
  struct WlBufferInfo{void* map=nullptr;size_t size=0;};
@@ -350,15 +551,22 @@ struct RootlessCompositor::Impl{
        reinterpret_cast<void(*)(void)>(&Impl::wl_seat_name)};
      self->wl.proxy_add_listener(self->wl_seat,seat_listener,self);
    }else if(in=="wl_output"&&self->wl.output_i){
-     WlProxy* out=bind(self->wl.output_i,std::min<uint32_t>(version,2));
-     self->wl_output_scales[out]=1.0;
+     WlProxy* out=bind(self->wl.output_i,std::min<uint32_t>(version,4));
+     auto& info=self->wl_outputs_info[out];info.registry_name=name;
+     // wl_output event order: geometry, mode, done, scale, name, description.
      static void (*out_listener[])(void)={
        reinterpret_cast<void(*)(void)>(&Impl::wl_output_geometry),
        reinterpret_cast<void(*)(void)>(&Impl::wl_output_mode),
+       reinterpret_cast<void(*)(void)>(&Impl::wl_output_done),
        reinterpret_cast<void(*)(void)>(&Impl::wl_output_scale),
        reinterpret_cast<void(*)(void)>(&Impl::wl_output_name),
        reinterpret_cast<void(*)(void)>(&Impl::wl_output_name)};
      self->wl.proxy_add_listener(out,out_listener,self);
+     if(self->wl_xdg_output_mgr)self->wl_attach_xdg_output(out);
+   }else if(in=="zxdg_output_manager_v1"&&!self->wl_xdg_output_mgr){
+     self->wl_xdg_output_mgr=bind(&self->xdg->xdg_output_mgr,std::min<uint32_t>(version,3));
+     for(auto&kv:self->wl_outputs_info)
+       if(!kv.second.xdg_output)self->wl_attach_xdg_output(kv.first);
    }else if(in=="wp_fractional_scale_manager_v1"&&!self->wl_frac_mgr){
      self->wl_frac_mgr=bind(&self->xdg->frac_mgr,1);
    }else if(in=="wp_viewporter"&&!self->wl_viewporter){
@@ -371,16 +579,73 @@ struct RootlessCompositor::Impl{
      self->wl.proxy_add_listener(self->xdg_wm,wm_listener,self);
    }
  }
- static void wl_registry_remove(void*,WlProxy*,uint32_t){}
- static void wl_output_geometry(void*,WlProxy*,int32_t,int32_t,int32_t,int32_t,int32_t,const char*,const char*,int32_t){}
- static void wl_output_mode(void*,WlProxy*,uint32_t,int32_t,int32_t,int32_t){}
- static void wl_output_name(void*,WlProxy*,const char*){}
+ void wl_attach_xdg_output(WlProxy* out){
+   if(!wl_xdg_output_mgr)return;
+   WlProxy* xo=wl.proxy_marshal_flags(wl_xdg_output_mgr,1,&xdg->xdg_output,3,0,nullptr,out);
+   if(!xo)return;
+   wl_outputs_info[out].xdg_output=xo;wl_xdg_to_output[xo]=out;
+   static void (*listener[])(void)={
+     reinterpret_cast<void(*)(void)>(&Impl::wl_xdg_output_position),
+     reinterpret_cast<void(*)(void)>(&Impl::wl_xdg_output_size),
+     reinterpret_cast<void(*)(void)>(&Impl::wl_xdg_output_done),
+     reinterpret_cast<void(*)(void)>(&Impl::wl_xdg_output_name),
+     reinterpret_cast<void(*)(void)>(&Impl::wl_xdg_output_name)};
+   wl.proxy_add_listener(xo,listener,this);
+ }
+ static void wl_registry_remove(void* data,WlProxy*,uint32_t name){
+   auto* self=static_cast<Impl*>(data);
+   for(auto it=self->wl_outputs_info.begin();it!=self->wl_outputs_info.end();++it){
+     if(it->second.registry_name!=name)continue;
+     WlProxy* out=it->first;
+     if(it->second.xdg_output)self->wl_xdg_to_output.erase(it->second.xdg_output);
+     self->wl_outputs_info.erase(it);
+     for(auto&kv:self->wins){
+       auto&v=kv.second.wl_outputs;
+       v.erase(std::remove(v.begin(),v.end(),out),v.end());
+       self->wl_apply_entry_output_locked(kv.second);
+     }
+     self->rebuild_monitor_list_locked();
+     break;
+   }
+ }
+ static void wl_output_geometry(void* data,WlProxy* out,int32_t x,int32_t y,int32_t,int32_t,int32_t,const char*,const char*,int32_t){
+   auto* self=static_cast<Impl*>(data);auto&i=self->wl_outputs_info[out];
+   if(i.mon.width<=0){i.mon.x=x;i.mon.y=y;}
+ }
+ static void wl_output_mode(void* data,WlProxy* out,uint32_t flags,int32_t w,int32_t h,int32_t){
+   auto* self=static_cast<Impl*>(data);auto&i=self->wl_outputs_info[out];
+   if(flags&1){i.mode_w=w;i.mode_h=h;} // current mode = physical pixels
+ }
+ static void wl_output_done(void* data,WlProxy*,...){
+   auto* self=static_cast<Impl*>(data);self->rebuild_monitor_list_locked();
+ }
+ static void wl_output_name(void* data,WlProxy* out,const char* name){
+   auto* self=static_cast<Impl*>(data);
+   if(name&&*name&&self->wl_outputs_info[out].mon.name.empty())
+     self->wl_outputs_info[out].mon.name=name;
+ }
  static void wl_output_scale(void* data,WlProxy* out,int32_t scale){
    auto* self=static_cast<Impl*>(data);
-   if(scale>0){self->wl_output_scales[out]=scale;
-     // Until a window reports its own output/fractional scale, the first
-     // output's scale is the detected host scale.
-     if(self->detected_host_scale.load()==1.0)self->detected_host_scale=scale;}
+   if(scale>0)self->wl_outputs_info[out].int_scale=scale;
+ }
+ static void wl_xdg_output_position(void* data,WlProxy* xo,int32_t x,int32_t y){
+   auto* self=static_cast<Impl*>(data);auto it=self->wl_xdg_to_output.find(xo);
+   if(it==self->wl_xdg_to_output.end())return;
+   auto&m=self->wl_outputs_info[it->second].mon;m.x=x;m.y=y;
+ }
+ static void wl_xdg_output_size(void* data,WlProxy* xo,int32_t w,int32_t h){
+   auto* self=static_cast<Impl*>(data);auto it=self->wl_xdg_to_output.find(xo);
+   if(it==self->wl_xdg_to_output.end())return;
+   auto&m=self->wl_outputs_info[it->second].mon;m.width=w;m.height=h;
+ }
+ static void wl_xdg_output_done(void* data,WlProxy*,...){
+   auto* self=static_cast<Impl*>(data);self->rebuild_monitor_list_locked();
+   for(auto&kv:self->wins)self->wl_apply_entry_output_locked(kv.second);
+ }
+ static void wl_xdg_output_name(void* data,WlProxy* xo,const char* name){
+   auto* self=static_cast<Impl*>(data);auto it=self->wl_xdg_to_output.find(xo);
+   if(it==self->wl_xdg_to_output.end()||!name||!*name)return;
+   self->wl_outputs_info[it->second].mon.name=name;
  }
  static void wl_fractional_preferred(void* data,WlProxy* frac,uint32_t scale120){
    auto* self=static_cast<Impl*>(data);
@@ -388,8 +653,10 @@ struct RootlessCompositor::Impl{
    auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
    double host=scale120/120.0;
    if(host<=0)return;
-   wi->second.host_scale=host;self->detected_host_scale=host;
-   self->entry_zoom(wi->second);
+   wi->second.host_scale=host;wi->second.frac_received=true;
+   self->wl_apply_entry_output_locked(wi->second);
+   wi->second.host_scale=host; // fractional value is authoritative
+   self->entry_zoom(wi->second);self->note_detected_scale_locked();
    int w=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.width*wi->second.zoom)));
    int h=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.height*wi->second.zoom)));
    if(wi->second.xdg_surface)
@@ -400,13 +667,27 @@ struct RootlessCompositor::Impl{
    auto* self=static_cast<Impl*>(data);
    auto it=self->by_surface.find(surface);if(it==self->by_surface.end())return;
    auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
-   auto oi=self->wl_output_scales.find(out);
-   if(oi!=self->wl_output_scales.end()&&wi->second.host_scale==0){
-     wi->second.host_scale=oi->second;self->detected_host_scale=oi->second;
-     self->entry_zoom(wi->second);
+   auto&v=wi->second.wl_outputs;
+   v.erase(std::remove(v.begin(),v.end(),out),v.end());v.push_back(out);
+   if(!wi->second.frac_received){
+     double sc=self->wl_output_scale_of(out);
+     if(sc>0)wi->second.host_scale=sc;
    }
+   self->wl_apply_entry_output_locked(wi->second);
+   self->wl_present_locked(wi->second);
  }
- static void wl_surface_leave(void*,WlProxy*,WlProxy*){}
+ static void wl_surface_leave(void* data,WlProxy* surface,WlProxy* out){
+   auto* self=static_cast<Impl*>(data);
+   auto it=self->by_surface.find(surface);if(it==self->by_surface.end())return;
+   auto wi=self->wins.find(it->second);if(wi==self->wins.end())return;
+   auto&v=wi->second.wl_outputs;
+   v.erase(std::remove(v.begin(),v.end(),out),v.end());
+   if(!v.empty()&&!wi->second.frac_received){
+     double sc=self->wl_output_scale_of(v.back());
+     if(sc>0)wi->second.host_scale=sc;
+   }
+   self->wl_apply_entry_output_locked(wi->second);
+ }
  static void wl_wm_ping(void* data,WlProxy* wm,uint32_t serial){
    auto* self=static_cast<Impl*>(data);
    self->wl.proxy_marshal_flags(wm,3,nullptr,self->wl_wm_version,0,serial);
@@ -438,7 +719,7 @@ struct RootlessCompositor::Impl{
        reinterpret_cast<void(*)(void)>(&Impl::wl_keyboard_leave),
        reinterpret_cast<void(*)(void)>(&Impl::wl_keyboard_key),
        reinterpret_cast<void(*)(void)>(&Impl::wl_keyboard_modifiers),
-       reinterpret_cast<void(*)(void)>(&Impl::wl_noop_ii)};
+       reinterpret_cast<void(*)(void)>(&Impl::wl_keyboard_repeat_info)};
      self->wl.proxy_add_listener(self->wl_keyboard,listener,self);
    }
  }
@@ -470,7 +751,9 @@ struct RootlessCompositor::Impl{
    double zoom=wi==self->wins.end()?1.0:self->entry_zoom(wi->second);
    me.x=ox+static_cast<int>(self->wl_pointer_x/zoom);
    me.y=oy+static_cast<int>(self->wl_pointer_y/zoom);
-   me.modifiers=self->wl_mods;self->cb.on_mouse_move(me);
+   me.modifiers=self->wl_mods;
+   if(wi!=self->wins.end())self->queue_move_locked(wi->second,me);
+   else self->cb.on_mouse_move(me);
  }
  static void wl_pointer_button(void* data,WlProxy*,uint32_t serial,uint32_t,
                                uint32_t button,uint32_t state){
@@ -481,7 +764,7 @@ struct RootlessCompositor::Impl{
    int lx=static_cast<int>(self->wl_pointer_x),ly=static_cast<int>(self->wl_pointer_y);
    int w=e.client_w>0?e.client_w:e.desc.bounds.width;
    int h=e.client_h>0?e.client_h:e.desc.bounds.height;
-   if(state==1&&button==0x110&&e.xdg_toplevel&&self->wl_seat){
+   if(state==1&&button==0x110&&e.xdg_toplevel&&self->wl_seat&&!(e.desc.style_flags&0x20)){
      // Host move/resize through xdg-shell: title-bar drag (past the macOS
      // traffic lights) moves; a 6px border resizes. Other presses go to
      // the guest as normal input.
@@ -500,11 +783,14 @@ struct RootlessCompositor::Impl{
      }
    }
    if(!self->cb.on_mouse_button)return;
+   self->flush_move_locked(e);
    proto::InputMouseButtonEvent be{};be.window_id=id;
    double zoom=self->entry_zoom(e);
    be.x=e.desc.bounds.x+static_cast<int>(lx/zoom);be.y=e.desc.bounds.y+static_cast<int>(ly/zoom);
    be.button=button==0x110?0:(button==0x111?1:(button==0x112?2:0));
-   be.pressed=state==1;be.modifiers=self->wl_mods;self->cb.on_mouse_button(be);
+   be.pressed=state==1;be.modifiers=self->wl_mods;
+   if(be.pressed)be.clicks=self->click_count_locked(e,be.button,lx,ly);
+   self->cb.on_mouse_button(be);
  }
  static void wl_pointer_axis(void* data,WlProxy*,uint32_t,uint32_t axis,int32_t value){
    auto* self=static_cast<Impl*>(data);
@@ -519,7 +805,9 @@ struct RootlessCompositor::Impl{
    double delta=-(value/256.0)/10.0;
    if(axis==0)se.delta_y=static_cast<float>(delta);
    else se.delta_x=static_cast<float>(delta);
-   se.modifiers=self->wl_mods;self->cb.on_scroll(se);
+   se.modifiers=self->wl_mods;
+   if(wi!=self->wins.end())self->flush_move_locked(wi->second);
+   self->cb.on_scroll(se);
  }
  static void wl_keyboard_enter(void* data,WlProxy*,uint32_t serial,WlProxy* surface,WlArray*){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
@@ -535,15 +823,27 @@ struct RootlessCompositor::Impl{
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
    if(self->wl_keyboard_window&&self->cb.on_focus_lost)
      self->cb.on_focus_lost(self->wl_keyboard_window);
-   self->wl_keyboard_window=0;
+   self->wl_keyboard_window=0;self->wl_held_key=0;
  }
  static void wl_keyboard_key(void* data,WlProxy*,uint32_t serial,uint32_t,
                              uint32_t key,uint32_t state){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
    if(!self->wl_keyboard_window||!self->cb.on_key)return;
+   auto wi=self->wins.find(self->wl_keyboard_window);
+   if(wi!=self->wins.end())self->flush_move_locked(wi->second);
    proto::InputKeyEvent ke{};ke.window_id=self->wl_keyboard_window;
    ke.vk_code=evdev_to_vk(key);ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
-   ke.modifiers=self->wl_mods;ke.pressed=state==1;self->cb.on_key(ke);
+   ke.modifiers=self->wl_mods;ke.pressed=state==1;
+   if(ke.pressed){self->wl_held_key=key;
+     self->wl_held_since=std::chrono::steady_clock::now();
+     self->wl_repeat_at=self->wl_held_since+
+       std::chrono::milliseconds(self->wl_repeat_delay>0?self->wl_repeat_delay:500);}
+   else if(self->wl_held_key==key)self->wl_held_key=0;
+   self->cb.on_key(ke);
+ }
+ static void wl_keyboard_repeat_info(void* data,WlProxy*,int32_t rate,int32_t delay){
+   auto* self=static_cast<Impl*>(data);
+   self->wl_repeat_rate=rate;self->wl_repeat_delay=delay;
  }
  static void wl_keyboard_modifiers(void* data,WlProxy*,uint32_t serial,
                                    uint32_t depressed,uint32_t,uint32_t,uint32_t){
@@ -637,6 +937,7 @@ struct RootlessCompositor::Impl{
    for(auto&kv:wins){
      kv.second.xdg_toplevel=nullptr;kv.second.xdg_surface=nullptr;
      kv.second.wl_fractional=nullptr;kv.second.wl_viewport=nullptr;
+     kv.second.wl_outputs.clear();
      kv.second.wl_surface=nullptr;kv.second.wl_configured=false;
      kv.second.wl_activated=false;
    }
@@ -644,8 +945,8 @@ struct RootlessCompositor::Impl{
      if(kv.second.map&&kv.second.map!=MAP_FAILED)::munmap(kv.second.map,kv.second.size);
    }
    wl_buffers.clear();by_surface.clear();by_xdg_surface.clear();by_toplevel.clear();
-   by_fractional.clear();wl_output_scales.clear();
-   wl_frac_mgr=nullptr;wl_viewporter=nullptr;
+   by_fractional.clear();wl_outputs_info.clear();wl_xdg_to_output.clear();monitor_list.clear();
+   wl_frac_mgr=nullptr;wl_viewporter=nullptr;wl_xdg_output_mgr=nullptr;
    if(wl_dpy){
      wl.display_flush(wl_dpy);
      wl.display_disconnect(wl_dpy);
@@ -689,11 +990,22 @@ struct RootlessCompositor::Impl{
      e.wl_viewport=wl.proxy_marshal_flags(wl_viewporter,1,&xdg->viewport,1,0,
                                           nullptr,e.wl_surface);
    }
+   if(e.desc.style_flags&0x20){
+     // Transient (menu/popover/dialog): parent it to the focused normal
+     // window so the compositor stacks it above its owner.
+     for(auto&kv:wins){
+       if(kv.first!=id&&kv.second.xdg_toplevel&&!(kv.second.desc.style_flags&0x20)){
+         wl.proxy_marshal_flags(e.xdg_toplevel,1,nullptr,wl_wm_version,0,
+                                kv.second.xdg_toplevel);
+         break;
+       }
+     }
+   }
    e.client_w=w;e.client_h=h;e.client_x=e.desc.bounds.x;e.client_y=e.desc.bounds.y;
    e.requested_x=e.desc.bounds.x;e.requested_y=e.desc.bounds.y;
    std::string title=e.title.empty()?"LSM":e.title;
    wl.proxy_marshal_flags(e.xdg_toplevel,2,nullptr,wl_wm_version,0,title.c_str());
-   wl.proxy_marshal_flags(e.xdg_toplevel,3,nullptr,wl_wm_version,0,"lsm-mac-app");
+   wl.proxy_marshal_flags(e.xdg_toplevel,3,nullptr,wl_wm_version,0,e.app_id.c_str());
    wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,wl_wm_version,0,0,0,w,h);
    wl.proxy_marshal_flags(e.wl_surface,6,nullptr,wl_compositor_version,0);
    wl.display_flush(wl_dpy);
@@ -747,8 +1059,108 @@ struct RootlessCompositor::Impl{
    wl.proxy_marshal_flags(e.wl_surface,6,nullptr,wl_compositor_version,0);
    wl.display_flush(wl_dpy);
  }
+
+ // One-shot Wayland output query, used by the X11 backend under Xwayland
+ // where RandR geometry/mm cannot express per-monitor KWin scale (X
+ // coordinates use one global scale). Returns logical geometry + scale.
+ struct WlMonitorQuery{
+   WlApi wl; std::unique_ptr<XdgInterfaces> xdg; WlDisplay* dpy=nullptr;
+   WlProxy* mgr=nullptr;
+   struct Info{MonitorInfo mon;int mode_w=0;};
+   std::unordered_map<WlProxy*,Info> outs;
+   std::unordered_map<WlProxy*,WlProxy*> xo2out;
+   static void on_global(void* data,WlProxy* reg,uint32_t name,const char* iface,uint32_t version){
+     auto* q=static_cast<WlMonitorQuery*>(data);std::string in=iface?iface:"";
+     auto bind=[&](const WlInterface* i,uint32_t v)->WlProxy*{
+       return q->wl.proxy_marshal_flags(reg,0,i,v,0,name,i->name,v,nullptr);};
+     if(in=="wl_output"&&q->wl.output_i){
+       WlProxy* out=bind(q->wl.output_i,std::min<uint32_t>(version,4));
+       q->outs[out]=Info{};
+       static void (*listener[])(void)={
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_geometry),
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_mode),
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_done),
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_scale),
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_name),
+         reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_name)};
+       q->wl.proxy_add_listener(out,listener,q);
+       if(q->mgr)q->attach(out);
+     }else if(in=="zxdg_output_manager_v1"&&!q->mgr){
+       q->mgr=bind(&q->xdg->xdg_output_mgr,std::min<uint32_t>(version,3));
+       for(auto&kv:q->outs)q->attach(kv.first);
+     }
+   }
+   void attach(WlProxy* out){
+     WlProxy* xo=wl.proxy_marshal_flags(mgr,1,&xdg->xdg_output,3,0,nullptr,out);
+     if(!xo)return;xo2out[xo]=out;
+     static void (*listener[])(void)={
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_pos),
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_size),
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_done),
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_xo_name),
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_xo_name)};
+     wl.proxy_add_listener(xo,listener,this);
+   }
+   static void on_remove(void*,WlProxy*,uint32_t){}
+   static void on_geometry(void* d,WlProxy* o,int32_t x,int32_t y,int32_t,int32_t,int32_t,const char*,const char*,int32_t){
+     auto*q=static_cast<WlMonitorQuery*>(d);auto&m=q->outs[o].mon;
+     if(m.width<=0){m.x=x;m.y=y;}}
+   static void on_mode(void* d,WlProxy* o,uint32_t flags,int32_t w,int32_t,int32_t){
+     auto*q=static_cast<WlMonitorQuery*>(d);if(flags&1)q->outs[o].mode_w=w;}
+   static void on_done(void*,WlProxy*,...){}
+   static void on_scale(void* d,WlProxy* o,int32_t scale){
+     auto*q=static_cast<WlMonitorQuery*>(d);if(scale>0)q->outs[o].mon.scale=scale;}
+   static void on_name(void* d,WlProxy* o,const char* n){
+     auto*q=static_cast<WlMonitorQuery*>(d);if(n&&*n)q->outs[o].mon.name=n;}
+   static void on_pos(void* d,WlProxy* xo,int32_t x,int32_t y){
+     auto*q=static_cast<WlMonitorQuery*>(d);auto it=q->xo2out.find(xo);
+     if(it!=q->xo2out.end()){q->outs[it->second].mon.x=x;q->outs[it->second].mon.y=y;}}
+   static void on_size(void* d,WlProxy* xo,int32_t w,int32_t h){
+     auto*q=static_cast<WlMonitorQuery*>(d);auto it=q->xo2out.find(xo);
+     if(it!=q->xo2out.end()){q->outs[it->second].mon.width=w;q->outs[it->second].mon.height=h;}}
+   static void on_xo_name(void* d,WlProxy* xo,const char* n){
+     auto*q=static_cast<WlMonitorQuery*>(d);auto it=q->xo2out.find(xo);
+     if(it!=q->xo2out.end()&&n&&*n)q->outs[it->second].mon.name=n;}
+   std::vector<MonitorInfo> run(){
+     std::string err;if(!wl.load(err))return {};
+     xdg=std::make_unique<XdgInterfaces>(wl);
+     const char* name=std::getenv("WAYLAND_DISPLAY");
+     dpy=wl.display_connect(name&&*name?name:nullptr);
+     if(!dpy)return {};
+     WlProxy* reg=wl.display_get_registry(dpy);
+     static void (*listener[])(void)={
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_global),
+       reinterpret_cast<void(*)(void)>(&WlMonitorQuery::on_remove)};
+     wl.proxy_add_listener(reg,listener,this);
+     wl.display_roundtrip(dpy);wl.display_roundtrip(dpy);
+     std::vector<MonitorInfo> out;
+     for(auto&kv:outs){
+       MonitorInfo m=kv.second.mon;
+       if(m.width>0&&kv.second.mode_w>0)
+         m.scale=std::clamp(static_cast<double>(kv.second.mode_w)/m.width,0.5,4.0);
+       m.dpi=96.0*m.scale;if(m.name.empty())m.name="display";
+       out.push_back(m);
+     }
+     wl.display_disconnect(dpy);dpy=nullptr;
+     std::sort(out.begin(),out.end(),
+       [](const MonitorInfo&a,const MonitorInfo&b){return a.x<b.x||(a.x==b.x&&a.y<b.y);});
+     if(!out.empty())out[0].primary=true;
+     return out;
+   }
+ };
  void wl_event_loop(){
    while(running){
+     {std::lock_guard<std::recursive_mutex> lk(mu);
+      for(auto&kv:wins)if(kv.second.move_pending)flush_move_locked(kv.second);
+      if(wl_held_key&&wl_keyboard_window&&cb.on_key&&wl_repeat_rate>0&&
+         std::chrono::steady_clock::now()>=wl_repeat_at){
+        proto::InputKeyEvent ke{};ke.window_id=wl_keyboard_window;
+        ke.vk_code=evdev_to_vk(wl_held_key);
+        ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
+        ke.modifiers=wl_mods;ke.pressed=1;ke.repeat=1;cb.on_key(ke);
+        wl_repeat_at=std::chrono::steady_clock::now()+
+          std::chrono::milliseconds(std::max(10,1000/wl_repeat_rate));
+      }}
      // Debounced resize sync, mirroring the X11 path. Host position is
      // unknowable on Wayland, so moves are not sent to the guest.
      {std::lock_guard<std::recursive_mutex> lk(mu);
@@ -779,20 +1191,115 @@ struct RootlessCompositor::Impl{
      }
    }
  }
+
+ double x_read_xft_scale_locked(){
+   // RESOURCE_MANAGER property is updated by KDE when the scale changes;
+   // XGetDefault only sees the database cached at display open.
+   if(x.get_window_property&&x.free_mem){
+     Atom atom=x.intern_atom(dpy,"RESOURCE_MANAGER",1);
+     if(atom){
+       Atom actual=0;int fmt=0;unsigned long nitems=0,after=0;unsigned char* prop=nullptr;
+       int rc=x.get_window_property(dpy,x.root_window(dpy,screen),atom,0,4096,0,31,
+         &actual,&fmt,&nitems,&after,&prop);
+       if(rc==0&&prop){
+         std::string text(reinterpret_cast<char*>(prop),nitems);
+         x.free_mem(prop);
+         auto pos=text.find("Xft.dpi:");
+         if(pos!=std::string::npos){
+           double v=std::atof(text.c_str()+pos+8)/96.0;
+           if(v>=0.5&&v<=4)return v;
+         }
+       }
+     }
+   }
+   if(x.get_default){
+     if(char* dpi=x.get_default(dpy,"Xft","dpi")){
+       double v=std::atof(dpi)/96.0;
+       if(v>=0.5&&v<=4)return v;
+     }
+   }
+   return 0;
+ }
+ void x_assign_monitors_locked(bool resize_windows){
+   for(auto&kv:wins){
+     Entry& e=kv.second;
+     double zoom=entry_zoom(e);
+     // Window rectangle in monitor coordinates: logical under Xwayland
+     // (X coords / global scale), X pixels on a plain X server.
+     double wx=e.client_x,wy=e.client_y,ww=e.client_w,wh=e.client_h;
+     if(x_is_xwayland&&global_x_scale>0){
+       wx/=global_x_scale;wy/=global_x_scale;ww/=global_x_scale;wh/=global_x_scale;
+     }
+     const MonitorInfo* best=nullptr;double best_area=-1;
+     for(auto&m:monitor_list){
+       double ox=std::max(0.0,std::min(wx+ww,static_cast<double>(m.x+m.width))-std::max(wx,static_cast<double>(m.x)));
+       double oy=std::max(0.0,std::min(wy+wh,static_cast<double>(m.y+m.height))-std::max(wy,static_cast<double>(m.y)));
+       double area=ox*oy;
+       if(area>best_area){best_area=area;best=&m;}
+     }
+     if(!best)continue;
+     bool changed=e.monitor!=best->name||std::abs(e.host_scale-best->scale)>0.01;
+     e.monitor=best->name;e.host_scale=best->scale;
+     double new_zoom=entry_zoom(e);
+     if(changed&&resize_windows&&e.win&&dpy&&std::abs(new_zoom-zoom)>0.01){
+       int w=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*new_zoom)));
+       int h=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*new_zoom)));
+       x.move_resize_window(dpy,e.win,e.client_x,e.client_y,
+                            static_cast<unsigned>(w),static_cast<unsigned>(h));
+       e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
+       draw_locked(e);
+     }
+   }
+   note_detected_scale_locked();
+ }
+ void x_poll_monitors_locked(){
+   auto now=std::chrono::steady_clock::now();
+   if(now<x_poll_at)return;
+   x_poll_at=now+std::chrono::milliseconds(500);
+   double xft=x_read_xft_scale_locked();
+   if(xft>0)global_x_scale=xft;
+   std::vector<MonitorInfo> mons;
+   if(x_is_xwayland){
+     WlMonitorQuery q;
+     mons=q.run();
+   }
+   if(mons.empty()&&xrr.load()){
+     int n=0;
+     XRRMonitorInfo* arr=xrr.get_monitors(dpy,x.root_window(dpy,screen),1,&n);
+     if(arr){
+       for(int i=0;i<n;++i){
+         MonitorInfo m;m.x=arr[i].x;m.y=arr[i].y;
+         m.width=arr[i].width;m.height=arr[i].height;
+         m.primary=arr[i].primary!=0;
+         double dpi=arr[i].mwidth>0?arr[i].width*25.4/arr[i].mwidth:96.0;
+         m.dpi=dpi;m.scale=std::clamp(dpi/96.0,0.5,4.0);
+         m.name="display-"+std::to_string(i+1);
+         mons.push_back(m);
+       }
+       xrr.free_monitors(arr);
+     }
+   }
+   if(!mons.empty())monitor_list=mons;
+   if(global_x_scale<=0)global_x_scale=1.0;
+   x_assign_monitors_locked(true);
+ }
  void event_loop(){
    while(running){
      bool any=false;
      {std::lock_guard<std::recursive_mutex> lk(mu);
+      x_poll_monitors_locked();
+      for(auto&kv:wins)if(kv.second.move_pending)flush_move_locked(kv.second);
       if(cb.on_window_action){auto now=std::chrono::steady_clock::now();
        for(auto&kv:wins){auto&e=kv.second;
-        if(e.client_w>0&&(std::abs(e.client_x-e.desc.bounds.x)>2||std::abs(e.client_y-e.desc.bounds.y)>2)&&
+        double zoom0=entry_zoom(e);
+        if(e.client_w>0&&(std::abs(e.client_x-e.desc.bounds.x*zoom0)>2||std::abs(e.client_y-e.desc.bounds.y*zoom0)>2)&&
            (e.client_x!=e.requested_x||e.client_y!=e.requested_y)&&
            now-e.move_sent>std::chrono::milliseconds(250)){
          e.requested_x=e.client_x;e.requested_y=e.client_y;e.move_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Move);
          double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_x/zoom);ae.arg2=static_cast<int>(e.client_y/zoom);cb.on_window_action(ae);}
         if(e.client_w>0&&e.client_h>0&&(e.client_w!=e.requested_w||e.client_h!=e.requested_h)&&
-           (std::abs(e.client_w-e.desc.bounds.width)>2||std::abs(e.client_h-e.desc.bounds.height)>2)&&
+           (std::abs(e.client_w-e.desc.bounds.width*zoom0)>2||std::abs(e.client_h-e.desc.bounds.height*zoom0)>2)&&
            now-e.resize_sent>std::chrono::milliseconds(250)){
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Resize);
@@ -800,16 +1307,22 @@ struct RootlessCompositor::Impl{
       while(dpy&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
-       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;}}
+       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;x_assign_monitors_locked(true);}}
        else if((ev.type==KeyPress||ev.type==KeyRelease)&&cb.on_key){
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
-         ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;cb.on_key(ke);
+         ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;
+         ke.repeat=(ke.pressed&&x_held_keycode==ev.xkey.keycode)?1:0;
+         if(ke.pressed)x_held_keycode=ev.xkey.keycode;
+         else if(x_held_keycode==ev.xkey.keycode)x_held_keycode=0;
+         {auto wi=wins.find(id);if(wi!=wins.end())flush_move_locked(wi->second);}
+         cb.on_key(ke);
        } else if(ev.type==MotionNotify&&cb.on_mouse_move){
-         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);me.x=ox+static_cast<int>(ev.xmotion.x/zoom);me.y=oy+static_cast<int>(ev.xmotion.y/zoom);}me.modifiers=mods(ev.xmotion.state);cb.on_mouse_move(me);
+         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);me.x=ox+static_cast<int>(ev.xmotion.x/zoom);me.y=oy+static_cast<int>(ev.xmotion.y/zoom);}me.modifiers=mods(ev.xmotion.state);
+         {auto wi=wins.find(id);if(wi!=wins.end())queue_move_locked(wi->second,me);else cb.on_mouse_move(me);}
        } else if((ev.type==ButtonPress||ev.type==ButtonRelease)){
          unsigned b=ev.xbutton.button;
          if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);se.x=ox+static_cast<int>(ev.xbutton.x/zoom);se.y=oy+static_cast<int>(ev.xbutton.y/zoom);}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
-         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);be.x=ox+static_cast<int>(ev.xbutton.x/zoom);be.y=oy+static_cast<int>(ev.xbutton.y/zoom);}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);be.x=ox+static_cast<int>(ev.xbutton.x/zoom);be.y=oy+static_cast<int>(ev.xbutton.y/zoom);if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
        } else if(ev.type==ClientMessage&&static_cast<Atom>(ev.xclient.data.l[0])==wm_delete&&cb.on_window_action){
          proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Close);cb.on_window_action(ae);
        } else if(ev.type==FocusIn&&cb.on_window_action){
@@ -849,13 +1362,12 @@ bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
  impl_->dpy=impl_->x.open_display(nullptr);
  if(!impl_->dpy){err="XOpenDisplay failed (DISPLAY/Xwayland unavailable)";return false;}
  impl_->active_backend="x11";
- if(impl_->x.get_default){
-   if(char* dpi=impl_->x.get_default(impl_->dpy,"Xft","dpi")){
-     double v=std::atof(dpi)/96.0;
-     if(v>=0.5&&v<=4)impl_->detected_host_scale=v;
-   }
- }
  impl_->screen=impl_->x.default_screen(impl_->dpy);
+ impl_->x_is_xwayland=std::getenv("WAYLAND_DISPLAY")&&*std::getenv("WAYLAND_DISPLAY");
+ {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+  double xft=impl_->x_read_xft_scale_locked();
+  if(xft>0)impl_->global_x_scale=xft;
+  impl_->x_poll_at={};impl_->x_poll_monitors_locked();}
  impl_->wm_protocols=impl_->x.intern_atom(impl_->dpy,"WM_PROTOCOLS",0);
  impl_->wm_delete=impl_->x.intern_atom(impl_->dpy,"WM_DELETE_WINDOW",0);
  impl_->running=true; impl_->pump=std::thread([this]{impl_->event_loop();});
@@ -926,9 +1438,11 @@ std::string RootlessCompositor::gpu_adapter_name() const {
  if(impl_->active_backend=="wayland")return "Wayland native (xdg-shell, wl_shm present)";
  return "X11/Xwayland (software XImage present)";
 }
-bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc,const std::string& title){
+bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc,const std::string& title,const std::string& identity){
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);
  auto& e=impl_->wins[desc.window_id];
+ if(!identity.empty())e.identity=identity;
+ e.app_id=app_id_for(e.identity);
  bool is_new=impl_->use_wayland()?e.wl_surface==nullptr:e.win==0;
  int old_x=e.desc.bounds.x,old_y=e.desc.bounds.y;
  e.desc=desc;e.title=title;
@@ -954,14 +1468,17 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      // Entries are dropped by clear_windows() on guest disconnect/stop.
      return true;
    }
-   e.win=impl_->x.create_simple_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),desc.bounds.x,desc.bounds.y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,0,0x202020);
+   int host_x=static_cast<int>(std::lround(desc.bounds.x*zoom));
+   int host_y=static_cast<int>(std::lround(desc.bounds.y*zoom));
+   e.win=impl_->x.create_simple_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),host_x,host_y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,0,0x202020);
    if(!e.win){impl_->wins.erase(desc.window_id);return false;}
    e.gc=impl_->x.create_gc(impl_->dpy,e.win,0,nullptr);
    impl_->x.select_input(impl_->dpy,e.win,KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|ExposureMask|StructureNotifyMask|FocusChangeMask);
    Atom proto_atom=impl_->wm_delete;impl_->x.set_wm_protocols(impl_->dpy,e.win,&proto_atom,1);
    impl_->by_win[e.win]=desc.window_id;e.client_w=w;e.client_h=h;
-   e.client_x=desc.bounds.x;e.client_y=desc.bounds.y;
-   e.requested_x=desc.bounds.x;e.requested_y=desc.bounds.y;
+   e.client_x=host_x;e.client_y=host_y;
+   e.requested_x=host_x;e.requested_y=host_y;
+   impl_->x_assign_monitors_locked(false);
    // No Linux WM decoration: the macOS window keeps its own title bar and
    // traffic lights; move/resize/close happen through guest input on that
    // chrome and the descriptor stream moves this X window to match.
@@ -972,24 +1489,48 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      impl_->x.change_property(impl_->dpy,e.win,motif,motif,32,0,
          reinterpret_cast<const unsigned char*>(&hints),5);
    }
+   {
+     // Taskbar icon/grouping: WM_CLASS matches the desktop entry's
+     // StartupWMClass (lsm-<bundle>), _NET_WM_ICON carries the real
+     // app icon (generic LSM icon when none was synced).
+     std::string cls=e.app_id;
+     std::string wm_class=cls+"\0"+cls+"\0";
+     Atom wm_class_atom=impl_->x.intern_atom(impl_->dpy,"WM_CLASS",0);
+     Atom string_atom=impl_->x.intern_atom(impl_->dpy,"STRING",0);
+     impl_->x.change_property(impl_->dpy,e.win,wm_class_atom,string_atom,8,0,
+         reinterpret_cast<const unsigned char*>(wm_class.data()),
+         static_cast<int>(wm_class.size()));
+     auto icon=png_to_net_wm_icon(icon_path_for(e.app_id));
+     if(icon.size()>2){
+       Atom net_icon=impl_->x.intern_atom(impl_->dpy,"_NET_WM_ICON",0);
+       Atom cardinal=impl_->x.intern_atom(impl_->dpy,"CARDINAL",0);
+       impl_->x.change_property(impl_->dpy,e.win,net_icon,cardinal,32,0,
+           reinterpret_cast<const unsigned char*>(icon.data()),
+           static_cast<int>(icon.size()));
+     }
+   }
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
  } else {
    // Guest-initiated move (title-bar drag inside macOS): adopt the new
    // descriptor position as requested/client so the host-move sync loop
    // does not fight it and snap the guest window back.
+   int host_x=static_cast<int>(std::lround(desc.bounds.x*zoom));
+   int host_y=static_cast<int>(std::lround(desc.bounds.y*zoom));
    if(desc.bounds.x!=old_x||desc.bounds.y!=old_y){
-     e.requested_x=desc.bounds.x;e.requested_y=desc.bounds.y;
-     e.client_x=desc.bounds.x;e.client_y=desc.bounds.y;
+     e.requested_x=host_x;e.requested_y=host_y;
+     e.client_x=host_x;e.client_y=host_y;
    }
    bool resize_pending=(e.requested_w>0&&(std::abs(w-e.requested_w)>2||std::abs(h-e.requested_h)>2)&&
                         std::chrono::steady_clock::now()-e.resize_sent<std::chrono::seconds(3));
-   bool move_pending=((std::abs(desc.bounds.x-e.requested_x)>2||std::abs(desc.bounds.y-e.requested_y)>2)&&
+   bool move_pending=((std::abs(host_x-e.requested_x)>2||std::abs(host_y-e.requested_y)>2)&&
                       std::chrono::steady_clock::now()-e.move_sent<std::chrono::seconds(3));
-   int target_x=move_pending?e.client_x:desc.bounds.x;
-   int target_y=move_pending?e.client_y:desc.bounds.y;
+   int target_x=move_pending?e.client_x:host_x;
+   int target_y=move_pending?e.client_y:host_y;
    if(!resize_pending)impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
    else impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
+   if((desc.focused||(desc.style_flags&0x20))&&impl_->x.raise_window)
+     impl_->x.raise_window(impl_->dpy,e.win);
  }
  {
    // XStoreName is Latin-1 (Japanese titles mojibake); _NET_WM_NAME is UTF-8.
@@ -1057,8 +1598,61 @@ void RootlessCompositor::clear_windows(){
 }
 std::vector<WindowSummary> RootlessCompositor::list_windows() const {
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);std::vector<WindowSummary> out;
- for(auto&kv:impl_->wins){auto&e=kv.second;out.push_back({kv.first,e.desc.pid,e.title,e.desc.bounds.x,e.desc.bounds.y,e.desc.bounds.width,e.desc.bounds.height,e.desc.visible!=0,e.desc.focused!=0,e.frames});}
+ for(auto&kv:impl_->wins){auto&e=kv.second;
+   WindowSummary w{};w.window_id=kv.first;w.pid=e.desc.pid;w.title=e.title;
+   w.x=e.desc.bounds.x;w.y=e.desc.bounds.y;
+   w.width=e.desc.bounds.width;w.height=e.desc.bounds.height;
+   w.visible=e.desc.visible!=0;w.focused=e.desc.focused!=0;
+   w.frames_presented=e.frames;w.monitor=e.monitor;
+   w.host_scale=impl_->entry_host_scale(e);w.zoom=e.zoom;
+   out.push_back(w);}
  return out;
+}
+std::vector<MonitorInfo> RootlessCompositor::monitors() const {
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ return impl_->monitor_list;
+}
+bool RootlessCompositor::inject_input_for_test(uint64_t id,const std::string& action,
+                                               int x,int y,int arg){
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ auto it=impl_->wins.find(id);if(it==impl_->wins.end())return false;
+ auto& e=it->second;auto& cb=impl_->cb;
+ int gx=e.desc.bounds.x+x,gy=e.desc.bounds.y+y;
+ auto click=[&](uint8_t button,uint16_t clicks){
+   if(!cb.on_mouse_button)return false;
+   proto::InputMouseMoveEvent me{};me.window_id=id;me.x=gx;me.y=gy;
+   if(cb.on_mouse_move)cb.on_mouse_move(me);
+   proto::InputMouseButtonEvent be{};be.window_id=id;be.x=gx;be.y=gy;
+   be.button=button;be.clicks=clicks;
+   be.pressed=1;cb.on_mouse_button(be);
+   be.pressed=0;cb.on_mouse_button(be);
+   return true;
+ };
+ if(action=="click")return click(0,1);
+ if(action=="double-click")return click(0,2);
+ if(action=="right-click")return click(1,1);
+ if(action=="key"){
+   if(!cb.on_key)return false;
+   proto::InputKeyEvent ke{};ke.window_id=id;ke.mac_keycode=static_cast<uint32_t>(arg);
+   ke.modifiers=static_cast<uint32_t>(x); // x = modifiers for key action
+   ke.pressed=1;cb.on_key(ke);ke.pressed=0;cb.on_key(ke);return true;
+ }
+ if(action=="scroll"){
+   if(!cb.on_scroll)return false;
+   proto::InputScrollEvent se{};se.window_id=id;se.x=gx;se.y=gy;
+   se.delta_y=static_cast<float>(arg);cb.on_scroll(se);return true;
+ }
+ if(action=="move-window"||action=="resize"||action=="close"||action=="focus"){
+   if(!cb.on_window_action)return false;
+   proto::WindowActionEvent ae{};ae.window_id=id;
+   ae.action=static_cast<uint32_t>(
+     action=="move-window"?proto::WindowActionKind::Move:
+     action=="resize"?proto::WindowActionKind::Resize:
+     action=="close"?proto::WindowActionKind::Close:
+                      proto::WindowActionKind::Focus);
+   ae.arg1=x;ae.arg2=y;cb.on_window_action(ae);return true;
+ }
+ return false;
 }
 bool RootlessCompositor::set_window_identity(uint64_t id,const std::string&,const std::string&){
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);return impl_->wins.count(id)!=0;

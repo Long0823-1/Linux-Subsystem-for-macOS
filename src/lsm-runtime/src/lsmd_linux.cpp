@@ -758,6 +758,7 @@ struct Daemon{
     <<",\"host_scale\":"<<compositor.host_scale()
     <<",\"effective_scale\":"<<compositor.effective_scale()
     <<",\"guest_density\":"<<compositor.guest_density()
+    <<",\"monitors\":"<<monitors_json()
     <<",\"cpus\":"<<cpus<<",\"memory_mib\":"<<memory
     <<",\"disk_path\":\""<<esc((dir/"disk.qcow2").string())<<"\""
     <<",\"disk_virtual_bytes\":"<<(disk_ok?disk.virtual_bytes:0)
@@ -1953,7 +1954,9 @@ struct Daemon{
      for(auto&w:compositor.list_windows()){if(!first)o<<',';first=false;
        o<<"{\"window_id\":"<<w.window_id<<",\"pid\":"<<w.pid<<",\"title\":\""<<esc(w.title)<<"\",\"x\":"<<w.x<<",\"y\":"<<w.y
         <<",\"width\":"<<w.width<<",\"height\":"<<w.height<<",\"visible\":"<<(w.visible?"true":"false")
-        <<",\"focused\":"<<(w.focused?"true":"false")<<",\"frames_presented\":"<<w.frames_presented<<"}";}
+        <<",\"focused\":"<<(w.focused?"true":"false")<<",\"frames_presented\":"<<w.frames_presented
+        <<",\"monitor\":\""<<esc(w.monitor)<<"\",\"host_scale\":"<<w.host_scale
+        <<",\"zoom\":"<<w.zoom<<"}";}
      o<<"]";return o.str();
    }
    if(method=="GET"&&path=="/api/apps")return apps_json();
@@ -2274,13 +2277,55 @@ struct Daemon{
      if(!lsm::runtime::disk_resize(kv["path"],gib*(1ull<<30),kv["allow_shrink"]=="1",note,err)){code=409;return err_json(err);}
      return "{\"ok\":true,\"note\":\""+esc(note)+"\"}";
    }
-   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+"}";
+   if(method=="POST"&&path=="/api/stream/input-test"){
+     // Unattended rootless input verification: synthesize through the
+     // same compositor callback path as the Wayland/X11 seat handlers.
+     auto geti=[&](const char* k)->long long{
+       std::string pat=std::string("\"")+k+"\":";
+       auto pos=body.find(pat);if(pos==std::string::npos)return 0;
+       return std::strtoll(body.c_str()+pos+pat.size(),nullptr,10);};
+     std::string action;
+     {auto pos=body.find("\"action\":\"");
+      if(pos!=std::string::npos){auto e=body.find('"',pos+10);
+        if(e!=std::string::npos)action=body.substr(pos+10,e-pos-10);}}
+     uint64_t wid=static_cast<uint64_t>(geti("window_id"));
+     bool ok=compositor.inject_input_for_test(wid,action,
+       static_cast<int>(geti("x")),static_cast<int>(geti("y")),
+       static_cast<int>(geti("arg")));
+     if(!ok){code=409;return err_json("input-test failed: unknown window or action '"+action+"'");}
+     return ok_json(true,",\"action\":\""+esc(action)+"\"");
+   }
+   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";
    code=404;return err_json("unknown route: "+method+" "+path);
  }
+ double last_density_sent=0;
+ void send_capture_density(bool force=false){
+   if(!bridge.is_connected()){last_density_sent=0;return;}
+   double d=std::clamp(compositor.effective_scale(),1.0,2.0);
+   if(!force&&std::abs(d-last_density_sent)<0.01)return;
+   last_density_sent=d;
+   lsm::proto::CaptureDensityEvent ev{};ev.density=static_cast<float>(d);
+   bridge.send_frame(lsm::proto::Channel::Window,
+     lsm::proto::MsgType::SetCaptureDensity,&ev,sizeof(ev));
+ }
+ std::string monitors_json(){
+   std::ostringstream o;o<<"[";
+   bool first=true;
+   for(auto&m:compositor.monitors()){
+     if(!first)o<<',';first=false;
+     o<<"{\"name\":\""<<esc(m.name)<<"\",\"x\":"<<m.x<<",\"y\":"<<m.y
+      <<",\"width\":"<<m.width<<",\"height\":"<<m.height
+      <<",\"scale\":"<<m.scale<<",\"dpi\":"<<m.dpi
+      <<",\"primary\":"<<(m.primary?"true":"false")<<"}";
+   }
+   o<<"]";return o.str();
+ }
  void idle_loop(){
+   int tick=0;
    while(!g_stop){
-     std::this_thread::sleep_for(std::chrono::seconds(10));
-     csr_restore_tick();
+     std::this_thread::sleep_for(std::chrono::seconds(2));
+     send_capture_density();
+     if(++tick%5==0)csr_restore_tick();
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&
