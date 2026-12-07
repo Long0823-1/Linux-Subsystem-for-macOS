@@ -21,10 +21,12 @@ namespace fs = std::filesystem;
 std::string guest_app_list_remote_command() {
   // One level of grouping folders (Utilities etc.) under each standard
   // location, plus Finder. -prune keeps find out of bundle internals.
-  return "for spec in '/Applications 2' '/System/Applications 3' \"$HOME/Applications 2\"; do "
-         "set -- $spec; d=$1; depth=$2; [ -d \"$d\" ] || continue; "
-         "find \"$d\" -maxdepth \"$depth\" -type d -name '*.app' -prune -print 2>/dev/null; "
-         "done; [ -d /System/Library/CoreServices/Finder.app ] && echo /System/Library/CoreServices/Finder.app; "
+  // Explicit finds: the guest login shell is zsh, which does not
+  // word-split unquoted variables, so a spec-list loop finds nothing.
+  return "find /Applications -maxdepth 2 -type d -name '*.app' -prune -print 2>/dev/null; "
+         "find /System/Applications -maxdepth 3 -type d -name '*.app' -prune -print 2>/dev/null; "
+         "[ -d \"$HOME/Applications\" ] && find \"$HOME/Applications\" -maxdepth 2 -type d -name '*.app' -prune -print 2>/dev/null; "
+         "[ -d /System/Library/CoreServices/Finder.app ] && echo /System/Library/CoreServices/Finder.app; "
          "true";
 }
 
@@ -300,7 +302,7 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
   // The guest script enumerates bundles and reads Info.plist values with
   // PlistBuddy, so binary plists and Assets.car apps are included.
   std::string remote_list =
-      "for app in $(" + guest_app_list_remote_command() + "); do "
+      "(" + guest_app_list_remote_command() + ") | while IFS= read -r app; do "
       "[ -d \"$app\" ] || continue; plist=\"$app/Contents/Info.plist\"; "
       "[ -f \"$plist\" ] || continue; "
       "id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$plist\" 2>/dev/null || true); "

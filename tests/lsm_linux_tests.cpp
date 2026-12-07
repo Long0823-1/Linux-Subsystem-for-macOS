@@ -711,7 +711,7 @@ int main(){
    CHECK(apps[1].icon_source=="CFBundleIconName");
    CHECK(apps[2].source=="guest");
    std::string list_cmd=lsm::runtime::guest_app_list_remote_command();
-   CHECK(list_cmd.find("/System/Applications 3")!=std::string::npos);
+   CHECK(list_cmd.find("find /System/Applications -maxdepth 3")!=std::string::npos);
    CHECK(list_cmd.find("Finder.app")!=std::string::npos);
    std::string icon_cmd=lsm::runtime::guest_app_icon_archive_remote_command(apps);
    CHECK(icon_cmd.find("NSWorkspace")!=std::string::npos);
