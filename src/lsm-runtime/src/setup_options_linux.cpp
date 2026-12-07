@@ -800,6 +800,53 @@ std::string join_missing(const std::vector<std::string>& missing) {
 }
 }  // namespace
 
+namespace {
+// reims-ctl finds VMs through a registry in its config dir
+// ($XDG_CONFIG_HOME/reims-ctl/vms.toml, [[vm]] name/dir entries), not by
+// scanning the vms folder. An imported VM folder alone is therefore
+// invisible ("no VM named ...") until it is registered. LSM keeps the
+// registry inside its root (xdg-config/) and registers every VM folder
+// that holds a vm.toml, preserving existing entries.
+bool register_reims_vms(const fs::path& dest) {
+  std::error_code ec;
+  fs::path vms = dest / "runtime/reims-ctl/vms";
+  if (!fs::is_directory(vms, ec)) return true;
+  fs::path registry = dest / "xdg-config/reims-ctl/vms.toml";
+  std::string existing;
+  {
+    std::ifstream f(registry);
+    existing.assign(std::istreambuf_iterator<char>(f),
+                    std::istreambuf_iterator<char>());
+  }
+  std::string additions;
+  for (auto& e : fs::directory_iterator(vms, ec)) {
+    if (!e.is_directory(ec) ||
+        !fs::is_regular_file(e.path() / "vm.toml", ec))
+      continue;
+    std::string name = e.path().filename().string();
+    fs::path dir = fs::weakly_canonical(fs::absolute(e.path(), ec), ec);
+    if (existing.find("\"" + dir.string() + "\"") != std::string::npos)
+      continue;
+    auto esc = [](const std::string& s) {
+      std::string o;
+      for (char c : s) {
+        if (c == '"' || c == '\\') o += '\\';
+        o += c;
+      }
+      return o;
+    };
+    additions += "[[vm]]\nname = \"" + esc(name) + "\"\ndir = \"" +
+                 esc(dir.string()) + "\"\n";
+  }
+  if (additions.empty()) return true;
+  fs::create_directories(registry.parent_path(), ec);
+  std::ofstream f(registry, std::ios::app);
+  if (!existing.empty() && existing.back() != '\n') f << "\n";
+  f << additions;
+  return static_cast<bool>(f);
+}
+}  // namespace
+
 std::vector<std::string> missing_reims_runtime_assets(
     const std::string& root) {
   fs::path r = expanded_path(root);
@@ -829,6 +876,7 @@ bool ensure_reims_runtime_assets(
   error.clear();
   fs::path dest = expanded_path(dest_root);
   status.missing = missing_reims_runtime_assets(dest.string());
+  register_reims_vms(dest);
   if (status.missing.empty()) {
     status.ready = true;
     status.detail = "reims runtime assets are ready in " + dest.string();
@@ -871,6 +919,7 @@ bool ensure_reims_runtime_assets(
     }
     status.missing = missing_reims_runtime_assets(dest.string());
     if (status.missing.empty()) {
+      register_reims_vms(dest);
       status.ready = true;
       status.source_root = source.string();
       status.detail = "Repaired LSM runtime components from " +
@@ -901,6 +950,7 @@ bool ensure_reims_runtime_assets(
     int rc = run_install_reims(normalized, dest, progress, tail);
     status.missing = missing_reims_runtime_assets(dest.string());
     if (rc == 0 && status.missing.empty()) {
+      register_reims_vms(dest);
       status.ready = true;
       status.detail = "Fetched/built LSM runtime components into " +
                       dest.string();

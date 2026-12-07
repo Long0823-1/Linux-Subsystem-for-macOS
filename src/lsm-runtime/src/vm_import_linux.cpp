@@ -537,6 +537,15 @@ bool vm_export_copy(const std::string& root, const std::string& name,
   if (!rewrite_toml(vm_dest / "vm.toml", set, error)) return fail(error);
   if (!vm_write_metadata(vm_dest.string(), "vm-export", error, root))
     return fail(error);
+  {
+    // reims-ctl registry so the export is usable as an LSM root as-is.
+    fs::path registry = tmp / "xdg-config/reims-ctl/vms.toml";
+    fs::create_directories(registry.parent_path(), ec);
+    std::ofstream f(registry, std::ios::trunc);
+    f << "[[vm]]\nname = \"" << esc(name) << "\"\ndir = \""
+      << esc((dest / "runtime/reims-ctl/vms" / name).string()) << "\"\n";
+    if (!f) return fail("could not write export VM registry");
+  }
   if (options.include_runtime) {
     report("Copying reims runtime components into the export");
     const fs::path assets[] = {

@@ -49,7 +49,7 @@ std::string find_reims_ctl(const std::string& root){
 int run_capture(const std::vector<std::string>& argv,std::string& out,const std::string& root=""){
  int pipefd[2];if(::pipe(pipefd)!=0)return 127;pid_t pid=::fork();if(pid<0){::close(pipefd[0]);::close(pipefd[1]);return 127;}
  if(pid==0){if(!root.empty()){::setenv("XDG_DATA_HOME",(root+"/runtime").c_str(),1);::setenv("XDG_CACHE_HOME",(root+"/cache").c_str(),1);
-   std::string cfg=root+"/xdg-config";if(::access(cfg.c_str(),F_OK)==0)::setenv("XDG_CONFIG_HOME",cfg.c_str(),1);}
+   std::string cfg=root+"/xdg-config";std::error_code ec;fs::create_directories(cfg,ec);::setenv("XDG_CONFIG_HOME",cfg.c_str(),1);}
    // lsmd is often started outside the graphical session. reims-ctl needs
    // the session bus/display to open the full-desktop window, so recover
    // the standard per-user runtime locations when they are absent.

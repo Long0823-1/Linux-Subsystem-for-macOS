@@ -573,6 +573,7 @@ int main(){
      CHECK(fs::exists(export_parent/"beta.lsm-vm/cache/cargo/bin/reims-ctl"));
      CHECK(!fs::is_symlink(export_parent/"beta.lsm-vm/cache/cargo/bin/reims-ctl"));
      CHECK(missing_reims_runtime_assets((export_parent/"beta.lsm-vm").string()).empty());
+     CHECK(fs::exists(export_parent/"beta.lsm-vm/xdg-config/reims-ctl/vms.toml"));
      // Existing destination refused, source untouched.
      CHECK(!vm_export_copy(src_root.string(),"beta",export_parent.string(),eopt,nullptr,eres,e));
      CHECK(fs::exists(src_root/"runtime/reims-ctl/vms/beta/disk.qcow2"));
