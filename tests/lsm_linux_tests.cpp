@@ -713,6 +713,9 @@ int main(){
    std::string list_cmd=lsm::runtime::guest_app_list_remote_command();
    CHECK(list_cmd.find("find /System/Applications -maxdepth 3")!=std::string::npos);
    CHECK(list_cmd.find("Finder.app")!=std::string::npos);
+   // The guest shell is zsh: find grouping parens must reach it
+   // backslash-escaped, or zsh glob-errors and only Finder syncs.
+   CHECK(list_cmd.find("\\( -type d -o -type l \\)")!=std::string::npos);
    std::string icon_cmd=lsm::runtime::guest_app_icon_archive_remote_command(apps);
    CHECK(icon_cmd.find("NSWorkspace")!=std::string::npos);
    CHECK(icon_cmd.find("com.apple.Safari.png")!=std::string::npos);
