@@ -357,7 +357,7 @@ bool Provisioner::terminal_visible() const {
 }
 bool Provisioner::guest_shell(const std::string& cmd,const std::string& failure_log){
  core::QmpUnixClient q(vm_dir_+"/qmp.sock");
- std::string failure=failure_log.empty()?"R":"{ R; printf '\\033[H'; tail -n 20 '"+failure_log+"'; }";
+ std::string failure=failure_log.empty()?"R":"{ R; tail -n 20 '"+failure_log+"'; }";
  std::string line=std::string(kColourFns)+" printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H';\n( "+cmd+"\n) && G || "+failure;
  log("guest$ "+cmd);
  if(!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n"))return false;
@@ -983,12 +983,13 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   }
   bool ok=false;
   if(boot_into_recovery()){
-    std::string cmd="P=$(dirname \"$(ls /Volumes/*/lsm-offline-repair.sh 2>/dev/null | head -1)\") && "
-      "[ -n \"$P\" ] && { sh \"$P/lsm-offline-repair.sh\" \"$P\"";
+    std::string cmd="{ ls /Volumes; ls /Volumes/*/lsm-offline-repair.sh; } > /tmp/lsm-repair.log 2>&1; "
+      "P=$(ls -d /Volumes/*/lsm-offline-repair.sh 2>/dev/null | head -1); P=$(dirname \"$P\"); "
+      "[ -f \"$P/lsm-offline-repair.sh\" ] && { sh \"$P/lsm-offline-repair.sh\" \"$P\"";
     if(!user_hint.empty())cmd+=" '"+user_hint+"'";
-    cmd+=" > /tmp/lsm-repair.log 2>&1; rc=$?; tail -n 20 /tmp/lsm-repair.log; "
+    cmd+=" >> /tmp/lsm-repair.log 2>&1; rc=$?; tail -n 20 /tmp/lsm-repair.log; "
          "cp /tmp/lsm-repair.log \"$P/lsm-repair.log\" 2>/dev/null; sleep 5; [ $rc -eq 0 ]; }";
-    ok=guest_shell(cmd)&&
+    ok=guest_shell(cmd,"/tmp/lsm-repair.log")&&
        wait_verdict([this](std::vector<uint8_t>&px,int&w,int&h){return screen_dump(px,w,h);},300)==Verdict::Green;
   }
   if(!ok){
