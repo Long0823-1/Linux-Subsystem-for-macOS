@@ -4,6 +4,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -32,6 +33,13 @@ void GuestBridge::io_loop(){
  while(running_){
   int s=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
   if(s<0){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+  int one=1;::setsockopt(s,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
+  int buf=4*1024*1024;::setsockopt(s,SOL_SOCKET,SO_RCVBUF,&buf,sizeof(buf));
+  // Guest heartbeats at least every ~5 s; silence means a half-dead
+  // socket (agent restarted / VM snapshot), so reconnect instead of
+  // showing frozen windows forever.
+  timeval rto{15,0};::setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&rto,sizeof(rto));
+  ::setsockopt(s,SOL_SOCKET,SO_SNDBUF,&buf,sizeof(buf));
   sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port_);
   if(::inet_pton(AF_INET,host_.c_str(),&addr.sin_addr)!=1||::connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0){::close(s);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
   {std::lock_guard<std::mutex> lk(send_mutex_);sock_=static_cast<uintptr_t>(s);}
@@ -54,6 +62,11 @@ void GuestBridge::io_loop(){
    }else if(type==proto::MsgType::WindowFrame){
      if(payload.size()>sizeof(proto::WindowFrameHeader)){proto::WindowFrameHeader fh{};std::memcpy(&fh,payload.data(),sizeof(fh));size_t avail=payload.size()-sizeof(fh);size_t need=static_cast<size_t>(fh.stride)*fh.height;
        if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);
+       else if(fh.pixel_format==4&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
+               static_cast<size_t>(fh.stride)*fh.dirty_h<=avail)
+         // Dirty row-span payload (guest diff): compositor copies the
+         // span into its retained frame at dirty_y.
+         compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),0,fh.dirty_y,fh.width,fh.dirty_h,true);
        else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){
          // zlib-compressed BGRA (guest agent smooth-scroll path)
          static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);

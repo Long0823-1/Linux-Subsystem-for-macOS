@@ -939,7 +939,8 @@ bool RootlessCompositor::destroy_window(uint64_t window_id) {
 bool RootlessCompositor::present_bgra_frame(uint64_t window_id, uint32_t width, uint32_t height,
                                             uint32_t stride, const uint8_t* bgra_pixels,
                                             uint32_t dirty_x, uint32_t dirty_y,
-                                            uint32_t dirty_w, uint32_t dirty_h) {
+                                            uint32_t dirty_w, uint32_t dirty_h,
+                                            bool /*dirty_payload*/) {
     if (!bgra_pixels || width == 0 || height == 0) return false;
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     auto it = impl_->windows.find(window_id);
@@ -1078,6 +1079,8 @@ void RootlessCompositor::clear_windows() {
     for (uint64_t id : ids) destroy_window(id);
 }
 
+uint64_t RootlessCompositor::presented_total() const { return 0; }
+bool RootlessCompositor::ime_active() const { return false; }
 std::vector<WindowSummary> RootlessCompositor::list_windows() const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     std::vector<WindowSummary> out;

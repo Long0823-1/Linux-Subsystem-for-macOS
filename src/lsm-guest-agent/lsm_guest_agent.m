@@ -19,6 +19,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -28,7 +29,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.2.9"
+#define LSM_AGENT_VERSION "0.3.0"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -115,12 +116,35 @@ static NSMutableSet<NSNumber *> *g_known_windows = nil;
 static float g_capture_density = 1.0f;
 
 static uint32_t g_seq = 1;
+// Frame-path statistics, logged every ~5 s so smoothness work is driven
+// by numbers (capture latency, frames/bytes sent, stream health).
+static uint64_t g_stat_frames_sent = 0;
+static uint64_t g_stat_bytes_sent = 0;
+static double g_stat_capture_ms = 0;
+static uint64_t g_stat_captures = 0;
+static NSDate *g_stat_since = nil;
 
+// Private AX API: exact window-id match (position matching misses when
+// WindowServer reports shadow-inset bounds differently from AX).
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, uint32_t *windowID);
+static BOOL ax_window_matches(AXUIElementRef win, uint64_t wid, NSRect r) {
+    uint32_t axWid = 0;
+    if (_AXUIElementGetWindow(win, &axWid) == kAXErrorSuccess && axWid != 0)
+        return axWid == wid;
+    CFTypeRef posRef = NULL;
+    CGPoint pos = CGPointZero;
+    if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
+        AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pos);
+        CFRelease(posRef);
+    }
+    return fabs(pos.x - r.origin.x) <= 4 && fabs(pos.y - r.origin.y) <= 4;
+}
+static BOOL g_send_failed = NO;
 static BOOL send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len > 0) {
         ssize_t n = send(fd, p, len, 0);
-        if (n <= 0) return NO;
+        if (n <= 0) { g_send_failed = YES; return NO; }
         p += n;
         len -= (size_t)n;
     }
@@ -142,6 +166,56 @@ static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payl
         return send_all(fd, payload, size);
     }
     return YES;
+}
+
+// Send one window frame, diffing rows against the previous frame of the
+// same window: unchanged frames are dropped, partial changes go out as
+// pixel_format=4 (payload = only the changed row span, header carries
+// the full size + dirty_y/dirty_h), near-full changes as a plain frame.
+// Scrolling a Finder window changes most rows, but typing, caret blink,
+// hover and small animations become a few KB instead of megabytes over
+// the slirp user-net link, which is the frame-rate bottleneck.
+static NSMutableDictionary<NSNumber *, NSData *> *g_prev_frames = nil;
+static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil;
+static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
+                              const uint8_t *pixels) {
+    if (!w || !h || !pixels) return YES;
+    uint32_t stride = w * 4;
+    if (!g_prev_frames) {
+        g_prev_frames = [NSMutableDictionary dictionary];
+        g_prev_dims = [NSMutableDictionary dictionary];
+    }
+    NSData *prev = g_prev_frames[@(wid)];
+    NSArray<NSNumber *> *dims = g_prev_dims[@(wid)];
+    int32_t y0 = -1, y1 = -1;
+    if (prev && dims && dims[0].unsignedIntValue == w &&
+        dims[1].unsignedIntValue == h && prev.length == (size_t)stride * h) {
+        const uint8_t *old = prev.bytes;
+        for (uint32_t y = 0; y < h; y++) {
+            if (memcmp(old + (size_t)y * stride, pixels + (size_t)y * stride,
+                       stride) != 0) {
+                if (y0 < 0) y0 = (int32_t)y;
+                y1 = (int32_t)y + 1;
+            }
+        }
+        if (y0 < 0) return YES; // identical frame: nothing to present
+    }
+    g_prev_frames[@(wid)] = [NSData dataWithBytes:pixels length:(size_t)stride * h];
+    g_prev_dims[@(wid)] = @[@(w), @(h)];
+    BOOL partial = y0 >= 0 && (uint32_t)(y1 - y0) * 5 < h * 4; // <80% rows
+    uint32_t dy = partial ? (uint32_t)y0 : 0;
+    uint32_t dh = partial ? (uint32_t)(y1 - y0) : h;
+    NSMutableData *data = [NSMutableData dataWithLength:
+        sizeof(LsmWindowFrameHeader) + (size_t)stride * dh];
+    LsmWindowFrameHeader *fh = (LsmWindowFrameHeader *)data.mutableBytes;
+    fh->window_id = wid; fh->width = w; fh->height = h; fh->stride = stride;
+    fh->pixel_format = partial ? 4 : 0;
+    fh->dirty_x = 0; fh->dirty_y = dy; fh->dirty_w = w; fh->dirty_h = dh;
+    memcpy((uint8_t *)data.mutableBytes + sizeof(LsmWindowFrameHeader),
+           pixels + (size_t)dy * stride, (size_t)stride * dh);
+    g_stat_frames_sent++;
+    g_stat_bytes_sent += data.length;
+    return send_frame(fd, 2, 0x0103, data.bytes, (uint32_t)data.length);
 }
 
 static void inject_key_event(const LsmInputKeyEvent *ev) {
@@ -226,13 +300,7 @@ static BOOL ax_press_window_button(uint64_t wid, NSRect r, CFStringRef attr) {
         NSArray *wins = (__bridge NSArray *)winsRef;
         for (id wObj in wins) {
             AXUIElementRef win = (__bridge AXUIElementRef)wObj;
-            CFTypeRef posRef = NULL;
-            CGPoint pos = CGPointZero;
-            if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
-                AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pos);
-                CFRelease(posRef);
-            }
-            if (fabs(pos.x - r.origin.x) > 4 || fabs(pos.y - r.origin.y) > 4) continue;
+            if (!ax_window_matches(win, wid, r)) continue;
             CFTypeRef btnRef = NULL;
             if (AXUIElementCopyAttributeValue(win, attr, &btnRef) == kAXErrorSuccess && btnRef) {
                 done = AXUIElementPerformAction((AXUIElementRef)btnRef, kAXPressAction) == kAXErrorSuccess;
@@ -246,8 +314,41 @@ static BOOL ax_press_window_button(uint64_t wid, NSRect r, CFStringRef attr) {
     return done;
 }
 
+// Set a window's position/size through Accessibility: title-bar drags
+// fail when the window is mostly off-screen (drag start outside the
+// display) and snap back under WindowServer constraints.
+static BOOL ax_set_window_geometry(uint64_t wid, NSRect r, CGPoint pos, CGSize size, BOOL setSize) {
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    if (!pidNum) return NO;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
+    if (!app) return NO;
+    CFTypeRef winsRef = NULL;
+    BOOL done = NO;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        NSArray *wins = (__bridge NSArray *)winsRef;
+        for (id wObj in wins) {
+            AXUIElementRef win = (__bridge AXUIElementRef)wObj;
+            if (!ax_window_matches(win, wid, r)) continue;
+            AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pos);
+            done = AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal) == kAXErrorSuccess;
+            CFRelease(posVal);
+            if (done && setSize) {
+                AXValueRef sizeVal = AXValueCreate(kAXValueCGSizeType, &size);
+                AXUIElementSetAttributeValue(win, kAXSizeAttribute, sizeVal);
+                CFRelease(sizeVal);
+            }
+            break;
+        }
+        CFRelease(winsRef);
+    }
+    CFRelease(app);
+    return done;
+}
+
 static void inject_window_action(const LsmWindowActionEvent *ev) {
     NSValue *value = g_window_bounds[@(ev->window_id)];
+    NSLog(@"[lsm-guest-agent] window action %u wid=%llu arg=%d,%d known=%d",
+          ev->action, ev->window_id, ev->arg1, ev->arg2, value != nil);
     if (!value) return;
     NSRect r = value.rectValue;
     if (ev->action == 3) { // focus: click the title bar
@@ -272,7 +373,22 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
             post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
         }
-    } else if (ev->action == 1) { // move: drag the title bar to (arg1, arg2)
+    } else if (ev->action == 1) { // move to (arg1, arg2)
+        CGRect disp = CGDisplayBounds(CGMainDisplayID());
+        int32_t mx = ev->arg1, my = ev->arg2;
+        int32_t maxX = (int32_t)(disp.origin.x + disp.size.width) - 100;
+        int32_t maxY = (int32_t)(disp.origin.y + disp.size.height) - 60;
+        if (mx > maxX) mx = maxX;
+        if (my > maxY) my = maxY;
+        if (mx < (int32_t)disp.origin.x - (int32_t)r.size.width + 100)
+            mx = (int32_t)disp.origin.x - (int32_t)r.size.width + 100;
+        if (my < (int32_t)disp.origin.y + 25) my = (int32_t)disp.origin.y + 25;
+        BOOL axOk = ax_set_window_geometry(ev->window_id, r,
+                                   CGPointMake(mx, my), r.size, NO);
+        NSLog(@"[lsm-guest-agent] ax move wid=%llu -> %d,%d ok=%d",
+              ev->window_id, ev->arg1, ev->arg2, axOk);
+        if (axOk) return;
+        // Fallback: drag the title bar.
         CGPoint from = CGPointMake(NSMidX(r), r.origin.y + 12);
         CGPoint to = CGPointMake(from.x + (ev->arg1 - r.origin.x),
                                  from.y + (ev->arg2 - r.origin.y));
@@ -285,6 +401,8 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
         }
         post_mouse(kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
     } else if (ev->action == 2 && ev->arg1 >= 120 && ev->arg2 >= 80) { // resize
+        if (ax_set_window_geometry(ev->window_id, r, r.origin,
+                                   CGSizeMake(ev->arg1, ev->arg2), YES)) return;
         CGPoint from = CGPointMake(NSMaxX(r) - 2, NSMaxY(r) - 2);
         CGPoint to = CGPointMake(r.origin.x + ev->arg1 - 2, r.origin.y + ev->arg2 - 2);
         post_mouse(kCGEventLeftMouseDown, from, kCGMouseButtonLeft);
@@ -364,13 +482,32 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 @property (nonatomic) uint32_t frameH;
 @property (nonatomic) BOOL dirty;
 @property (nonatomic) BOOL failed;
-@property (nonatomic) uint64_t frameCount;
+@property (nonatomic) uint64_t frameCount;      // complete frames
+@property (nonatomic) uint64_t idleCount;       // idle/blank callbacks
 @property (nonatomic, strong) NSDate *startedAt;
+@property (nonatomic, strong) NSDate *lastCallbackAt;
+@property (nonatomic, strong) NSDate *lastCompleteAt;
 @end
 @implementation LsmWindowStream
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb
         ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen) return;
+    // Only complete frames carry a valid image. Idle/blank callbacks
+    // (nothing changed) must not overwrite the latest frame, and a
+    // stream that stops calling back entirely is dead: the sync loop
+    // checks lastCallbackAt and falls back to polling instead of
+    // freezing on the last streamed frame forever.
+    @synchronized (self) { self.lastCallbackAt = [NSDate date]; }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        NSDictionary *att = (__bridge NSDictionary *)
+            CFArrayGetValueAtIndex(attachments, 0);
+        NSNumber *status = att[SCStreamFrameInfoStatus];
+        if (status && status.integerValue != SCFrameStatusComplete) {
+            @synchronized (self) { self.idleCount++; }
+            return;
+        }
+    }
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -387,6 +524,7 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
         @synchronized (self) {
             self.latestFrame = data; self.frameW = (uint32_t)w;
             self.frameH = (uint32_t)h; self.dirty = YES; self.frameCount++;
+            self.lastCompleteAt = [NSDate date];
         }
     }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -407,7 +545,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         if (g_focus_stream && fabsf(g_focus_stream.density - density) < 0.01f &&
             !g_focus_stream.failed)
             return;
-        if (g_stream_last_fail && [g_stream_last_fail timeIntervalSinceNow] > -60.0 &&
+        if (g_stream_last_fail && [g_stream_last_fail timeIntervalSinceNow] > -2.0 &&
             (!g_focus_stream || g_focus_stream.failed))
             return; // back off after a dead stream; polling meanwhile
         if (g_focus_stream.stream)
@@ -431,9 +569,9 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.height = (size_t)MAX(1, lround(display.height * density));
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
-        cfg.scalesToFit = YES;
+        cfg.scalesToFit = NO;
         cfg.minimumFrameInterval = CMTimeMake(1, 60);
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 8;
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
                                               configuration:cfg delegate:ws];
         NSError *err = nil;
@@ -455,14 +593,30 @@ static void sync_visible_windows(int fd) {
     static NSDate *lastSync = nil;
     static double tickMsAccum = 0; static int tickCount = 0;
     NSDate *syncStart = [NSDate date];
+    if (!g_stat_since) g_stat_since = syncStart;
     if (lastSync) {
         tickMsAccum += [syncStart timeIntervalSinceDate:lastSync] * 1000;
-        if (++tickCount >= 300) {
-            NSLog(@"[lsm-guest-agent] sync tick avg %.1f ms", tickMsAccum / tickCount);
-            tickMsAccum = 0; tickCount = 0;
-        }
+        tickCount++;
     }
     lastSync = syncStart;
+    if ([syncStart timeIntervalSinceDate:g_stat_since] >= 5.0) {
+        double secs = [syncStart timeIntervalSinceDate:g_stat_since];
+        NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
+              "frames=%.1f/s bytes=%.2fMB/s stream_complete=%llu idle=%llu",
+              tickCount ? tickMsAccum / tickCount : 0,
+              g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
+              g_stat_frames_sent / secs,
+              g_stat_bytes_sent / secs / 1048576.0,
+#if LSM_HAVE_SCK
+              g_focus_stream ? g_focus_stream.frameCount : 0,
+              g_focus_stream ? g_focus_stream.idleCount : 0);
+#else
+              0ULL, 0ULL);
+#endif
+        g_stat_since = syncStart; tickMsAccum = 0; tickCount = 0;
+        g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
+        g_stat_capture_ms = 0; g_stat_captures = 0;
+    }
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -501,6 +655,8 @@ static void sync_visible_windows(int fd) {
             [owner isEqualToString:@"Dock"] ||
             [owner isEqualToString:@"Control Center"] ||
             [owner isEqualToString:@"Notification Center"] ||
+            [owner isEqualToString:@"UserNotificationCenter"] ||
+            [owner isEqualToString:@"universalAccessAuthWarn"] ||
             [owner isEqualToString:@"lsm-guest-agent"]) continue;
 
         uint64_t wid = [info[(id)kCGWindowNumber] unsignedLongLongValue];
@@ -510,6 +666,7 @@ static void sync_visible_windows(int fd) {
         CGRect rect = CGRectZero;
         if (boundsDict) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect);
         if (rect.size.width < 16 || rect.size.height < 16) continue;
+        if (pid == 0) continue; // system pills/fragments, not app windows
         // Menu-bar / status-item fragments (search, input menu, clock,
         // Wi-Fi, ...) are not app windows: never show them rootless.
         // Right-click menus (101), dialogs, sheets and popovers below
@@ -560,10 +717,23 @@ static void sync_visible_windows(int fd) {
         }
         desc.title_len = titleLen;
 
-        NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
-        [buf appendBytes:&desc length:sizeof(desc)];
-        if (titleLen > 0) [buf appendBytes:titleUtf8 length:titleLen];
-        send_frame(fd, 2 /* Window */, 0x0102 /* WindowUpdated */, buf.bytes, (uint32_t)buf.length);
+        // Descriptors only when something changed (or every ~2 s as a
+        // heartbeat): re-sending every window every tick churned the
+        // host compositor and the link for no visible gain.
+        static NSMutableDictionary<NSNumber *, NSString *> *descCache = nil;
+        if (!descCache) descCache = [NSMutableDictionary dictionary];
+        char sigBuf[640];
+        snprintf(sigBuf, sizeof(sigBuf), "%d,%d,%d,%d,%d,%u,%.2f,%s",
+            desc.x, desc.y, desc.width, desc.height, desc.focused,
+            desc.style_flags, desc.scale_factor, titleUtf8);
+        NSString *sig = [NSString stringWithUTF8String:sigBuf];
+        if (![descCache[@(wid)] isEqualToString:sig] || (syncTick % 120) == 0) {
+            descCache[@(wid)] = sig;
+            NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
+            [buf appendBytes:&desc length:sizeof(desc)];
+            if (titleLen > 0) [buf appendBytes:titleUtf8 length:titleLen];
+            send_frame(fd, 2 /* Window */, 0x0102 /* WindowUpdated */, buf.bytes, (uint32_t)buf.length);
+        }
 
         // Focused window and transient surfaces capture every tick;
         // unfocused windows every 3rd tick so animation in the window
@@ -579,8 +749,25 @@ static void sync_visible_windows(int fd) {
 
 #if LSM_HAVE_SCK
     ensure_focus_stream(focusedWid, focusedRect, g_capture_density);
+    // A stream is usable only while it keeps calling back. The old
+    // check (frameCount > 0 once) froze rootless windows on the last
+    // streamed frame when the stream went silent after login.
+    BOOL streamLive = NO;
     if (g_focus_stream && g_focus_stream.frameCount > 0) {
+        NSDate *last = nil;
+        @synchronized (g_focus_stream) { last = g_focus_stream.lastCallbackAt; }
+        streamLive = last && [last timeIntervalSinceNow] > -1.2;
+        if (!streamLive && !g_focus_stream.failed &&
+            [g_focus_stream.startedAt timeIntervalSinceNow] < -3.0) {
+            NSLog(@"[lsm-guest-agent] display stream silent; polling fallback");
+            [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
+            g_focus_stream.failed = YES;
+            g_stream_last_fail = [NSDate date];
+        }
+    }
+    if (streamLive) {
         NSData *full = nil; uint32_t fw = 0, fh2 = 0;
+        float streamDensity = g_focus_stream.density;
         @synchronized (g_focus_stream) {
             if (g_focus_stream.dirty) {
                 full = g_focus_stream.latestFrame;
@@ -589,41 +776,40 @@ static void sync_visible_windows(int fd) {
             }
         }
         if (full) {
-            // Crop every window from the display frame (row memcpy).
+            // Crop every window from the display frame. Crop math uses
+            // the density the stream was configured with, not the
+            // current request, so a scale change cannot shear frames.
             const uint8_t *src = full.bytes;
             for (NSDictionary *job in captureQueue) {
                 CGRect r = [job[@"rect"] rectValue];
-                float d = g_capture_density;
+                float d = streamDensity;
                 int32_t x = (int32_t)lround(r.origin.x * d);
                 int32_t y = (int32_t)lround(r.origin.y * d);
                 uint32_t w = (uint32_t)lround(r.size.width * d);
                 uint32_t h = (uint32_t)lround(r.size.height * d);
                 if (x < 0) { w = (uint32_t)MAX(0, (int32_t)w + x); x = 0; }
                 if (y < 0) { h = (uint32_t)MAX(0, (int32_t)h + y); y = 0; }
+                if (x >= (int32_t)fw || y >= (int32_t)fh2) continue;
                 if (x + (int32_t)w > (int32_t)fw) w = fw - (uint32_t)x;
                 if (y + (int32_t)h > (int32_t)fh2) h = fh2 - (uint32_t)y;
                 if (w == 0 || h == 0) continue;
                 uint32_t stride = w * 4;
-                NSMutableData *data = [NSMutableData dataWithLength:
-                    sizeof(LsmWindowFrameHeader) + (size_t)stride * h];
-                LsmWindowFrameHeader *fh = (LsmWindowFrameHeader *)data.mutableBytes;
-                fh->window_id = [job[@"wid"] unsignedLongLongValue];
-                fh->width = w; fh->height = h; fh->stride = stride;
-                fh->pixel_format = 0; fh->dirty_w = w; fh->dirty_h = h;
-                uint8_t *dst = (uint8_t *)data.mutableBytes + sizeof(LsmWindowFrameHeader);
+                NSMutableData *crop = [NSMutableData dataWithLength:(size_t)stride * h];
+                uint8_t *dst = crop.mutableBytes;
                 for (uint32_t row = 0; row < h; row++)
                     memcpy(dst + (size_t)row * stride,
                            src + ((size_t)(y + row) * fw + x) * 4, stride);
-                send_frame(fd, 2, 0x0103, data.bytes, (uint32_t)data.length);
+                send_window_frame(fd, [job[@"wid"] unsignedLongLongValue],
+                                  w, h, dst);
             }
         }
         captureQueue = [NSMutableArray array]; // streamed; no polling
     } else {
-        if (g_focus_stream &&
+        if (g_focus_stream && g_focus_stream.frameCount == 0 &&
             [g_focus_stream.startedAt timeIntervalSinceNow] < -3.0) {
             NSLog(@"[lsm-guest-agent] display stream no frames in 3s; polling fallback");
             [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
-            g_focus_stream.failed = YES; // ensure_* backs off 60 s
+            g_focus_stream.failed = YES; // ensure_* backs off 10 s
             g_stream_last_fail = [NSDate date];
         }
         // Polling fallback: urgent windows every tick, others 1/10.
@@ -634,38 +820,38 @@ static void sync_visible_windows(int fd) {
         captureQueue = rest;
     }
 #endif
-    // Capture pipeline: two captures in flight. Screenshot capture
-    // latency is ~100 ms in this guest; overlapping two keeps the
-    // presented rate near 20 fps instead of 10 when latency-bound.
-    // Identical frames (sampled FNV hash) are not re-sent.
+    // Capture pipeline: three captures in flight. Screenshot latency
+    // in this guest is tens of ms; overlapping captures keeps the
+    // presented rate latency-bound instead of tick-bound. Frames go
+    // through send_window_frame (identical dropped, partial row-span).
     {
         static NSMutableArray *pending = nil; // @{group, frames}
         if (!pending) pending = [NSMutableArray array];
-        // Send completed oldest captures (wait only for the oldest
-        // when two are already in flight).
-        while (pending.count >= 2) {
+        while (pending.count >= 3) {
             NSDictionary *slot = pending[0];
             dispatch_group_wait(slot[@"group"], DISPATCH_TIME_FOREVER);
             for (id frame in slot[@"frames"]) {
                 if (frame == [NSNull null]) continue;
-                NSData *data = frame;
-                send_frame(fd, 2, 0x0103, data.bytes, (uint32_t)data.length);
+                NSDictionary *f = frame;
+                send_window_frame(fd, [f[@"wid"] unsignedLongLongValue],
+                                  [f[@"w"] unsignedIntValue],
+                                  [f[@"h"] unsignedIntValue],
+                                  ((NSData *)f[@"pixels"]).bytes);
             }
             [pending removeObjectAtIndex:0];
         }
         if (captureQueue.count > 0) {
             NSUInteger qn = captureQueue.count;
-            NSMutableArray<NSData *> *frames = [NSMutableArray arrayWithCapacity:qn];
-            for (NSUInteger i = 0; i < qn; i++) [frames addObject:(id)[NSNull null]];
+            NSMutableArray *frames = [NSMutableArray arrayWithCapacity:qn];
+            for (NSUInteger i = 0; i < qn; i++) [frames addObject:[NSNull null]];
             NSArray *jobs = [captureQueue copy];
             dispatch_group_t group = dispatch_group_create();
-            static NSMutableDictionary<NSNumber *, NSNumber *> *frameHashes = nil;
-            if (!frameHashes) frameHashes = [NSMutableDictionary dictionary];
             dispatch_group_async(group,
                 dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 dispatch_apply(qn, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                                ^(size_t idx) {
                     @autoreleasepool {
+                    NSDate *capStart = [NSDate date];
                     NSDictionary *job = jobs[idx];
                     uint64_t wid = [job[@"wid"] unsignedLongLongValue];
                     CGRect rect = [job[@"rect"] rectValue];
@@ -688,42 +874,28 @@ static void sync_visible_windows(int fd) {
                     uint32_t w = (uint32_t)CGImageGetWidth(img);
                     uint32_t h = (uint32_t)CGImageGetHeight(img);
                     uint32_t stride = w * 4;
-                    if (w > 0 && h > 0 && (size_t)stride * h <= 32 * 1024 * 1024) {
-                        NSMutableData *frameData = [NSMutableData dataWithLength:sizeof(LsmWindowFrameHeader) + (size_t)stride * h];
-                        LsmWindowFrameHeader *fh = (LsmWindowFrameHeader *)frameData.mutableBytes;
-                        fh->window_id = wid; fh->width = w; fh->height = h;
-                        fh->stride = stride; fh->pixel_format = 0;
-                        fh->dirty_w = w; fh->dirty_h = h;
-                        uint8_t *pixels = (uint8_t *)frameData.mutableBytes + sizeof(LsmWindowFrameHeader);
+                    if (w > 0 && h > 0 && (size_t)stride * h <= 64 * 1024 * 1024) {
+                        NSMutableData *pixels = [NSMutableData dataWithLength:(size_t)stride * h];
                         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
                         CGContextRef ctx = CGBitmapContextCreate(
-                            pixels, w, h, 8, stride, cs,
+                            pixels.mutableBytes, w, h, 8, stride, cs,
                             kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
                         if (ctx) {
                             CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
                             CGContextRelease(ctx);
-                            uint64_t hash = 1469598103934665603ULL ^ ((uint64_t)w << 32 | h);
-                            uint32_t rows = h < 64 ? h : 64;
-                            for (uint32_t r = 0; r < rows; r++) {
-                                const uint8_t *row = pixels + (size_t)(r * h / rows) * stride;
-                                for (uint32_t x = 0; x < stride; x += 16) {
-                                    hash ^= row[x];
-                                    hash *= 1099511628211ULL;
-                                }
+                            @synchronized (frames) {
+                                frames[idx] = @{@"wid": @(wid), @"w": @(w),
+                                                @"h": @(h), @"pixels": pixels};
                             }
-                            @synchronized (frameHashes) {
-                                if ([frameHashes[@(wid)] unsignedLongLongValue] == hash) {
-                                    CGColorSpaceRelease(cs);
-                                    CGImageRelease(img);
-                                    return;
-                                }
-                                frameHashes[@(wid)] = @(hash);
-                            }
-                            @synchronized (frames) { frames[idx] = frameData; }
                         }
                         CGColorSpaceRelease(cs);
                     }
                     CGImageRelease(img);
+                    @synchronized ([NSDate class]) {
+                        g_stat_capture_ms +=
+                            -[capStart timeIntervalSinceNow] * 1000.0;
+                        g_stat_captures++;
+                    }
                     }
                 });
             });
@@ -740,6 +912,8 @@ static void sync_visible_windows(int fd) {
                        &wid, sizeof(wid));
             [g_window_bounds removeObjectForKey:known];
             [g_window_pids removeObjectForKey:known];
+            [g_prev_frames removeObjectForKey:known];
+            [g_prev_dims removeObjectForKey:known];
         }
     }
     [g_known_windows setSet:current];
@@ -857,6 +1031,17 @@ int main(int argc, const char *argv[]) {
         while (1) {
             int client = accept(listen_fd, NULL, NULL);
             if (client < 0) continue;
+            int one = 1;
+            setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            // A restarted host daemon leaves a half-dead socket: sends
+            // buffer silently and the agent never accepts the new
+            // connection. Keepalive + send-failure break fix that.
+            setsockopt(client, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            int keepIdle = 5;
+            setsockopt(client, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, sizeof(keepIdle));
+            int bufSize = 4 * 1024 * 1024;
+            setsockopt(client, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+            setsockopt(client, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
             NSLog(@"[lsm-guest-agent] Host connected.");
 
             NSInteger lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
@@ -865,12 +1050,12 @@ int main(int argc, const char *argv[]) {
                 @autoreleasepool {
                     // Report Screen Recording permission state; the user
                     // grants it in macOS Settings. Never request or bypass.
-                    if ((permTick++ % 60) == 0) {
+                    if ((permTick++ % 300) == 0) {
                         int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
                         int ax = AXIsProcessTrusted() ? 1 : 0;
                         int post = CGPreflightPostEventAccess() ? 1 : 0;
                         int state = granted | (ax << 1) | (post << 2);
-                        if (state != lastPerm) {
+                        if (state != lastPerm || (permTick % 300) == 1) {
                             lastPerm = state;
                             char msg[160];
                             snprintf(msg, sizeof(msg),
@@ -885,7 +1070,9 @@ int main(int argc, const char *argv[]) {
                         }
                     }
                     if (!drain_input(client, &lastPasteboardCount)) break;
+                    g_send_failed = NO;
                     sync_visible_windows(client);
+                    if (g_send_failed) break; // host gone; accept anew
 
                     // Sync macOS clipboard -> Windows host
                     NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -903,11 +1090,13 @@ int main(int argc, const char *argv[]) {
                     // queue behind mouse moves), then pace ~60 Hz.
                     if (!drain_input(client, &lastPasteboardCount)) break;
                     fd_set rfds; FD_ZERO(&rfds); FD_SET(client, &rfds);
-                    struct timeval tv = {0, 8000};
+                    struct timeval tv = {0, 4000};
                     select(client + 1, &rfds, NULL, NULL, &tv);
                 }
             }
             close(client);
+            [g_prev_frames removeAllObjects];
+            [g_prev_dims removeAllObjects];
             NSLog(@"[lsm-guest-agent] Host disconnected.");
         }
     }

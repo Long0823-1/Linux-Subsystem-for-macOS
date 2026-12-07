@@ -302,6 +302,9 @@ struct Daemon{
    cb.on_scroll=[this](const lsm::proto::InputScrollEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputScroll,&e,sizeof(e));};
    cb.on_window_action=[this](const lsm::proto::WindowActionEvent& e){bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::WindowAction,&e,sizeof(e));};
    cb.on_focus_lost=[this](uint64_t){};
+   cb.on_input_text=[this](uint64_t,const std::string& text){
+     bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputText,
+                       text.data(),static_cast<uint32_t>(text.size()));};
    std::string err;
    if(!compositor.start(cb,err)){
      daemon_log("compositor start failed: "+err);
@@ -755,6 +758,7 @@ struct Daemon{
     <<",\"rootless_backend_active\":\""<<compositor.active_backend()<<"\""
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
     <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
+    <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
     <<",\"host_scale\":"<<compositor.host_scale()
     <<",\"effective_scale\":"<<compositor.effective_scale()
     <<",\"guest_density\":"<<compositor.guest_density()
@@ -778,7 +782,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\"}"
     <<"}";
    return o.str();
  }
@@ -1489,7 +1493,40 @@ struct Daemon{
        settings.rootless_scale=scale;save_settings();
        compositor.set_scale_pref(scale);compositor.refresh_windows();
      }
-     if(kv.count("cpus")||kv.count("memory_mib")){
+     if(kv.count("guest_resolution")){
+      // Guest framebuffer size in vm.toml [display]. 3840x2160 lets
+      // macOS pick a HiDPI "looks like 1920x1080" mode, which is what
+      // makes rootless capture truly sharp on a scaled host display;
+      // at 1920x1080 the guest is 1x and WindowServer upscales.
+      std::string res=kv["guest_resolution"];
+      static const char* allowed[]={"1280x720","1600x900","1920x1080",
+        "2560x1440","3200x1800","3840x2160"};
+      bool ok=false;for(auto a:allowed)if(res==a)ok=true;
+      if(!ok){code=400;return err_json("guest resolution must be one of 1280x720, 1600x900, 1920x1080, 2560x1440, 3200x1800, 3840x2160");}
+      fs::path toml_path=dir/"vm.toml";
+      std::string toml=read_file(toml_path);
+      if(toml.empty()){code=409;return err_json("vm.toml not found for "+name);}
+      std::string backup=toml_path.string()+".bak-resolution-"+
+        std::to_string(static_cast<long long>(std::time(nullptr)));
+      {std::ofstream b(backup,std::ios::trunc);b<<toml;}
+      std::string out;bool in_display=false,done=false;
+      std::istringstream lines(toml);std::string line;
+      while(std::getline(lines,line)){
+        std::string t=line;
+        if(t=="[display]")in_display=true;
+        else if(!t.empty()&&t[0]=='[')in_display=false;
+        if(in_display&&!done&&t.rfind("resolution",0)==0){
+          line="resolution = \""+res+"\"";done=true;
+        }
+        out+=line+"\n";
+      }
+      if(!done)out+="\n[display]\nresolution = \""+res+"\"\n";
+      fs::path tmp=toml_path;tmp+=".tmp-lsm";
+      {std::ofstream f(tmp,std::ios::trunc);f<<out;if(!f){code=500;return err_json("could not write vm.toml");}}
+      std::error_code ec;fs::rename(tmp,toml_path,ec);
+      if(ec){code=500;return err_json("could not replace vm.toml");}
+    }
+    if(kv.count("cpus")||kv.count("memory_mib")){
        std::string toml=read_file(dir/"vm.toml");
        auto toml_ll=[&](const std::string& k,long long fallback){
          long long v=fallback;return parse_ll(toml_value(toml,k),v)?v:fallback;
@@ -2289,13 +2326,36 @@ struct Daemon{
       if(pos!=std::string::npos){auto e=body.find('"',pos+10);
         if(e!=std::string::npos)action=body.substr(pos+10,e-pos-10);}}
      uint64_t wid=static_cast<uint64_t>(geti("window_id"));
+     if(action=="text"){
+       // Host-IME commit path without a physical IME: same InputText
+       // frame the text-input-v3 commit handler sends.
+       std::string text=json_string(body,"text");
+       if(text.empty()){code=400;return err_json("text action needs a text field");}
+       bridge.send_frame(lsm::proto::Channel::Window,lsm::proto::MsgType::InputText,
+                         text.data(),static_cast<uint32_t>(text.size()));
+       return ok_json(true,",\"action\":\"text\"");
+     }
      bool ok=compositor.inject_input_for_test(wid,action,
        static_cast<int>(geti("x")),static_cast<int>(geti("y")),
        static_cast<int>(geti("arg")));
      if(!ok){code=409;return err_json("input-test failed: unknown window or action '"+action+"'");}
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
    }
-   if(path=="/api/stream/status")return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";
+   if(path=="/api/stream/status"){
+     static uint64_t prev_presented=0;
+     static std::chrono::steady_clock::time_point prev_at{};
+     uint64_t presented=compositor.presented_total();
+     auto now=std::chrono::steady_clock::now();
+     double fps=0;
+     if(prev_at.time_since_epoch().count()){
+       double secs=std::chrono::duration<double>(now-prev_at).count();
+       if(secs>0.2)fps=static_cast<double>(presented-prev_presented)/secs;
+     }
+     if(!prev_at.time_since_epoch().count()||
+        std::chrono::duration<double>(now-prev_at).count()>0.2){
+       prev_presented=presented;prev_at=now;
+     }
+     return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";}
    code=404;return err_json("unknown route: "+method+" "+path);
  }
  double last_density_sent=0;

@@ -979,7 +979,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   {std::ofstream f(payload/"authorized_keys",std::ios::trunc);
    f<<read_all(key.string()+".pub");}
   {std::ofstream f(payload/"VERSION.txt",std::ios::trunc);
-   f<<"Linux Subsystem for macOS guest agent\nversion: 0.2.9\n";}
+   f<<"Linux Subsystem for macOS guest agent\nversion: 0.3.0\n";}
 
   set(ProvState::BootingRecovery,-1,"Restarting macOS into Recovery",
       "Granting Accessibility/PostEvent and enabling Remote Login offline");

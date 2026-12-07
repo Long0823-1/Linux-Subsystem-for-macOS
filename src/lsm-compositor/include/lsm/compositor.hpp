@@ -55,6 +55,10 @@ struct InputCallbacks {
     // Keyboard focus left the app windows for a Windows window (Start menu, Alt+Tab, Win+Shift+S
     // ...). Keys and buttons still held go up there, so the runtime never sees them released.
     std::function<void(uint64_t window_id)> on_focus_lost;
+    // Host IME committed text (Wayland text-input-v3 commit_string),
+    // UTF-8. The guest injects it as unicode key events, so Japanese
+    // etc. composition on the host lands in the macOS app.
+    std::function<void(uint64_t window_id, const std::string& utf8)> on_input_text;
 };
 
 // Translates a Windows VK code to a macOS Carbon/CGKeyCode virtual keycode
@@ -112,7 +116,10 @@ public:
     bool present_bgra_frame(uint64_t window_id, uint32_t width, uint32_t height,
                             uint32_t stride, const uint8_t* bgra_pixels,
                             uint32_t dirty_x = 0, uint32_t dirty_y = 0,
-                            uint32_t dirty_w = 0, uint32_t dirty_h = 0);
+                            uint32_t dirty_w = 0, uint32_t dirty_h = 0,
+                            bool dirty_payload = false);
+    uint64_t presented_total() const;  // frames presented, all windows
+    bool ime_active() const;           // host text-input-v3 bound+enabled
 
     // Benchmarks real DirectComposition hardware frame submission latency (microseconds)
     struct PerfMetrics {

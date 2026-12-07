@@ -120,6 +120,15 @@
               <option value="1.75">175%</option>
               <option value="2">200%</option>
             </select></div>
+          <div class="row"><div><div class="row-title">Guest display resolution</div><div class="row-sub" id="vm-resolution-note">Framebuffer size macOS sees. 3840x2160 enables a HiDPI "looks like 1920x1080" mode for sharp rootless windows on scaled displays. Applies at next VM start; vm.toml is backed up first.</div></div>
+            <select id="vm-guest-resolution" aria-label="Guest display resolution">
+              <option value="1280x720">1280x720</option>
+              <option value="1600x900">1600x900</option>
+              <option value="1920x1080">1920x1080</option>
+              <option value="2560x1440">2560x1440</option>
+              <option value="3200x1800">3200x1800</option>
+              <option value="3840x2160">3840x2160 (HiDPI)</option>
+            </select></div>
         </div>
       </section>
       <section class="group">
