@@ -1298,7 +1298,12 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
             pendingMove = *(const LsmInputMouseMoveEvent *)payload;
             haveMove = YES;
         } else {
-            g_last_input_at = CACurrentMediaTime();
+            // Only real user input counts for stream-death detection:
+            // the host resends capture density periodically, and
+            // counting it restarted the stream in a loop at idle.
+            if (hdr.type == 0x0120 || hdr.type == 0x0122 ||
+                hdr.type == 0x0123 || hdr.type == 0x0124)
+                g_last_input_at = CACurrentMediaTime();
             if (haveMove) { inject_mouse_move(&pendingMove); haveMove = NO; }
             if (hdr.type == 0x0120 && hdr.payload_size == sizeof(LsmInputKeyEvent)) {
                 inject_key_event((const LsmInputKeyEvent *)payload);
@@ -1400,6 +1405,13 @@ int main(int argc, const char *argv[]) {
             setsockopt(client, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
             setsockopt(client, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
             NSLog(@"[lsm-guest-agent] Host connected.");
+            // A restarted host daemon has no window state: clear the
+            // descriptor cache so every window is re-announced, or
+            // rootless windows stay missing until they change.
+            [g_desc_cache removeAllObjects];
+            [g_known_windows removeAllObjects];
+            [g_prev_frames removeAllObjects];
+            [g_prev_dims removeAllObjects];
 
             NSInteger lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
             int lastPerm = -1; int permTick = 0;
