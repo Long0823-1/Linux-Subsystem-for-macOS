@@ -797,6 +797,22 @@ void Provisioner::run(){
  }
  set(ProvState::Finishing,98,"Finishing touches","Creating Linux shortcuts for macOS apps");
  {
+   // Persist the guest SSH target so Refresh apps works after fresh
+   // install without environment variables (same file offline repair
+   // writes for imported systems).
+   std::error_code ec;
+   fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
+   fs::create_directories(cfg.parent_path(),ec);
+   std::ofstream out(cfg);
+   if(out){
+     out<<"target="<<fresh_settings_.username<<"@127.0.0.1\n";
+     out<<"key="<<fresh_install_ssh_key_path(root_)<<"\n";
+     out<<"user="<<fresh_settings_.username<<"\n";
+     out.close();
+     fs::permissions(cfg,fs::perms::owner_read|fs::perms::owner_write,ec);
+   }
+ }
+ {
    AppRegistry registry;int synced=0;std::string sync_err;
    if(sync_guest_apps(registry,ssh_port_,fresh_settings_.username+"@127.0.0.1",
                       fresh_install_ssh_key_path(root_),synced,sync_err))
