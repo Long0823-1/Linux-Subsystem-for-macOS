@@ -1921,13 +1921,17 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  {
    double dens=e.desc.bounds.width>0?
      static_cast<double>(w)/e.desc.bounds.width:1.0;
-   double rpt=(e.desc.style_flags&0x20)?8.0:12.0;
+   // Tahoe windows have a larger corner radius than 12pt, and the
+   // captured 1px border stroke/shadow just inside the arc showed as
+   // a blue fringe. Use 18pt and erode the mask by ~1.5 capture px.
+   double rpt=(e.desc.style_flags&0x20)?10.0:18.0;
    int r=static_cast<int>(std::lround(rpt*dens));
    r=std::min(r,std::min(static_cast<int>(w),static_cast<int>(h))/2);
-   if(r>1){
+   if(r>2){
+     double rr=static_cast<double>(r)-1.5;
      for(int cy=0;cy<r;++cy)for(int cx=0;cx<r;++cx){
        double dx=r-cx-0.5,dy=r-cy-0.5;
-       if(dx*dx+dy*dy<=static_cast<double>(r)*r)continue;
+       if(dx*dx+dy*dy<=rr*rr)continue;
        auto clear=[&](uint32_t px,uint32_t py){
          if(px<w&&py<h)e.pixels[static_cast<size_t>(py)*stride+px*4+3]=0;};
        clear(cx,cy);clear(w-1-cx,cy);clear(cx,h-1-cy);clear(w-1-cx,h-1-cy);
