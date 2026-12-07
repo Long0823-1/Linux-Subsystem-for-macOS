@@ -482,8 +482,14 @@ struct Daemon{
      if(ok){
        std::string icon=(fs::path(apps.icon_cache_dir())/(info.id+".png")).string();
        if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
-       std::string shortcut_icon=fs::exists(icon)?icon:
-         (fs::exists(fs::path(root)/"manager"/"lsm.png")?(fs::path(root)/"manager"/"lsm.png").string():"");
+       std::string shortcut_icon=fs::exists(icon)?icon:"";
+       if(shortcut_icon.empty()){
+         for(auto& cand:{fs::path(root)/"manager"/"lsm.png",
+                         fs::path(lsm::core::linux_home_dir())/".local/share/lsm/manager/lsm.png",
+                         fs::path(lsm::core::linux_home_dir())/".local/share/lsm/guest-agent/lsm.png",
+                         fs::path(lsm::core::linux_home_dir())/".local/share/icons/hicolor/256x256/apps/lsm.png"})
+           if(fs::exists(cand)){shortcut_icon=cand.string();break;}
+       }
        std::string out;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,shortcut_icon,out);
      }
      std::lock_guard<std::mutex> lk(install.mu);
