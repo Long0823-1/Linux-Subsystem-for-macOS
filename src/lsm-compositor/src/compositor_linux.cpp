@@ -1617,7 +1617,9 @@ struct RootlessCompositor::Impl{
 RootlessCompositor::RootlessCompositor():impl_(std::make_unique<Impl>()){}
 RootlessCompositor::~RootlessCompositor(){stop();}
 bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
- if(impl_->running)return true; impl_->cb=std::move(callbacks);
+ if(impl_->running)return true;
+ if(impl_->pump.joinable())impl_->pump.join();
+ impl_->cb=std::move(callbacks);
  impl_->started_pref=impl_->backend_pref;
  impl_->backend_note.clear();
  bool want_wayland=impl_->backend_pref=="wayland"||

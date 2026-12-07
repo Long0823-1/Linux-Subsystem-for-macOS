@@ -156,6 +156,7 @@ struct Daemon{
  Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;ExportJob export_job;std::thread export_thread;
  std::atomic<int> next_job{1};
  std::set<std::string> attached_usb;std::mutex mu;
+ std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
    load_settings();build_cfg();
@@ -274,6 +275,10 @@ struct Daemon{
    }
  }
  bool ensure_compositor(){
+   // The daemon tick and HTTP handlers both call this; concurrent
+   // stop/start raced on the compositor pump thread assignment and
+   // terminated the daemon on backend switch.
+   std::lock_guard<std::mutex> compositor_lk(compositor_mu);
    recover_graphical_env();
    compositor.set_backend_pref(settings.rootless_backend);
    compositor.set_scale_pref(settings.rootless_scale);
