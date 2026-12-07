@@ -1555,11 +1555,15 @@ struct RootlessCompositor::Impl{
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Resize);
          double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_w/zoom);ae.arg2=static_cast<int>(e.client_h/zoom);cb.on_window_action(ae);}}}
-      while(dpy&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
+      // Cap events per pass: our own move/resize generates ConfigureNotify
+      // events, and draining unboundedly under mu starved every HTTP
+      // caller (backend switch appeared to hang the daemon at ~40% CPU).
+      int event_budget=64;
+      while(dpy&&event_budget-->0&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
        if(x.filter_event&&x.filter_event(&ev,0))continue; // IM consumed it
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
-       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;x_assign_monitors_locked(true);}}
+       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()&&(wi->second.client_w!=ev.xconfigure.width||wi->second.client_h!=ev.xconfigure.height||wi->second.client_x!=ev.xconfigure.x||wi->second.client_y!=ev.xconfigure.y)){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;x_assign_monitors_locked(true);}}
        else if(ev.type==KeyPress&&cb.on_input_text&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&wi->second.xic!=nullptr;}()){
          auto wi=wins.find(id);char buf[256];KeySym ks=0;int status=0;
          int n=x.utf8_lookup_string(wi->second.xic,&ev.xkey,buf,sizeof(buf)-1,&ks,&status);
@@ -1604,7 +1608,9 @@ struct RootlessCompositor::Impl{
        }
       }
      }
-     if(!any)std::this_thread::sleep_for(std::chrono::milliseconds(8));
+     // Always yield briefly so HTTP/bridge threads can take mu even
+     // under a continuous X event stream.
+     std::this_thread::sleep_for(std::chrono::milliseconds(any?1:8));
    }
  }
 };
