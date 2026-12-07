@@ -425,10 +425,17 @@ int main(int argc, const char *argv[]) {
                     // grants it in macOS Settings. Never request or bypass.
                     if ((permTick++ % 60) == 0) {
                         int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
-                        if (granted != lastPerm) {
-                            lastPerm = granted;
-                            const char *msg = granted ? "screen_recording=granted"
-                                                      : "screen_recording=denied";
+                        int ax = AXIsProcessTrusted() ? 1 : 0;
+                        int post = CGPreflightPostEventAccess() ? 1 : 0;
+                        int state = granted | (ax << 1) | (post << 2);
+                        if (state != lastPerm) {
+                            lastPerm = state;
+                            char msg[160];
+                            snprintf(msg, sizeof(msg),
+                                "screen_recording=%s accessibility=%s post_event=%s",
+                                granted ? "granted" : "denied",
+                                ax ? "granted" : "denied",
+                                post ? "granted" : "denied");
                             send_frame(client, 1 /* Control */, 0x0017 /* GuestStats */,
                                        msg, (uint32_t)strlen(msg));
                         }

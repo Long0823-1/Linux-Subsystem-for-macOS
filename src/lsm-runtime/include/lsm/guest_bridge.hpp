@@ -30,6 +30,8 @@ public:
     bool is_connected() const noexcept { return connected_.load(); }
     // -1 unknown, 0 denied (user must grant in macOS Settings), 1 granted
     int screen_recording() const noexcept { return screen_recording_.load(); }
+    int accessibility() const noexcept { return accessibility_.load(); }
+    int post_event() const noexcept { return post_event_.load(); }
     uint64_t frames_received() const noexcept { return frames_rx_.load(); }
     uint64_t events_sent() const noexcept { return events_tx_.load(); }
 
@@ -46,6 +48,8 @@ private:
     uint16_t port_ = 4445;
     std::atomic<bool> running_{false};
     std::atomic<int> screen_recording_{-1};
+    std::atomic<int> accessibility_{-1};
+    std::atomic<int> post_event_{-1};
     std::atomic<bool> connected_{false};
     std::atomic<uint64_t> frames_rx_{0};
     std::atomic<uint64_t> events_tx_{0};

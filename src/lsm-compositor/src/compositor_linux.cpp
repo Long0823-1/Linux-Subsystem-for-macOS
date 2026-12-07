@@ -47,6 +47,7 @@ struct XApi{
  int (*next_event)(Display*,XEvent*)=nullptr; Atom (*intern_atom)(Display*,const char*,int)=nullptr;
  int (*set_wm_protocols)(Display*,Window,Atom*,int)=nullptr; KeySym (*lookup_keysym)(XKeyEvent*,int)=nullptr;
  int (*connection_number)(Display*)=nullptr;
+ int (*change_property)(Display*,Window,Atom,Atom,int,int,const unsigned char*,int)=nullptr;
  template<typename T> bool sym(T& fn,const char* n){fn=reinterpret_cast<T>(dlsym(lib,n));return fn!=nullptr;}
  bool load(std::string& err){
    lib=dlopen("libX11.so.6",RTLD_NOW|RTLD_LOCAL); if(!lib){err=dlerror()?dlerror():"libX11.so.6 not found";return false;}
@@ -57,7 +58,7 @@ struct XApi{
      &&sym(create_gc,"XCreateGC")&&sym(free_gc,"XFreeGC")&&sym(create_image,"XCreateImage")&&sym(put_image,"XPutImage")
      &&sym(destroy_image,"XDestroyImage")&&sym(flush,"XFlush")&&sym(pending,"XPending")&&sym(next_event,"XNextEvent")
      &&sym(intern_atom,"XInternAtom")&&sym(set_wm_protocols,"XSetWMProtocols")&&sym(lookup_keysym,"XLookupKeysym")
-     &&sym(connection_number,"XConnectionNumber");
+     &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
    if(!ok)err="libX11 missing required symbols"; return ok;
  }
 };
@@ -94,6 +95,8 @@ struct RootlessCompositor::Impl{
    proto::WindowDescriptor desc{}; std::string title; Window win=0; GC gc=nullptr;
    std::vector<uint8_t> pixels; uint32_t pw=0,ph=0,stride=0; uint64_t frames=0; int client_w=0,client_h=0;
    int requested_w=0,requested_h=0; std::chrono::steady_clock::time_point resize_sent{};
+   int client_x=0,client_y=0,requested_x=0,requested_y=0;
+   std::chrono::steady_clock::time_point move_sent{};
  };
  InputCallbacks cb; XApi x; Display* dpy=nullptr; int screen=0; Atom wm_delete=0,wm_protocols=0;
  std::atomic<bool> running{false}; std::thread pump; mutable std::recursive_mutex mu;
@@ -113,6 +116,12 @@ struct RootlessCompositor::Impl{
      {std::lock_guard<std::recursive_mutex> lk(mu);
       if(cb.on_window_action){auto now=std::chrono::steady_clock::now();
        for(auto&kv:wins){auto&e=kv.second;
+        if(e.client_w>0&&(std::abs(e.client_x-e.desc.bounds.x)>2||std::abs(e.client_y-e.desc.bounds.y)>2)&&
+           (e.client_x!=e.requested_x||e.client_y!=e.requested_y)&&
+           now-e.move_sent>std::chrono::milliseconds(250)){
+         e.requested_x=e.client_x;e.requested_y=e.client_y;e.move_sent=now;
+         proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Move);
+         ae.arg1=e.client_x;ae.arg2=e.client_y;cb.on_window_action(ae);}
         if(e.client_w>0&&e.client_h>0&&(e.client_w!=e.requested_w||e.client_h!=e.requested_h)&&
            (std::abs(e.client_w-e.desc.bounds.width)>2||std::abs(e.client_h-e.desc.bounds.height)>2)&&
            now-e.resize_sent>std::chrono::milliseconds(250)){
@@ -122,7 +131,7 @@ struct RootlessCompositor::Impl{
       while(dpy&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
-       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;}}
+       else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()){wi->second.client_w=ev.xconfigure.width;wi->second.client_h=ev.xconfigure.height;wi->second.client_x=ev.xconfigure.x;wi->second.client_y=ev.xconfigure.y;}}
        else if((ev.type==KeyPress||ev.type==KeyRelease)&&cb.on_key){
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;cb.on_key(ke);
@@ -188,15 +197,41 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    impl_->x.select_input(impl_->dpy,e.win,KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|ExposureMask|StructureNotifyMask|FocusChangeMask);
    Atom proto_atom=impl_->wm_delete;impl_->x.set_wm_protocols(impl_->dpy,e.win,&proto_atom,1);
    impl_->by_win[e.win]=desc.window_id;e.client_w=w;e.client_h=h;
+   e.client_x=desc.bounds.x;e.client_y=desc.bounds.y;
+   e.requested_x=desc.bounds.x;e.requested_y=desc.bounds.y;
+   // No Linux WM decoration: the macOS window keeps its own title bar and
+   // traffic lights; move/resize/close happen through guest input on that
+   // chrome and the descriptor stream moves this X window to match.
+   {
+     struct MotifHints{unsigned long flags,functions,decorations;long input_mode;unsigned long status;};
+     MotifHints hints{2 /*MWM_HINTS_DECORATIONS*/,0,0 /*no decorations*/,0,0};
+     Atom motif=impl_->x.intern_atom(impl_->dpy,"_MOTIF_WM_HINTS",0);
+     impl_->x.change_property(impl_->dpy,e.win,motif,motif,32,0,
+         reinterpret_cast<const unsigned char*>(&hints),5);
+   }
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
  } else {
    bool resize_pending=(e.requested_w>0&&(std::abs(w-e.requested_w)>2||std::abs(h-e.requested_h)>2)&&
                         std::chrono::steady_clock::now()-e.resize_sent<std::chrono::seconds(3));
-   if(!resize_pending)impl_->x.move_resize_window(impl_->dpy,e.win,desc.bounds.x,desc.bounds.y,static_cast<unsigned>(w),static_cast<unsigned>(h));
-   else impl_->x.move_window(impl_->dpy,e.win,desc.bounds.x,desc.bounds.y);
+   bool move_pending=((std::abs(desc.bounds.x-e.requested_x)>2||std::abs(desc.bounds.y-e.requested_y)>2)&&
+                      std::chrono::steady_clock::now()-e.move_sent<std::chrono::seconds(3));
+   int target_x=move_pending?e.client_x:desc.bounds.x;
+   int target_y=move_pending?e.client_y:desc.bounds.y;
+   if(!resize_pending)impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
+   else impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
  }
- impl_->x.store_name(impl_->dpy,e.win,title.empty()?"LSM":title.c_str());impl_->x.flush(impl_->dpy);return true;
+ {
+   // XStoreName is Latin-1 (Japanese titles mojibake); _NET_WM_NAME is UTF-8.
+   std::string name=title.empty()?"LSM":title;
+   Atom net_name=impl_->x.intern_atom(impl_->dpy,"_NET_WM_NAME",0);
+   Atom utf8=impl_->x.intern_atom(impl_->dpy,"UTF8_STRING",0);
+   impl_->x.change_property(impl_->dpy,e.win,net_name,utf8,8,0,
+       reinterpret_cast<const unsigned char*>(name.data()),
+       static_cast<int>(name.size()));
+   impl_->x.store_name(impl_->dpy,e.win,name.c_str());
+ }
+ impl_->x.flush(impl_->dpy);return true;
 }
 bool RootlessCompositor::destroy_window(uint64_t id){
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);auto it=impl_->wins.find(id);if(it==impl_->wins.end())return false;

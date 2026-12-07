@@ -52,6 +52,10 @@ void GuestBridge::io_loop(){
      std::string msg(payload.begin(),payload.end());
      if(msg.find("screen_recording=granted")!=std::string::npos)screen_recording_=1;
      else if(msg.find("screen_recording=denied")!=std::string::npos)screen_recording_=0;
+     if(msg.find("accessibility=granted")!=std::string::npos)accessibility_=1;
+     else if(msg.find("accessibility=denied")!=std::string::npos)accessibility_=0;
+     if(msg.find("post_event=granted")!=std::string::npos)post_event_=1;
+     else if(msg.find("post_event=denied")!=std::string::npos)post_event_=0;
    }else if(type==proto::MsgType::ClipboardData){
      if(!payload.empty())clipboard_.set_host_text(std::string(reinterpret_cast<const char*>(payload.data()),payload.size()));
    }else if(type==proto::MsgType::AudioPcmOut){
@@ -59,7 +63,7 @@ void GuestBridge::io_loop(){
        if(need>0&&need<=avail)audio_.write_float_pcm(reinterpret_cast<const float*>(payload.data()+sizeof(ah)),ah.frame_count);}
    }
   }
-  connected_=false;screen_recording_=-1;
+  connected_=false;screen_recording_=-1;accessibility_=-1;post_event_=-1;
   // Guest gone (stop/restart/crash): do not keep listing its windows.
   compositor_.clear_windows();
   {std::lock_guard<std::mutex> lk(send_mutex_);if(sock_!=~static_cast<uintptr_t>(0)){::close(static_cast<int>(sock_));sock_=~static_cast<uintptr_t>(0);}}

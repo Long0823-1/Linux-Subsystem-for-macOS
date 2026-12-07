@@ -63,6 +63,7 @@ else
   cp "$BUILD_DIR/bin/lsm" "$BUILD_DIR/bin/lsmlaunch" "$BUILD_DIR/bin/lsmd" "$PREFIX/bin/"
   cp -R "$SRC_DIR/src/lsm-manager/." "$PREFIX/share/lsm/manager/"
   cp "$SRC_DIR/packaging/linux/lsm.desktop" "$SRC_DIR/packaging/linux/lsmd.service" "$PREFIX/share/lsm/"
+  sed -n 's/.*kLsmVersion = "\([^"]*\)".*/\1/p' "$SRC_DIR/src/lsm-runtime/include/lsm/version.hpp" > "$PREFIX/share/lsm/VERSION"
   cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$SRC_DIR/packaging/linux/preserve-settings.sh" "$PREFIX/share/lsm/"
   chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh" "$PREFIX/share/lsm/preserve-settings.sh"
   cp "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-setup.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-stage-installer.sh" "$PREFIX/share/lsm/guest/"

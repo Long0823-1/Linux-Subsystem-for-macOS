@@ -39,10 +39,9 @@
     </header>
 
     <div id="perm-banner" class="perm-banner" hidden role="alert">
-      <strong>Screen recording permission needed.</strong>
-      <span>Rootless app windows stay black until <b>lsm-guest-agent</b> is allowed in
-      macOS Settings &gt; Privacy &amp; Security &gt; Screen &amp; System Audio Recording.
-      LSM detects the grant automatically — no restart of this app needed.</span>
+      <strong id="perm-title">Permission needed.</strong>
+      <span id="perm-body">Rootless windows need <b>lsm-guest-agent</b> allowed in macOS
+      Privacy &amp; Security. LSM detects the grant automatically.</span>
       <span id="perm-state"></span>
     </div>
     <div class="apps-toolbar">

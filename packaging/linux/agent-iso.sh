@@ -73,6 +73,7 @@ inputs() {
     "guest-agent/com.lsm.guestagent.plist" \
     "guest-agent/lsm-session-policy.sh" \
     "guest-agent/install-in-guest-linux.sh" \
+    "guest-agent/lsm_guest_agent.m" \
     "guest-agent/lsm-tcc-grant.sh" \
     "guest-agent/Info.plist" \
     "manager/lsm.png" \
@@ -139,6 +140,7 @@ build() {
   cp "$SHARE/guest-agent/com.lsm.guestagent.plist" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/lsm-session-policy.sh" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/install-in-guest-linux.sh" "$stage/LSM Guest Agent/"
+  cp "$SHARE/guest-agent/lsm_guest_agent.m" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/lsm-tcc-grant.sh" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/Info.plist" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/manager/lsm.png" "$stage/LSM Guest Agent/" 2>/dev/null || true
@@ -154,11 +156,15 @@ sh "$DIR/LSM Guest Agent/install-in-guest-linux.sh"
 echo "Enabling auto-login / sleep suppression (sudo prompt may follow)..."
 sh "$HOME/.local/share/lsm/lsm-session-policy.sh" enable || true
 echo "Done. The installer above reports screen_recording_grant=granted or"
-echo "needs_user. If needs_user, either run 'lsm guest-agent install' on the"
-echo "Linux host (SSH; grants automatically via one temporary"
-echo "csr-active-config=0x02 boot, restored afterwards) or allow"
-echo "lsm-guest-agent in System Settings > Privacy & Security >"
-echo "Screen & System Audio Recording."
+echo "needs_user. The grant covers Screen Recording, Accessibility and"
+echo "PostEvent (mouse/keyboard input) for the same agent identity"
+echo "(com.lsm.guestagent) that fresh installs use. If needs_user, either"
+echo "run 'lsm guest-agent install' on the Linux host (SSH; grants"
+echo "automatically via one temporary csr-active-config=0x02 boot,"
+echo "restored afterwards) or allow lsm-guest-agent in System Settings >"
+echo "Privacy & Security > Screen & System Audio Recording and Accessibility."
+echo "Then use Refresh apps in the LSM Manager to fetch the installed"
+echo "app list and icons."
 EOS
   chmod +x "$stage/install.command"
   cat > "$stage/README.txt" <<'EOS'
@@ -166,6 +172,9 @@ Linux Subsystem for macOS — guest agent for imported macOS.
 Double-click install.command, or let LSM install over SSH
 (lsm guest-agent install, after enabling Remote Login in macOS).
 macOS does not auto-run ISO content, so one of those two actions is needed.
+The installer grants Screen Recording, Accessibility and PostEvent for
+lsm-guest-agent (com.lsm.guestagent), enables auto-login and sleep
+suppression, and matches the agent version fresh installs receive.
 EOS
   # Build into the temporary file, never directly over $ISO. Remove the
   # mktemp placeholder first: xorriso refuses to overwrite an existing file.

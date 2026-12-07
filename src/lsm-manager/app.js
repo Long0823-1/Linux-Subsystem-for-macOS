@@ -1475,10 +1475,18 @@ async function pollPermissions() {
     const j = await r.json();
     const banner = $("perm-banner");
     if (banner) {
-      banner.hidden = j.screen_recording !== "denied";
+      const inputDenied = j.accessibility === "denied" || j.post_event === "denied";
+      banner.hidden = !(inputDenied || j.screen_recording === "denied");
+      const title = $("perm-title");
+      if (title) title.textContent = inputDenied
+        ? "Mouse/keyboard permission needed."
+        : "Screen recording permission needed.";
       const st = $("perm-state");
-      if (st) st.textContent = " Current state: " + j.screen_recording + "." +
-        (j.guidance ? " " + j.guidance : "");
+      if (st) {
+        const text = ` Screen Recording: ${j.screen_recording}. Accessibility: ${j.accessibility || "unknown"}.` +
+          (j.guidance ? " " + j.guidance : "");
+        if (st.textContent !== text) st.textContent = text;
+      }
     }
   } catch (_) {}
 }

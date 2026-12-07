@@ -1367,16 +1367,27 @@ struct Daemon{
    }
    if(path=="/api/guest/permissions"){
      int perm=bridge.screen_recording();
+     int ax=bridge.accessibility();int post=bridge.post_event();
      std::string provisioning;
      {lsm::runtime::FreshInstallState st;
       if(lsm::runtime::load_fresh_install_state(root,st))provisioning=st.screen_recording;}
-     std::string guidance=perm==1
-       ? "Screen Recording is granted; rootless windows show live pixels."
-       : provisioning=="needs_user"
-         ? "Automatic grant did not complete. In macOS Settings > Privacy & Security > Screen & System Audio Recording, enable lsm-guest-agent. LSM detects the grant automatically."
-         : "LSM grants Screen Recording automatically during setup / guest-agent install. If rootless windows stay black, enable lsm-guest-agent in macOS Settings > Privacy & Security > Screen & System Audio Recording.";
+     std::string guidance;
+     if(ax==0||post==0)
+       guidance="Mouse/keyboard input needs Accessibility permission for lsm-guest-agent. "
+         "Automatic grant: in the macOS desktop, open the LSM_AGENT volume and run install.command once "
+         "(it grants Screen Recording, Accessibility and PostEvent for the same agent identity), "
+         "or enable lsm-guest-agent in macOS Settings > Privacy & Security > Accessibility. "
+         "LSM detects the grant automatically.";
+     else if(perm==1)
+       guidance="Screen Recording and Accessibility are granted; rootless windows show live pixels and accept input.";
+     else if(provisioning=="needs_user")
+       guidance="Automatic grant did not complete. In macOS Settings > Privacy & Security > Screen & System Audio Recording, enable lsm-guest-agent. LSM detects the grant automatically.";
+     else
+       guidance="LSM grants Screen Recording and Accessibility automatically during setup / guest-agent install. If rootless windows stay black or ignore the mouse, run install.command on the LSM_AGENT volume in macOS, or enable lsm-guest-agent under Privacy & Security > Screen & System Audio Recording and Accessibility.";
      std::ostringstream o;o<<"{\"agent_connected\":"<<(bridge.is_connected()?"true":"false")
        <<",\"screen_recording\":\""<<(perm==1?"granted":perm==0?"denied":"unknown")<<"\""
+       <<",\"accessibility\":\""<<(ax==1?"granted":ax==0?"denied":"unknown")<<"\""
+       <<",\"post_event\":\""<<(post==1?"granted":post==0?"denied":"unknown")<<"\""
        <<",\"provisioning\":\""<<esc(provisioning)<<"\""
        <<",\"agent_name\":\"lsm-guest-agent\""
        <<",\"guidance\":\""<<esc(guidance)<<"\"}";
