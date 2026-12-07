@@ -1379,7 +1379,7 @@ struct Daemon{
      bool restored=false;
      lsm::runtime::TemporaryCsrState st;
      if(lsm::runtime::load_temporary_csr_state(root,name,st)){
-       if(!lsm::runtime::restore_temporary_csr(root,name,err,restored)){
+       if(!lsm::runtime::restore_recorded_csr(root,name,err,restored)){
          code=409;return err_json("Could not restore SIP settings for "+name+": "+err);
        }
      }else{

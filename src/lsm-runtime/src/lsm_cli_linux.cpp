@@ -829,9 +829,9 @@ int main(int argc,char** argv){
                       <<"'; applies at next start.\n";
      }else{
        bool restored=false;
-       ok=restore_temporary_csr(root,name,err,restored);
+       ok=restore_recorded_csr(root,name,err,restored);
        if(ok)std::cout<<(restored?"Restored original SIP setting for VM '"
-                                 :"No temporary SIP setting recorded for VM '")
+                                 :"No recorded SIP setting to restore for VM '")
                       <<name<<"'.\n";
      }
      if(!ok){std::cerr<<"Error: "<<err<<"\n";return 1;}

@@ -1597,16 +1597,16 @@ bool queue_csr_restore(const std::string& root, const std::string& vm_name,
   return true;
 }
 
-bool restore_temporary_csr(const std::string& root,
-                           const std::string& vm_name, std::string& error,
-                           bool& restored) {
+namespace {
+bool restore_csr_impl(const std::string& root, const std::string& vm_name,
+                      std::string& error, bool& restored, bool force) {
   restored = false;
   TemporaryCsrState state;
   if (!load_temporary_csr_state(root, vm_name, state)) {
     error.clear();
     return true;  // nothing recorded: nothing to restore
   }
-  if (!state.temporary && !state.pending_restore) {
+  if (!force && !state.temporary && !state.pending_restore) {
     clear_temporary_csr_state(root, vm_name);
     error.clear();
     return true;
@@ -1658,6 +1658,19 @@ bool restore_temporary_csr(const std::string& root,
   restored = true;
   error.clear();
   return true;
+}
+}  // namespace
+
+bool restore_temporary_csr(const std::string& root,
+                           const std::string& vm_name, std::string& error,
+                           bool& restored) {
+  return restore_csr_impl(root, vm_name, error, restored, false);
+}
+
+bool restore_recorded_csr(const std::string& root,
+                          const std::string& vm_name, std::string& error,
+                          bool& restored) {
+  return restore_csr_impl(root, vm_name, error, restored, true);
 }
 
 bool restore_temporary_csr(const std::string& root, std::string& error,

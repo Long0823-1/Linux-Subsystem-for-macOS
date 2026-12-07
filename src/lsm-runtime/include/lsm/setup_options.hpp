@@ -178,6 +178,12 @@ bool restore_temporary_csr(const std::string& root, std::string& error,
 bool restore_temporary_csr(const std::string& root,
                            const std::string& vm_name, std::string& error,
                            bool& restored);
+// Explicit user-requested restore (VM Settings Restore / CLI): returns to
+// the recorded original csr/boot-args even when the applied setting was
+// permanent. The automatic restore above leaves permanent settings alone.
+bool restore_recorded_csr(const std::string& root,
+                          const std::string& vm_name, std::string& error,
+                          bool& restored);
 
 // Queue a SIP change for a running VM: records the current values as
 // the originals and stores the request; apply_pending_csr performs it
