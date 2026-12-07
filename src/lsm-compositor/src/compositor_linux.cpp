@@ -406,7 +406,10 @@ struct RootlessCompositor::Impl{
    // Reusable wl_shm double buffers: creating a memfd+pool+buffer per
    // frame cost more than the frame copy at 30+ fps.
    struct WlBuf{int fd=-1;void* map=nullptr;size_t size=0;WlProxy* buffer=nullptr;
-     uint32_t pw=0,ph=0,stride=0;bool busy=false;};
+     uint32_t pw=0,ph=0,stride=0;bool busy=false;
+     // Rows changed since this buffer was last presented; only the
+     // union needs copying on reuse instead of the whole frame.
+     uint32_t pend_y=0,pend_h=0;bool pend_valid=false;};
    WlBuf wl_bufs[2]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
    // Double-click tracking + coalesced mouse-move (latest only, flushed
@@ -432,9 +435,12 @@ struct RootlessCompositor::Impl{
    int tw=e.client_w>0?e.client_w:static_cast<int>(e.pw);
    int th=e.client_h>0?e.client_h:static_cast<int>(e.ph);
    char* copy=nullptr;uint32_t iw=e.pw,ih=e.ph;int istride=static_cast<int>(e.stride);
+   bool borrowed=false;
    if(tw==static_cast<int>(e.pw)&&th==static_cast<int>(e.ph)){
-     copy=static_cast<char*>(std::malloc(e.pixels.size())); if(!copy)return;
-     std::memcpy(copy,e.pixels.data(),e.pixels.size());
+     // Zero-copy: XImage borrows the retained frame; detach before
+     // destroy so XDestroyImage does not free it. put_image is
+     // synchronous under the compositor lock.
+     copy=reinterpret_cast<char*>(e.pixels.data());borrowed=true;
    }else{
      copy=static_cast<char*>(std::malloc(static_cast<size_t>(tw)*th*4)); if(!copy)return;
      for(int y=0;y<th;++y){
@@ -446,8 +452,10 @@ struct RootlessCompositor::Impl{
      iw=tw;ih=th;istride=tw*4;
    }
    XImage* img=x.create_image(dpy,x.default_visual(dpy,screen),static_cast<unsigned>(x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
-   if(!img){std::free(copy);return;}
-   x.put_image(dpy,e.win,e.gc,img,0,0,0,0,iw,ih); x.destroy_image(img); x.flush(dpy);
+   if(!img){if(!borrowed)std::free(copy);return;}
+   x.put_image(dpy,e.win,e.gc,img,0,0,0,0,iw,ih);
+   if(borrowed)img->data=nullptr;
+   x.destroy_image(img); x.flush(dpy);
  }
  // ---- Native Wayland backend state/methods ----
  std::string backend_pref="auto",active_backend,started_pref,backend_note;
@@ -1170,12 +1178,38 @@ struct RootlessCompositor::Impl{
      wl.proxy_marshal_flags(pool,1,nullptr,1,1);
      if(!b.buffer)return;
      b.pw=e.pw;b.ph=e.ph;b.stride=e.stride;
+     b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true; // fresh: copy all rows
      static void (*buffer_listener[])(void)={
        reinterpret_cast<void(*)(void)>(&Impl::wl_buffer_release)};
      wl.proxy_add_listener(b.buffer,buffer_listener,this);
      wl_buffers[b.buffer]={e.desc.window_id,idx};
    }
-   std::memcpy(b.map,e.pixels.data(),std::min(size,e.pixels.size()));
+   {
+     // Copy only rows changed since this buffer was last presented
+     // (union of this frame's dirty span and spans presented into the
+     // other buffer meanwhile); full copy only for a fresh buffer.
+     uint32_t dy=std::min(e.last_dirty_y,e.ph);
+     uint32_t dh=e.last_dirty_h?std::min(e.last_dirty_h,e.ph-dy):e.ph;
+     uint32_t y0=dy,y1=dy+dh;
+     if(b.pend_valid){
+       y0=std::min(y0,b.pend_y);
+       y1=std::max(y1,std::min(e.ph,b.pend_y+b.pend_h));
+     }
+     size_t row_bytes=static_cast<size_t>(e.pw)*4;
+     for(uint32_t y=y0;y<y1;++y)
+       std::memcpy(static_cast<uint8_t*>(b.map)+static_cast<size_t>(y)*e.stride,
+                   e.pixels.data()+static_cast<size_t>(y)*e.stride,row_bytes);
+     b.pend_valid=false;b.pend_h=0;
+     // The other buffer now lags by this frame's dirty span.
+     auto&other=e.wl_bufs[1-idx];
+     if(other.buffer){
+       if(other.pend_valid){
+         uint32_t oy0=std::min(other.pend_y,dy);
+         uint32_t oy1=std::max(other.pend_y+other.pend_h,dy+dh);
+         other.pend_y=oy0;other.pend_h=oy1-oy0;
+       }else{other.pend_y=dy;other.pend_h=dh;other.pend_valid=true;}
+     }
+   }
    b.busy=true;
    entry_zoom(e);
    int logical_w=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*e.zoom)));

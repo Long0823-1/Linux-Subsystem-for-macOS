@@ -1,6 +1,8 @@
 #include "lsm/guest_bridge.hpp"
 #include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <netinet/in.h>
@@ -80,6 +82,55 @@ void GuestBridge::io_loop(){
            if(uncompress_fn(raw.data(),&raw_len,payload.data()+sizeof(fh),
                             static_cast<unsigned long>(fh.iosurface_id))==0&&raw_len==span_need)
              compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
+         }
+       }
+       else if(fh.pixel_format==6&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
+               fh.iosurface_id>=4&&fh.iosurface_id<=avail){
+         // Banded frame (guest agent 0.3.3+): uint32 band_count, per
+         // band {y,h,len,flags} (flags bit0=raw else zlib), then band
+         // payloads. Bands decompress into one span buffer and
+         // present once; the guest diffs/compresses bands in parallel.
+         const uint8_t* p=payload.data()+sizeof(fh);
+         uint32_t band_count=0;std::memcpy(&band_count,p,4);
+         size_t table_bytes=4+static_cast<size_t>(band_count)*16;
+         if(band_count>0&&band_count<=64&&table_bytes<=fh.iosurface_id){
+           struct Band{uint32_t y,h,len,flags;const uint8_t* data;};
+           std::vector<Band> bands;bands.reserve(band_count);
+           size_t off=table_bytes;bool valid=true;
+           for(uint32_t i=0;i<band_count&&valid;++i){
+             Band b{};std::memcpy(&b.y,p+4+i*16,4);std::memcpy(&b.h,p+8+i*16,4);
+             std::memcpy(&b.len,p+12+i*16,4);std::memcpy(&b.flags,p+16+i*16,4);
+             if(b.h==0||b.y<fh.dirty_y||b.y+b.h>fh.dirty_y+fh.dirty_h||
+                off+b.len>fh.iosurface_id)valid=false;
+             else{b.data=p+off;off+=b.len;bands.push_back(b);}
+           }
+           if(valid&&off==fh.iosurface_id){
+             static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
+             using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
+             static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
+             size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
+             thread_local std::vector<uint8_t> raw;
+             raw.assign(span_need,0);
+             std::atomic<bool> ok{true};
+             auto decode=[&](const Band& b){
+               uint8_t* dst=raw.data()+static_cast<size_t>(b.y-fh.dirty_y)*fh.stride;
+               size_t band_need=static_cast<size_t>(fh.stride)*b.h;
+               if(b.flags&1){
+                 if(b.len!=band_need){ok=false;return;}
+                 std::memcpy(dst,b.data,band_need);
+               }else{
+                 if(!uncompress_fn){ok=false;return;}
+                 unsigned long raw_len=band_need;
+                 if(uncompress_fn(dst,&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;
+               }
+             };
+             // Serial decode: parallel uncompress of bands crashed
+             // inside libz inflate on this host; serial inflate of a
+             // frame is ~1-2 ms and not the bottleneck (guest-side
+             // band-parallel compress is the win).
+             for(auto&b:bands)decode(b);
+             if(ok)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
+           }
          }
        }
        else if(fh.pixel_format==3&&need>0&&fh.iosurface_id>0&&fh.iosurface_id<=avail){

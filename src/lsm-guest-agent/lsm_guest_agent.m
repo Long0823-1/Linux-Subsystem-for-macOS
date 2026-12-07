@@ -29,7 +29,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.2"
+#define LSM_AGENT_VERSION "0.3.3"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -170,94 +170,150 @@ static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payl
 }
 
 // Send one window frame, diffing rows against the previous frame of the
-// same window: unchanged frames are dropped, partial changes go out as
-// pixel_format=4 (payload = only the changed row span, header carries
-// the full size + dirty_y/dirty_h), near-full changes as a plain frame.
-// Scrolling a Finder window changes most rows, but typing, caret blink,
-// hover and small animations become a few KB instead of megabytes over
-// the slirp user-net link, which is the frame-rate bottleneck.
+// same window: unchanged frames are dropped. Large frames are split
+// into horizontal bands; each band diffs, updates the previous-frame
+// buffer and zlib-compresses its changed row span in parallel
+// (dispatch_apply), then all bands go out as one pixel_format=6
+// message: uint32 band_count, per band {uint32 y, h, len, flags}
+// (flags bit0 = raw, else zlib), then the band payloads concatenated.
+// Serial crop+diff+prev-copy+compress on the sync thread capped
+// scrolling at ~16 fps at density 1.65; the guest has 32 vCPUs, so
+// banding is what makes 30 fps reachable. Small frames keep the
+// single-span pixel_format=4/5 path.
 static NSMutableDictionary<NSNumber *, NSData *> *g_prev_frames = nil;
 static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil;
-static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
-                              const uint8_t *pixels) {
+static double g_stat_proc_ms = 0;
+static double g_stat_send_ms = 0;
+static uint64_t g_frames_sent_total = 0;
+
+typedef struct {
+    uint32_t y, h, len, flags;
+    uint8_t *data; // malloc'd, freed by caller after send
+} LsmBand;
+
+static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
+                                      uint32_t h, const uint8_t *pixels,
+                                      size_t srcStride) {
     if (!w || !h || !pixels) return YES;
+    NSDate *procStart = [NSDate date];
     uint32_t stride = w * 4;
     if (!g_prev_frames) {
         g_prev_frames = [NSMutableDictionary dictionary];
         g_prev_dims = [NSMutableDictionary dictionary];
     }
-    NSData *prev = g_prev_frames[@(wid)];
     NSArray<NSNumber *> *dims = g_prev_dims[@(wid)];
-    int32_t y0 = -1, y1 = -1;
-    if (prev && dims && dims[0].unsignedIntValue == w &&
-        dims[1].unsignedIntValue == h && prev.length == (size_t)stride * h) {
-        const uint8_t *old = prev.bytes;
-        uint32_t changed = 0;
-        for (uint32_t y = 0; y < h; y++) {
-            if (memcmp(old + (size_t)y * stride, pixels + (size_t)y * stride,
-                       stride) != 0) {
-                if (y0 < 0) y0 = (int32_t)y;
-                y1 = (int32_t)y + 1;
-                // Once >80% of rows changed the span is the full frame
-                // anyway; stop scanning (scrolling hits this early).
-                if (++changed * 5 >= h * 4 && y0 == 0) { y1 = (int32_t)h; break; }
-            }
-        }
-        if (y0 < 0) return YES; // identical frame: nothing to present
-    }
-    // Reuse the previous-frame buffer instead of allocating a fresh
-    // multi-MB NSData per frame.
     NSMutableData *prevBuf = (NSMutableData *)g_prev_frames[@(wid)];
-    if (!prevBuf || prevBuf.length != (size_t)stride * h) {
+    BOOL havePrev = prevBuf && dims &&
+        dims[0].unsignedIntValue == w && dims[1].unsignedIntValue == h &&
+        prevBuf.length == (size_t)stride * h;
+    if (!havePrev) {
         prevBuf = [NSMutableData dataWithLength:(size_t)stride * h];
         g_prev_frames[@(wid)] = prevBuf;
+        g_prev_dims[@(wid)] = @[@(w), @(h)];
     }
-    memcpy(prevBuf.mutableBytes, pixels, (size_t)stride * h);
-    g_prev_dims[@(wid)] = @[@(w), @(h)];
-    BOOL partial = y0 >= 0 && (uint32_t)(y1 - y0) * 5 < h * 4; // <80% rows
-    uint32_t dy = partial ? (uint32_t)y0 : 0;
-    uint32_t dh = partial ? (uint32_t)(y1 - y0) : h;
-    const uint8_t *span = pixels + (size_t)dy * stride;
-    size_t spanBytes = (size_t)stride * dh;
+    uint8_t *prev = prevBuf.mutableBytes;
+    size_t totalBytes = (size_t)stride * h;
+    uint32_t bandCount = 1;
+    if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 6;
+    else if (totalBytes >= 256 * 1024 && h >= 128) bandCount = 4;
+    LsmBand *bands = calloc(bandCount, sizeof(LsmBand));
+    dispatch_apply(bandCount,
+        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+        ^(size_t bi) {
+        uint32_t yStart = (uint32_t)((uint64_t)h * bi / bandCount);
+        uint32_t yEnd = (uint32_t)((uint64_t)h * (bi + 1) / bandCount);
+        int32_t y0 = -1, y1 = -1;
+        if (havePrev) {
+            for (uint32_t y = yStart; y < yEnd; y++) {
+                if (memcmp(prev + (size_t)y * stride,
+                           pixels + (size_t)y * srcStride, stride) != 0) {
+                    if (y0 < 0) y0 = (int32_t)y;
+                    y1 = (int32_t)y + 1;
+                }
+            }
+        } else {
+            y0 = (int32_t)yStart; y1 = (int32_t)yEnd;
+        }
+        // Update this band's slice of the previous-frame buffer
+        // (disjoint per band, so no lock needed).
+        for (uint32_t y = yStart; y < yEnd; y++)
+            memcpy(prev + (size_t)y * stride,
+                   pixels + (size_t)y * srcStride, stride);
+        if (y0 < 0) return; // band unchanged
+        uint32_t dy = (uint32_t)y0, dh = (uint32_t)(y1 - y0);
+        size_t spanBytes = (size_t)stride * dh;
+        // Pack the changed span (source may be strided display rows).
+        uint8_t *packed = malloc(spanBytes);
+        for (uint32_t y = 0; y < dh; y++)
+            memcpy(packed + (size_t)y * stride,
+                   pixels + (size_t)(dy + y) * srcStride, stride);
+        bands[bi].y = dy; bands[bi].h = dh;
+        if (spanBytes >= 64 * 1024) {
+            uLongf bound = compressBound((uLong)spanBytes);
+            uint8_t *comp = malloc(bound);
+            uLongf compLen = bound;
+            if (compress2(comp, &compLen, packed, (uLong)spanBytes, 1) == Z_OK &&
+                compLen < spanBytes * 3 / 4) {
+                free(packed);
+                bands[bi].data = comp;
+                bands[bi].len = (uint32_t)compLen;
+                bands[bi].flags = 0;
+                return;
+            }
+            free(comp);
+        }
+        bands[bi].data = packed;
+        bands[bi].len = (uint32_t)spanBytes;
+        bands[bi].flags = 1; // raw
+    });
+    uint32_t changed = 0;
+    uint32_t minY = h, maxY = 0;
+    size_t payloadBytes = 4;
+    for (uint32_t i = 0; i < bandCount; i++) {
+        if (!bands[i].data) continue;
+        changed++;
+        if (bands[i].y < minY) minY = bands[i].y;
+        if (bands[i].y + bands[i].h > maxY) maxY = bands[i].y + bands[i].h;
+        payloadBytes += 16 + bands[i].len;
+    }
+    g_stat_proc_ms += -[procStart timeIntervalSinceNow] * 1000.0;
+    if (!changed) { free(bands); return YES; } // identical frame
+    NSDate *sendStart = [NSDate date];
     LsmWindowFrameHeader fh = {0};
     fh.window_id = wid; fh.width = w; fh.height = h; fh.stride = stride;
-    fh.pixel_format = partial ? 4 : 0;
-    fh.dirty_x = 0; fh.dirty_y = dy; fh.dirty_w = w; fh.dirty_h = dh;
-    // Compress large spans with zlib level 1: scrolling text frames are
-    // mostly flat background and shrink ~5-10x, which is what makes
-    // 30 fps reachable over the slirp user-net link. pixel_format=5 is
-    // zlib(row-span), iosurface_id carries the compressed size. Only
-    // sent when it actually wins; small spans stay raw.
-    static NSMutableData *compBuf = nil;
-    if (spanBytes >= 256 * 1024) {
-        if (!compBuf) compBuf = [NSMutableData data];
-        uLongf bound = compressBound((uLong)spanBytes);
-        if (compBuf.length < bound) [compBuf setLength:bound];
-        uLongf compLen = bound;
-        if (compress2(compBuf.mutableBytes, &compLen, span, (uLong)spanBytes,
-                      1) == Z_OK && compLen < spanBytes * 3 / 4) {
-            fh.pixel_format = 5;
-            fh.iosurface_id = (uint64_t)compLen;
-            g_stat_frames_sent++;
-            g_stat_bytes_sent += sizeof(fh) + compLen;
-            // Header + payload as two sends: no extra full-frame copy.
-            LsmFrameHeader hdr = {.magic = LSM_MAGIC,
-                .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
-                .flags = 0, .seq = g_seq++,
-                .payload_size = (uint32_t)(sizeof(fh) + compLen)};
-            return send_all(fd, &hdr, sizeof(hdr)) &&
-                   send_all(fd, &fh, sizeof(fh)) &&
-                   send_all(fd, compBuf.bytes, compLen);
-        }
+    fh.pixel_format = 6;
+    fh.dirty_x = 0; fh.dirty_y = minY; fh.dirty_w = w;
+    fh.dirty_h = maxY - minY;
+    fh.iosurface_id = (uint64_t)payloadBytes;
+    LsmFrameHeader hdr = {.magic = LSM_MAGIC,
+        .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
+        .flags = 0, .seq = g_seq++,
+        .payload_size = (uint32_t)(sizeof(fh) + payloadBytes)};
+    BOOL ok = send_all(fd, &hdr, sizeof(hdr)) &&
+              send_all(fd, &fh, sizeof(fh)) &&
+              send_all(fd, &changed, 4);
+    for (uint32_t i = 0; ok && i < bandCount; i++) {
+        if (!bands[i].data) continue;
+        uint32_t table[4] = {bands[i].y, bands[i].h, bands[i].len,
+                             bands[i].flags};
+        ok = send_all(fd, table, sizeof(table));
     }
+    for (uint32_t i = 0; ok && i < bandCount; i++) {
+        if (!bands[i].data) continue;
+        ok = send_all(fd, bands[i].data, bands[i].len);
+    }
+    for (uint32_t i = 0; i < bandCount; i++) free(bands[i].data);
+    free(bands);
     g_stat_frames_sent++;
-    g_stat_bytes_sent += sizeof(fh) + spanBytes;
-    LsmFrameHeader hdr = {.magic = LSM_MAGIC, .version = LSM_PROTO_VERSION,
-        .channel = 2, .type = 0x0103, .flags = 0, .seq = g_seq++,
-        .payload_size = (uint32_t)(sizeof(fh) + spanBytes)};
-    return send_all(fd, &hdr, sizeof(hdr)) &&
-           send_all(fd, &fh, sizeof(fh)) &&
-           send_all(fd, span, spanBytes);
+    g_frames_sent_total++;
+    g_stat_bytes_sent += sizeof(fh) + payloadBytes;
+    g_stat_send_ms += -[sendStart timeIntervalSinceNow] * 1000.0;
+    return ok;
+}
+
+static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
+                              const uint8_t *pixels) {
+    return send_window_frame_strided(fd, wid, w, h, pixels, (size_t)w * 4);
 }
 
 static void inject_key_event(const LsmInputKeyEvent *ev) {
@@ -619,8 +675,10 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
-        cfg.minimumFrameInterval = CMTimeMake(1, 60);
-        cfg.queueDepth = 3;
+        cfg.minimumFrameInterval = CMTimeMake(1, 30);
+        cfg.queueDepth = 8;
+        if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
+            [cfg setValue:@NO forKey:@"capturesAudio"];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
                                               configuration:cfg delegate:ws];
         NSError *err = nil;
@@ -651,9 +709,12 @@ static void sync_visible_windows(int fd) {
     if ([syncStart timeIntervalSinceDate:g_stat_since] >= 5.0) {
         double secs = [syncStart timeIntervalSinceDate:g_stat_since];
         NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
+              "proc=%.1fms send=%.1fms "
               "frames=%.1f/s bytes=%.2fMB/s stream_complete=%llu idle=%llu",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
+              g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
+              g_stat_frames_sent ? g_stat_send_ms / g_stat_frames_sent : 0,
               g_stat_frames_sent / secs,
               g_stat_bytes_sent / secs / 1048576.0,
 #if LSM_HAVE_SCK
@@ -665,6 +726,7 @@ static void sync_visible_windows(int fd) {
         g_stat_since = syncStart; tickMsAccum = 0; tickCount = 0;
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
         g_stat_capture_ms = 0; g_stat_captures = 0;
+        g_stat_proc_ms = 0; g_stat_send_ms = 0;
     }
     // Window enumeration (CGWindowList + descriptor diffing) costs
     // several ms; at 60 Hz pacing it caps the frame rate. Reuse the
@@ -852,10 +914,43 @@ static void sync_visible_windows(int fd) {
         @synchronized (g_focus_stream) { last = g_focus_stream.lastCallbackAt; }
         streamLive = last && [last timeIntervalSinceNow] > -1.2;
         // Silence is normal when nothing on screen changes (idle
-        // callbacks stop on this guest). Do NOT stop/restart the
-        // stream: restart churn left it dead when scrolling began.
-        // Polling below supplements while silent; the stream resumes
-        // delivering complete frames as soon as content changes.
+        // callbacks stop on this guest), and polling below supplements
+        // while silent. But this guest's stream also dies permanently
+        // after ~25 complete frames: if content is demonstrably
+        // changing (polling frames are being sent) yet the stream has
+        // been silent for seconds, restart it (at most every 4 s).
+        static NSDate *lastStreamRestart = nil;
+        static uint64_t sentAtLastCheck = 0;
+        static NSDate *sentCheckAt = nil;
+        if (!streamLive && last && [last timeIntervalSinceNow] < -4.0 &&
+            (!lastStreamRestart ||
+             [lastStreamRestart timeIntervalSinceNow] < -4.0)) {
+            uint64_t sentNow = g_frames_sent_total;
+            BOOL changing = sentCheckAt &&
+                [sentCheckAt timeIntervalSinceNow] < -3.0 &&
+                [sentCheckAt timeIntervalSinceNow] > -8.0 &&
+                sentNow - sentAtLastCheck >= 30;
+            // Only re-baseline every few seconds; updating every tick
+            // would keep the delta at ~0 and never detect change.
+            if (!sentCheckAt ||
+                [sentCheckAt timeIntervalSinceNow] < -3.0) {
+                sentAtLastCheck = sentNow;
+                sentCheckAt = [NSDate date];
+            }
+            if (changing) {
+                NSLog(@"[lsm-guest-agent] display stream silent %.1fs "
+                      "while content changes; restarting",
+                      -[last timeIntervalSinceNow]);
+                [g_focus_stream.stream
+                    stopCaptureWithCompletionHandler:nil];
+                g_focus_stream.failed = YES;
+                // Short backoff: ensure_focus_stream recreates after
+                // ~0.5 s instead of the full 2 s failure backoff.
+                g_stream_last_fail =
+                    [NSDate dateWithTimeIntervalSinceNow:-1.5];
+                lastStreamRestart = [NSDate date];
+            }
+        }
     }
     if (streamLive) {
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
@@ -893,15 +988,11 @@ static void sync_visible_windows(int fd) {
                 if (x + (int32_t)w > (int32_t)fw) w = fw - (uint32_t)x;
                 if (y + (int32_t)h > (int32_t)fh2) h = fh2 - (uint32_t)y;
                 if (w == 0 || h == 0) continue;
-                uint32_t stride = w * 4;
-                NSMutableData *crop = [NSMutableData dataWithLength:(size_t)stride * h];
-                uint8_t *dst = crop.mutableBytes;
-                for (uint32_t row = 0; row < h; row++)
-                    memcpy(dst + (size_t)row * stride,
-                           src + (size_t)(y + row) * srcStride + (size_t)x * 4,
-                           stride);
-                send_window_frame(fd, [job[@"wid"] unsignedLongLongValue],
-                                  w, h, dst);
+                // No crop copy: band workers read strided display
+                // rows directly and pack only the changed spans.
+                send_window_frame_strided(
+                    fd, [job[@"wid"] unsignedLongLongValue], w, h,
+                    src + (size_t)y * srcStride + (size_t)x * 4, srcStride);
             }
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             CVPixelBufferRelease(pb);
@@ -923,14 +1014,14 @@ static void sync_visible_windows(int fd) {
         captureQueue = rest;
     }
 #endif
-    // Capture pipeline: three captures in flight. Screenshot latency
+    // Capture pipeline: six captures in flight. Screenshot latency
     // in this guest is tens of ms; overlapping captures keeps the
     // presented rate latency-bound instead of tick-bound. Frames go
     // through send_window_frame (identical dropped, partial row-span).
     {
         static NSMutableArray *pending = nil; // @{group, frames}
         if (!pending) pending = [NSMutableArray array];
-        while (pending.count >= 3) {
+        while (pending.count >= 6) {
             NSDictionary *slot = pending[0];
             dispatch_group_wait(slot[@"group"], DISPATCH_TIME_FOREVER);
             for (id frame in slot[@"frames"]) {
