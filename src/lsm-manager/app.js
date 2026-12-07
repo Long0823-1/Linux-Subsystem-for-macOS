@@ -1354,9 +1354,13 @@ setInterval(refreshRuntime, 2500);
 setInterval(refreshApps, 10000);
 
 // Deep links: #settings opens general Settings; #vm-settings opens the
-// per-VM settings sheet.
+// per-VM settings sheet; #vm-settings-sip opens it at the SIP section.
 if (location.hash === "#settings") setSettings(true);
 if (location.hash === "#vm-settings") setVmSettings(true);
+if (location.hash === "#vm-settings-sip") {
+  setVmSettings(true);
+  setTimeout(() => $("vm-sip-section")?.scrollIntoView({ block: "start" }), 600);
+}
 
 // Screen Recording permission state (user-granted in macOS Settings when
 // offline auto-grant was not possible). Poll and show/hide the banner.

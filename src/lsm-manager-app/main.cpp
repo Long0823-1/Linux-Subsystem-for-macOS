@@ -275,7 +275,7 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool smoke = false, setup = false, setup_account = false, vm_settings = false;
+    bool smoke = false, setup = false, setup_account = false, vm_settings = false, vm_settings_sip = false;
     bool setup_review = false, setup_import = false;
     QString screenshot_path, dialog_test, picker_test, picker_test_select;
     for (int i = 1; i < argc; ++i) {
@@ -286,6 +286,7 @@ int main(int argc, char** argv) {
         else if (a == "--setup-review") { setup = true; setup_review = true; }
         else if (a == "--setup-import") { setup = true; setup_import = true; }
         else if (a == "--vm-settings") vm_settings = true;
+        else if (a == "--vm-settings-sip") vm_settings_sip = true;
         else if (a.startsWith("--screenshot=")) screenshot_path = a.mid(13);
         else if (a.startsWith("--dialog-test=")) dialog_test = a.mid(14);
         else if (a.startsWith("--picker-test=")) picker_test = a.mid(14);
@@ -351,7 +352,8 @@ int main(int argc, char** argv) {
                    : setup_review ? "/setup#review"
                    : (setup_import || !picker_test.isEmpty()) ? "/setup#import"
                    : setup ? "/setup"
-                   : (vm_settings ? "/#vm-settings" : "/");
+                   : (vm_settings_sip ? "/#vm-settings-sip"
+                   : vm_settings ? "/#vm-settings" : "/");
     // If setup is running or no VM exists, the setup page resumes progress.
     view->load(QUrl(QString("http://127.0.0.1:%1%2").arg(port).arg(path)));
     window.show();
