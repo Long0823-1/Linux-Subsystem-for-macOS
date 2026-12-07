@@ -514,16 +514,20 @@ struct RootlessCompositor::Impl{
    e.wl_configured=false;e.wl_activated=false;
  }
  void wl_stop_locked(){
-   for(auto&kv:wins)wl_destroy_window_locked(kv.second);
+   // Disconnect destroys every proxy client-side. Marshaling individual
+   // destroys here races buffer-release events already queued by the
+   // compositor (double-destroy segfault in wl_proxy_marshal_flags), so
+   // teardown is disconnect-only; tracked guest windows survive.
+   for(auto&kv:wins){
+     kv.second.xdg_toplevel=nullptr;kv.second.xdg_surface=nullptr;
+     kv.second.wl_surface=nullptr;kv.second.wl_configured=false;
+     kv.second.wl_activated=false;
+   }
    for(auto&kv:wl_buffers){
      if(kv.second.map&&kv.second.map!=MAP_FAILED)::munmap(kv.second.map,kv.second.size);
-     wl.proxy_marshal_flags(kv.first,0,nullptr,1,1);
    }
    wl_buffers.clear();by_surface.clear();by_xdg_surface.clear();by_toplevel.clear();
    if(wl_dpy){
-     if(wl_pointer)wl.proxy_marshal_flags(wl_pointer,1,nullptr,wl_seat_version,1);
-     if(wl_keyboard)wl.proxy_marshal_flags(wl_keyboard,1,nullptr,wl_seat_version,1);
-     if(xdg_wm)wl.proxy_marshal_flags(xdg_wm,0,nullptr,wl_wm_version,1);
      wl.display_flush(wl_dpy);
      wl.display_disconnect(wl_dpy);
    }
