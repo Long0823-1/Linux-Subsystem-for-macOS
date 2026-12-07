@@ -868,6 +868,111 @@ std::vector<std::string> missing_reims_runtime_assets(
   return missing;
 }
 
+namespace {
+int run_capture_simple(const std::vector<std::string>& argv,
+                       const std::string& ld_library_path,
+                       std::string& output) {
+  int pipefd[2];
+  if (::pipe(pipefd) != 0) return 127;
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return 127;
+  }
+  if (pid == 0) {
+    if (!ld_library_path.empty()) {
+      std::string value = ld_library_path;
+      if (const char* old = std::getenv("LD_LIBRARY_PATH"); old && *old)
+        value += ":" + std::string(old);
+      ::setenv("LD_LIBRARY_PATH", value.c_str(), 1);
+    }
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::dup2(pipefd[1], STDERR_FILENO);
+    int dn = ::open("/dev/null", O_RDONLY);
+    if (dn >= 0) ::dup2(dn, STDIN_FILENO);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    std::vector<char*> a;
+    for (auto& s : argv) a.push_back(const_cast<char*>(s.c_str()));
+    a.push_back(nullptr);
+    ::execvp(a[0], a.data());
+    ::_exit(127);
+  }
+  ::close(pipefd[1]);
+  char buf[4096];
+  ssize_t n;
+  output.clear();
+  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
+    output.append(buf, static_cast<size_t>(n));
+  ::close(pipefd[0]);
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+// QEMU may need host shared libraries (libspice-server, libslirp,
+// libcacard on Arch) that are not installed system-wide. Supply them
+// user-locally under <root>/deps instead of failing VM start.
+bool ensure_qemu_shared_libs(
+    const fs::path& dest,
+    const std::function<void(const std::string&)>& progress,
+    std::string& error) {
+  fs::path qemu =
+      dest / "runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
+  std::error_code ec;
+  if (!fs::is_regular_file(qemu, ec)) return true;
+  fs::path deps_lib = dest / "deps/usr/lib";
+  std::string out;
+  if (run_capture_simple({qemu.string(), "--version"}, deps_lib.string(),
+                         out) == 0)
+    return true;
+  if (out.find("shared libraries") == std::string::npos) return true;
+  auto report = [&progress](const std::string& line) {
+    if (progress) progress(line);
+  };
+  report("Fetching QEMU host libraries missing on this machine: " + out);
+  fs::path deps = dest / "deps";
+  fs::create_directories(deps, ec);
+  for (const char* pkg : {"spice", "libslirp", "libcacard"}) {
+    fs::path archive = deps / (std::string(pkg) + ".pkg.tar.zst");
+    std::string url = "https://archlinux.org/packages/extra/x86_64/" +
+                      std::string(pkg) + "/download/";
+    std::string dl_out;
+    int rc = run_capture_simple(
+        {"curl", "-fsSL", "-o", archive.string(), url}, "", dl_out);
+    if (rc != 0) {
+      error = "QEMU cannot start (" + out +
+              ") and downloading the Arch package '" + pkg +
+              "' failed: " + dl_out +
+              " Install spice, libslirp and libcacard with your package "
+              "manager, then try again.";
+      return false;
+    }
+    rc = run_capture_simple({"tar", "-xf", archive.string(), "-C",
+                             deps.string()},
+                            "", dl_out);
+    if (rc != 0) {
+      error = "QEMU cannot start (" + out + ") and extracting '" + pkg +
+              "' into " + deps.string() + " failed: " + dl_out;
+      return false;
+    }
+    fs::remove(archive, ec);
+  }
+  out.clear();
+  if (run_capture_simple({qemu.string(), "--version"}, deps_lib.string(),
+                         out) != 0) {
+    error = "QEMU still cannot start after supplying host libraries: " +
+            out +
+            " Install the missing libraries with your package manager, "
+            "then try again.";
+    return false;
+  }
+  report("Supplied QEMU host libraries in " + deps.string());
+  return true;
+}
+}  // namespace
+
 bool ensure_reims_runtime_assets(
     const std::string& dest_root, const std::string& preferred_source,
     const std::function<void(const std::string&)>& progress,
@@ -877,6 +982,11 @@ bool ensure_reims_runtime_assets(
   fs::path dest = expanded_path(dest_root);
   status.missing = missing_reims_runtime_assets(dest.string());
   register_reims_vms(dest);
+  if (status.missing.empty() &&
+      !ensure_qemu_shared_libs(dest, progress, error)) {
+    status.detail = error;
+    return false;
+  }
   if (status.missing.empty()) {
     status.ready = true;
     status.detail = "reims runtime assets are ready in " + dest.string();
@@ -920,6 +1030,10 @@ bool ensure_reims_runtime_assets(
     status.missing = missing_reims_runtime_assets(dest.string());
     if (status.missing.empty()) {
       register_reims_vms(dest);
+      if (!ensure_qemu_shared_libs(dest, progress, error)) {
+        status.detail = error;
+        return false;
+      }
       status.ready = true;
       status.source_root = source.string();
       status.detail = "Repaired LSM runtime components from " +
@@ -951,6 +1065,10 @@ bool ensure_reims_runtime_assets(
     status.missing = missing_reims_runtime_assets(dest.string());
     if (rc == 0 && status.missing.empty()) {
       register_reims_vms(dest);
+      if (!ensure_qemu_shared_libs(dest, progress, error)) {
+        status.detail = error;
+        return false;
+      }
       status.ready = true;
       status.detail = "Fetched/built LSM runtime components into " +
                       dest.string();
