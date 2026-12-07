@@ -166,6 +166,26 @@ for plist in "$MP/com.apple.SetupAssistant.managed.plist" "$MP/$U/com.apple.Setu
     defaults write "$plist" SkipFirstLoginOptimization -bool true
     chmod 644 "$plist"
 done
+# BTM first-registration advisory: suppress the "background activity"
+# notification before the agent LaunchAgent is first registered.
+# Managed Preferences are read by backgroundtaskmanagement (mcx) and
+# usernotificationsd without an MDM profile: notificationsettings
+# disables com.apple.btmnotificationagent banners, servicemanagement
+# auto-approves the agent label/bundle. Written system-wide and for
+# the LSM user; existing files are merged by defaults write.
+for mpdir in "$MP" "$MP/$U"; do
+    mkdir -p "$mpdir"
+    defaults write "$mpdir/com.apple.notificationsettings" NotificationSettings -array \
+        '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
+        '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}'
+    defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
+        '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
+        '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
+        '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}'
+    chmod 644 "$mpdir/com.apple.notificationsettings.plist" \
+              "$mpdir/com.apple.servicemanagement.plist" 2>/dev/null || true
+done
+log "BTM advisory suppression written (managed preferences)"
 touch "$H/.skipbuddy"
 log "setup assistant skip keys written"
 

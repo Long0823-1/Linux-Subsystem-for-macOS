@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #if __has_include(<ScreenCaptureKit/ScreenCaptureKit.h>)
@@ -29,7 +30,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.5"
+#define LSM_AGENT_VERSION "0.3.6"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -185,6 +186,7 @@ static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil
 static double g_stat_proc_ms = 0;
 static double g_stat_send_ms = 0;
 static uint64_t g_frames_sent_total = 0;
+static double g_last_frame_sent_at = 0; // mach seconds
 
 typedef struct {
     uint32_t y, h, len, flags;
@@ -235,10 +237,13 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
         } else {
             y0 = (int32_t)yStart; y1 = (int32_t)yEnd;
         }
-        for (uint32_t y = yStart; y < yEnd; y++)
+        if (y0 < 0) return; // band unchanged; prev already matches
+        // Copy only the changed span into prev: unchanged rows are
+        // already identical there, and a full-frame prev copy cost
+        // ~9 MB of memory traffic per frame at density 1.65.
+        for (int32_t y = y0; y < y1; y++)
             memcpy(prev + (size_t)y * stride,
                    pixels + (size_t)y * srcStride, stride);
-        if (y0 < 0) return; // band unchanged
         bands[bi].y = (uint32_t)y0;
         bands[bi].h = (uint32_t)(y1 - y0);
     });
@@ -264,24 +269,39 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
         if (!bands[bi].h) return;
         uint32_t dy = bands[bi].y, dh = bands[bi].h;
         size_t spanBytes = (size_t)stride * dh;
+        if (spanBytes >= 64 * 1024) {
+            // Feed deflate row by row straight from the strided
+            // source: packing a contiguous copy first cost another
+            // full-span memcpy per band per frame.
+            uLongf bound = compressBound((uLong)spanBytes);
+            uint8_t *comp = malloc(bound);
+            z_stream zs = {0};
+            if (deflateInit(&zs, 1) == Z_OK) {
+                zs.next_out = comp;
+                zs.avail_out = (uInt)bound;
+                int zrc = Z_OK;
+                for (uint32_t y = 0; y < dh && zrc == Z_OK; y++) {
+                    zs.next_in = (Bytef *)(pixels +
+                        (size_t)(dy + y) * srcStride);
+                    zs.avail_in = stride;
+                    zrc = deflate(&zs, y + 1 == dh ? Z_FINISH : Z_NO_FLUSH);
+                }
+                size_t compLen = zs.total_out;
+                deflateEnd(&zs);
+                if ((zrc == Z_STREAM_END || zrc == Z_OK) &&
+                    compLen < spanBytes * 3 / 4) {
+                    bands[bi].data = comp;
+                    bands[bi].len = (uint32_t)compLen;
+                    bands[bi].flags = 0;
+                    return;
+                }
+            }
+            free(comp);
+        }
         uint8_t *packed = malloc(spanBytes);
         for (uint32_t y = 0; y < dh; y++)
             memcpy(packed + (size_t)y * stride,
                    pixels + (size_t)(dy + y) * srcStride, stride);
-        if (spanBytes >= 64 * 1024) {
-            uLongf bound = compressBound((uLong)spanBytes);
-            uint8_t *comp = malloc(bound);
-            uLongf compLen = bound;
-            if (compress2(comp, &compLen, packed, (uLong)spanBytes, 1) == Z_OK &&
-                compLen < spanBytes * 3 / 4) {
-                free(packed);
-                bands[bi].data = comp;
-                bands[bi].len = (uint32_t)compLen;
-                bands[bi].flags = 0;
-                return;
-            }
-            free(comp);
-        }
         bands[bi].data = packed;
         bands[bi].len = (uint32_t)spanBytes;
         bands[bi].flags = 1; // raw
@@ -326,6 +346,7 @@ static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
     free(bands);
     g_stat_frames_sent++;
     g_frames_sent_total++;
+    g_last_frame_sent_at = CACurrentMediaTime();
     g_stat_bytes_sent += sizeof(fh) + payloadBytes;
     g_stat_send_ms += -[sendStart timeIntervalSinceNow] * 1000.0;
     return ok;
@@ -695,7 +716,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
-        cfg.minimumFrameInterval = CMTimeMake(1, 30);
+        cfg.minimumFrameInterval = CMTimeMake(1, 60);
         cfg.queueDepth = 8;
         if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
             [cfg setValue:@NO forKey:@"capturesAudio"];
@@ -1328,7 +1349,14 @@ int main(int argc, const char *argv[]) {
                     // queue behind mouse moves), then pace ~60 Hz.
                     if (!drain_input(client, &lastPasteboardCount)) break;
                     fd_set rfds; FD_ZERO(&rfds); FD_SET(client, &rfds);
-                    struct timeval tv = {0, 1000};
+                    // Pace the sync loop: at idle it spun at ~400 Hz
+                    // burning ~3 vCPUs that WindowServer needs. Input
+                    // wakes select immediately, so a longer idle wait
+                    // costs no input latency; while frames are flowing
+                    // keep the wait at 1 ms for smoothness.
+                    BOOL flowing = CACurrentMediaTime() -
+                        g_last_frame_sent_at < 0.15;
+                    struct timeval tv = {0, flowing ? 1000 : 8000};
                     select(client + 1, &rfds, NULL, NULL, &tv);
                 }
             }

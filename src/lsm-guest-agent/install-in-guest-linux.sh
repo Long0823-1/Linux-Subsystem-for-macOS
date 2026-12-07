@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.5</string>
+<key>CFBundleShortVersionString</key><string>0.3.6</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>
@@ -108,6 +108,27 @@ run_root chmod 755 "$BUNDLE/Contents/MacOS/lsm-guest-agent"
 run_root ln -sfn "$BUNDLE/Contents/MacOS/lsm-guest-agent" "$BIN_LINK"
 
 echo "==> Registering LaunchAgent com.lsm.guestagent..."
+# BTM first-registration advisory: write Managed Preferences that
+# disable btmnotificationagent banners and auto-approve the agent
+# label/bundle, before the LaunchAgent is first registered. This is
+# what an MDM notificationsettings/servicemanagement payload would
+# set; backgroundtaskmanagement (mcx) and usernotificationsd read
+# the managed-preference domains directly. Best effort: a failure
+# here must not block the agent install.
+for mpdir in "/Library/Managed Preferences" \
+             "/Library/Managed Preferences/$(id -un)"; do
+  run_root mkdir -p "$mpdir" 2>/dev/null || true
+  run_root defaults write "$mpdir/com.apple.notificationsettings" \
+    NotificationSettings -array \
+    '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
+    '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
+    2>/dev/null || true
+  run_root defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
+    '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
+    '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
+    '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}' \
+    2>/dev/null || true
+done
 mkdir -p "$HOME/Library/LaunchAgents"
 # BTM advisory notification: rewriting the LaunchAgent plist (even with
 # identical content) or bootout/bootstrap on every update invalidates the

@@ -130,6 +130,27 @@ chmod +x "$H/.local/share/lsm/guest-agent/"*.sh 2>/dev/null || true
 if [ -f "$H/Library/LaunchAgents/com.lsm.guestagent.plist" ] && [ -n "$BACKUP" ]; then
   cp "$H/Library/LaunchAgents/com.lsm.guestagent.plist" "$BACKUP/" 2>/dev/null || true
 fi
+MP="$D/Library/Managed Preferences"
+# BTM first-registration advisory: suppress the "background activity"
+# notification before the agent LaunchAgent is first registered.
+# Managed Preferences are read by backgroundtaskmanagement (mcx) and
+# usernotificationsd without an MDM profile: notificationsettings
+# disables com.apple.btmnotificationagent banners, servicemanagement
+# auto-approves the agent label/bundle. Written system-wide and for
+# the LSM user; existing files are merged by defaults write.
+for mpdir in "$MP" "$MP/$U"; do
+    mkdir -p "$mpdir"
+    defaults write "$mpdir/com.apple.notificationsettings" NotificationSettings -array \
+        '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
+        '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}'
+    defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
+        '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
+        '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
+        '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}'
+    chmod 644 "$mpdir/com.apple.notificationsettings.plist" \
+              "$mpdir/com.apple.servicemanagement.plist" 2>/dev/null || true
+done
+log "BTM advisory suppression written (managed preferences)"
 log "agent payload staged in $H/.local/share/lsm/guest-agent"
 
 # --- Remote Login + LSM SSH key (loopback forward only on the host) ---
