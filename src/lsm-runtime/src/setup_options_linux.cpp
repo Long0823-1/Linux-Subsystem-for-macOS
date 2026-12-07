@@ -823,6 +823,34 @@ bool register_reims_vms(const fs::path& dest) {
     if (!e.is_directory(ec) ||
         !fs::is_regular_file(e.path() / "vm.toml", ec))
       continue;
+    // An empty installer = "" makes reims-ctl attach the VM folder as
+    // an installer disk and QEMU exits; the key must be absent.
+    {
+      fs::path toml_path = e.path() / "vm.toml";
+      std::ifstream in(toml_path);
+      std::string text((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+      std::string fixed;
+      std::istringstream lines(text);
+      std::string line;
+      bool changed = false;
+      while (std::getline(lines, line)) {
+        std::string t = line;
+        size_t a = t.find_first_not_of(" \t");
+        if (a != std::string::npos) t = t.substr(a);
+        if (t.rfind("installer", 0) == 0 &&
+            (t.find("= \"\"") != std::string::npos ||
+             t.find("=\"\"") != std::string::npos)) {
+          changed = true;
+          continue;
+        }
+        fixed += line + "\n";
+      }
+      if (changed) {
+        std::ofstream out(toml_path, std::ios::trunc);
+        out << fixed;
+      }
+    }
     std::string name = e.path().filename().string();
     fs::path dir = fs::weakly_canonical(fs::absolute(e.path(), ec), ec);
     if (existing.find("\"" + dir.string() + "\"") != std::string::npos)

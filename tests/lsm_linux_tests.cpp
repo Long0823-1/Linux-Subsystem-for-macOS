@@ -496,7 +496,7 @@ int main(){
     CHECK(toml.find((dest/"disk.qcow2").string())!=std::string::npos);
     CHECK(toml.find(ext_disk.string())==std::string::npos);
     CHECK(toml.find("ssh_port = 2222")!=std::string::npos);
-    CHECK(toml.find("installer = \"\"")!=std::string::npos);}
+    CHECK(toml.find("installer") == std::string::npos);}
    {std::ifstream f(dest/"lsm-settings.conf");std::string v((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
     CHECK(v.find("display_mode=desktop")!=std::string::npos);}
    // Source untouched; name conflict refused without modification.

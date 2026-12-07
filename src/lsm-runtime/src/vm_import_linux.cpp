@@ -189,8 +189,10 @@ std::string toml_quote(const std::string&s){return "\""+esc(s)+"\"";}
 bool rewrite_toml(const fs::path&p,const std::map<std::string,std::string>&set,std::string&error){
  std::istringstream is(read_file(p));std::string l,out;std::set<std::string>done;
  while(std::getline(is,l)){auto e=l.find('=');std::string k=e==std::string::npos?"":trim(l.substr(0,e));
-   auto it=set.find(k);if(it!=set.end()){out+=k+" = "+it->second+"\n";done.insert(k);}else out+=l+"\n";}
- for(auto&kv:set)if(!done.count(kv.first))out+=kv.first+" = "+kv.second+"\n";
+   auto it=set.find(k);
+   if(it!=set.end()){done.insert(k);if(!it->second.empty())out+=k+" = "+it->second+"\n";}
+   else out+=l+"\n";}
+ for(auto&kv:set)if(!done.count(kv.first)&&!kv.second.empty())out+=kv.first+" = "+kv.second+"\n";
  std::ofstream f(p,std::ios::trunc);f<<out;if(!f){error="could not rewrite vm.toml";return false;}return true;
 }
 } // namespace
@@ -299,7 +301,7 @@ bool vm_import_copy(const VmImportCandidate&candidate,const std::string&dest_roo
  set["opencore_format"]=toml_quote("qcow2");
  set["firmware_code"]=toml_quote("OVMF_CODE.fd");
  set["firmware_vars"]=toml_quote("OVMF_VARS.fd");
- set["installer"]=toml_quote(installer_value);
+ set["installer"]=installer_value.empty()?"":toml_quote(installer_value);
  if(opt.cpus>0)set["cpus"]=std::to_string(opt.cpus);
  if(opt.memory_mib>0)set["memory_mib"]=std::to_string(opt.memory_mib);
  if(opt.ssh_port>0)set["ssh_port"]=std::to_string(opt.ssh_port);
@@ -533,7 +535,7 @@ bool vm_export_copy(const std::string& root, const std::string& name,
   set["opencore_format"] = toml_quote("qcow2");
   set["firmware_code"] = toml_quote("OVMF_CODE.fd");
   set["firmware_vars"] = toml_quote("OVMF_VARS.fd");
-  set["installer"] = toml_quote(installer_value);
+  set["installer"] = installer_value.empty() ? "" : toml_quote(installer_value);
   if (!rewrite_toml(vm_dest / "vm.toml", set, error)) return fail(error);
   if (!vm_write_metadata(vm_dest.string(), "vm-export", error, root))
     return fail(error);
