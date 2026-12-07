@@ -25,6 +25,9 @@ if(NOT WIN32)
         add_test(NAME lsm_installer_tests COMMAND "${LSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-installer-tests.sh"
             "${PROJECT_SOURCE_DIR}/install.sh")
+        add_test(NAME lsm_preserve_settings_tests COMMAND "${LSM_TEST_BASH}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-preserve-settings-tests.sh"
+            "${PROJECT_SOURCE_DIR}/packaging/linux/preserve-settings.sh")
     endif()
     find_program(LSM_TEST_NODE NAMES node nodejs)
     if(LSM_TEST_NODE)

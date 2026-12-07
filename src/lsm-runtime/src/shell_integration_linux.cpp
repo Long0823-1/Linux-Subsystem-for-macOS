@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#include <set>
 namespace lsm::runtime {
 namespace fs=std::filesystem;
 namespace {
@@ -46,15 +47,53 @@ std::string shortcut_file(const std::string& bundle_id){
  if(!isolated_instance())return "lsm-"+slug(bundle_id)+".desktop";
  return "lsm-"+slug(core::resolve_vm_name())+"-"+slug(bundle_id)+".desktop";
 }
-bool write_desktop(const fs::path& file,const std::string& name,const std::string& id,const std::string& icon){
+
+bool write_desktop_preserving(const fs::path& file,const std::string& generated){
  std::error_code ec;fs::create_directories(file.parent_path(),ec);
- std::ofstream f(file,std::ios::trunc);if(!f)return false;
+ std::string existing;
+ {std::ifstream in(file);existing.assign(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());}
+ if(existing.empty()){
+   std::ofstream f(file,std::ios::trunc);if(!f)return false;f<<generated;return static_cast<bool>(f);
+ }
+ // Reinstall/apps-sync updates generated fields but preserves user-added
+ // keys, comments and localisations already in the shortcut.
+ auto split_lines=[](const std::string& text){
+   std::vector<std::string> lines;std::string line;
+   for(char c:text){if(c=='\n'){lines.push_back(line);line.clear();}else if(c!='\r')line+=c;}
+   if(!line.empty())lines.push_back(line);return lines;
+ };
+ auto key_of=[](const std::string& line){
+   auto eq=line.find('=');return eq==std::string::npos?std::string{}:line.substr(0,eq);
+ };
+ auto gen_lines=split_lines(generated);
+ std::set<std::string> generated_keys,seen;
+ for(auto&line:gen_lines){auto k=key_of(line);if(!k.empty())generated_keys.insert(k);}
+ std::string out;
+ for(auto&line:split_lines(existing)){
+   auto k=key_of(line);
+   if(!k.empty()&&generated_keys.count(k)){
+     if(seen.count(k))continue;
+     seen.insert(k);
+     for(auto&g:gen_lines)if(key_of(g)==k){out+=g+"\n";break;}
+   }else out+=line+"\n";
+ }
+ for(auto&g:gen_lines){
+   auto k=key_of(g);
+   if(k.empty()||seen.count(k))continue;
+   if(existing.find(g)==std::string::npos)out+=g+"\n";
+ }
+ fs::path tmp=file;tmp+=".tmp-lsm";
+ {std::ofstream f(tmp,std::ios::trunc);if(!f)return false;f<<out;f.close();if(!f){fs::remove(tmp,ec);return false;}}
+ fs::rename(tmp,file,ec);if(ec){fs::remove(tmp,ec);return false;}
+ return true;
+}
+bool write_desktop(const fs::path& file,const std::string& name,const std::string& id,const std::string& icon){
  std::string launcher=launcher_path();
- f<<"[Desktop Entry]\nType=Application\nVersion=1.0\nName="<<desktop_escape(name)
-  <<"\nComment=macOS app via Linux Subsystem for macOS\nExec="<<env_prefix()<<launcher<<" "<<exec_quote(id)
-  <<"\nTerminal=false\nCategories=Utility;\nStartupWMClass=lsm-"<<slug(id)<<"\nX-LSM-Bundle-ID="<<desktop_escape(id)<<"\n";
- if(!icon.empty()&&fs::exists(icon))f<<"Icon="<<icon<<"\n";
- return static_cast<bool>(f);
+ std::string content="[Desktop Entry]\nType=Application\nVersion=1.0\nName="+desktop_escape(name)
+  +"\nComment=macOS app via Linux Subsystem for macOS\nExec="+env_prefix()+launcher+" "+exec_quote(id)
+  +"\nTerminal=false\nCategories=Utility;\nStartupWMClass=lsm-"+slug(id)+"\nX-LSM-Bundle-ID="+desktop_escape(id)+"\n";
+ if(!icon.empty()&&fs::exists(icon))content+="Icon="+icon+"\n";
+ return write_desktop_preserving(file,content);
 }
 fs::path applications_dir(){return fs::path(core::linux_xdg_dir("XDG_DATA_HOME",".local/share"))/"applications";}
 fs::path desktop_dir(){
@@ -210,13 +249,8 @@ bool create_manager_desktop_shortcut(std::string& out_path,std::string& err){
    if(!fs::exists(cand,ec)||is_our_manager_shortcut(cand)){file=cand;break;}
  }
  if(file.empty()){err="no free shortcut name on the desktop";return false;}
- fs::path tmp=file;tmp+=".tmp-lsm";
- {std::ofstream f(tmp,std::ios::trunc);if(!f){err="cannot write "+tmp.string();return false;}
-  f<<content;f.close();if(!f){fs::remove(tmp,ec);err="cannot write "+tmp.string();return false;}}
- ::chmod(tmp.c_str(),0755); // executable: KDE/GNOME trust the launcher
- fs::rename(tmp,file,ec);
- if(ec){fs::remove(tmp,ec);err="cannot place shortcut at "+file.string();return false;}
- ::chmod(file.c_str(),0755);
+ if(!write_desktop_preserving(file,content)){err="cannot place shortcut at "+file.string();return false;}
+ ::chmod(file.c_str(),0755); // executable: KDE/GNOME trust the launcher
  out_path=file.string();err.clear();return true;
 }
 

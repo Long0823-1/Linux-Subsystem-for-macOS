@@ -89,7 +89,13 @@ Do not treat unverified items as finished features.
 One line, Homebrew-style. An install dialog opens (confirmation,
 install location, progress, failure reason + retry, completion,
 Manager launch); without a GUI it explains why and falls back to the
-terminal. Re-running updates in place and preserves existing VM data:
+terminal. Re-running updates in place and preserves existing settings and
+VM data: storage root, current VM, display mode, CPU/memory/HDD settings,
+SMBIOS, SIP/boot-args state, agent-ISO state, Mac Apps, shortcuts and
+Manager/daemon settings are backed up before the update, verified after
+it, and restored if anything unexpectedly overwrote them. Settings are
+reset only when explicitly requested with `--reset-settings` (a backup is
+kept; VM disks are not deleted):
 
 ```sh
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"

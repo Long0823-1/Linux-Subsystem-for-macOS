@@ -18,6 +18,7 @@ ASSUME_YES=0
 NO_GUI=0
 NO_LAUNCH="${LSM_INSTALL_NO_LAUNCH:-0}"
 DRY_RUN=0
+RESET_SETTINGS="${LSM_RESET_SETTINGS:-0}"
 ONE_LINER='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Long0823-1/Linux-Subsystem-for-macOS/main/install.sh)"'
 
 while [ $# -gt 0 ]; do
@@ -29,13 +30,16 @@ while [ $# -gt 0 ]; do
     --no-gui) NO_GUI=1; shift ;;
     --no-launch) NO_LAUNCH=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --reset-settings) RESET_SETTINGS=1; shift ;;
     --help|-h)
       cat <<EOF
 Linux Subsystem for macOS installer
 Usage: install.sh [--prefix DIR] [--src DIR] [--branch NAME]
-                  [--yes] [--no-gui] [--no-launch] [--dry-run]
+                  [--yes] [--no-gui] [--no-launch] [--dry-run] [--reset-settings]
 One-line install:
   $ONE_LINER
+Existing settings are preserved on reinstall/update. Use
+--reset-settings only to explicitly reset them (a backup is kept).
 EOF
       exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -355,7 +359,7 @@ run_install() {
   progress 25 "Fetching Linux Subsystem for macOS…"
   fetch_source || return 1
   progress 45 "Building and installing into $PREFIX…"
-  LSM_INSTALL_PREFIX="$PREFIX" sh "$SRC_DIR/packaging/linux/build-user.sh" || return 1
+  LSM_INSTALL_PREFIX="$PREFIX" LSM_RESET_SETTINGS="$RESET_SETTINGS" sh "$SRC_DIR/packaging/linux/build-user.sh" || return 1
   progress 90 "Desktop entry and LSM shortcut created"
   if [ ! -x "$PREFIX/bin/LsmManager" ]; then
     log "LsmManager was not installed (Qt6 Manager missing). See the build output above."
@@ -393,8 +397,14 @@ CONFIRM_TEXT="Install Linux Subsystem for macOS (Like WSL — but for macOS apps
 • Installs the Manager, CLI and daemon.
 • Creates a desktop entry and an LSM
   shortcut on your desktop.
-• Existing VM data is preserved;
-  re-running updates in place."
+• Existing settings and VM data are preserved;
+  re-running updates in place without resetting them."
+if [ "$RESET_SETTINGS" = 1 ]; then
+  CONFIRM_TEXT="$CONFIRM_TEXT
+
+WARNING: --reset-settings was given. LSM settings will be reset
+(a settings backup is kept; VM disks are not deleted)."
+fi
 if [ -n "$MISSING" ]; then
   CONFIRM_TEXT="$CONFIRM_TEXT
 

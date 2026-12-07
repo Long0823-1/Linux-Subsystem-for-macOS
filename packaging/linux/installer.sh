@@ -18,10 +18,12 @@ set -eu
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 NAME=user-verify
 SMOKE=0
+RESET_SETTINGS=${LSM_RESET_SETTINGS:-0}
 while [ $# -gt 0 ]; do
   case "$1" in
     --isolated) NAME=$2; shift 2 ;;
     --smoke) SMOKE=1; shift ;;
+    --reset-settings) RESET_SETTINGS=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -43,7 +45,7 @@ if [ -d "$HOME/.local/opt/reims-deps/usr/bin" ]; then
   LD_LIBRARY_PATH="$HOME/.local/opt/reims-deps/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export PATH LD_LIBRARY_PATH
 fi
-sh "$SRC_DIR/packaging/linux/build-user.sh" "$SRC_DIR/build-linux"
+LSM_RESET_SETTINGS="$RESET_SETTINGS" sh "$SRC_DIR/packaging/linux/build-user.sh" "$SRC_DIR/build-linux"
 
 echo "==> Preparing isolated instance '$NAME' (existing VM/disks untouched)"
 mkdir -p "$ROOT/runtime/reims-ctl/vms" "$ROOT/cache/cargo/bin" \
@@ -64,7 +66,28 @@ else
 fi
 
 ENV_FILE="$HOME/lsm-$NAME.env"
-cat > "$ENV_FILE" <<EOF
+if [ "$RESET_SETTINGS" != 1 ] && [ -f "$ENV_FILE" ]; then
+  # Reinstall/update: keep every existing isolated-instance setting and
+  # only fill in entries that are missing (format migration).
+  echo "    preserving existing isolated settings: $ENV_FILE"
+  for _pair in "LSM_ROOT=$ROOT" "LSM_VM_NAME=$VM" "LSM_SSH_PORT=$SSH_PORT" \
+               "LSM_AGENT_PORT=$AGENT_PORT" "LSM_MANAGER_PORT=$MANAGER_PORT" \
+               "LSM_WEBDAV_PORT=$WEBDAV_PORT" "XDG_DATA_HOME=$ROOT/xdg-data" \
+               "XDG_CONFIG_HOME=$ROOT/xdg-config" "XDG_DESKTOP_DIR=$ROOT/Desktop" \
+               "LSM_GUEST_SSH_KEY=$ROOT/runtime/config/guest/id_ed25519" \
+               "LSM_ENV_FILE=$ENV_FILE"; do
+    _key=${_pair%%=*}
+    grep -q "^export $_key=" "$ENV_FILE" || printf 'export %s\n' "$_pair" >> "$ENV_FILE"
+  done
+  # Honour the preserved root/VM/ports for the rest of this run.
+  . "$ENV_FILE"
+  ROOT=$LSM_ROOT; VM=$LSM_VM_NAME; SSH_PORT=$LSM_SSH_PORT
+  AGENT_PORT=$LSM_AGENT_PORT; MANAGER_PORT=$LSM_MANAGER_PORT; WEBDAV_PORT=$LSM_WEBDAV_PORT
+  mkdir -p "$ROOT/runtime/reims-ctl/vms" "$ROOT/cache/cargo/bin" \
+           "$ROOT/runtime/config" "$ROOT/logs" "$ROOT/fs" \
+           "$ROOT/xdg-data" "$ROOT/xdg-config" "$ROOT/Desktop"
+else
+  cat > "$ENV_FILE" <<EOF
 export LSM_ROOT=$ROOT
 export LSM_VM_NAME=$VM
 export LSM_SSH_PORT=$SSH_PORT
@@ -77,6 +100,7 @@ export XDG_DESKTOP_DIR=$ROOT/Desktop
 export LSM_GUEST_SSH_KEY=$ROOT/runtime/config/guest/id_ed25519
 export LSM_ENV_FILE=$ENV_FILE
 EOF
+fi
 echo "    root: $ROOT"
 echo "    VM:   $VM (SSH $SSH_PORT, agent $AGENT_PORT, Manager $MANAGER_PORT)"
 echo "    env:  $ENV_FILE"
@@ -86,7 +110,11 @@ echo "    env:  $ENV_FILE"
 # the entry point can never drift from the installer configuration.
 WRAPPER="$HOME/.local/bin/lsm-$NAME"
 mkdir -p "$(dirname -- "$WRAPPER")"
-cat > "$WRAPPER" <<EOF
+if [ "$RESET_SETTINGS" != 1 ] && [ -f "$WRAPPER" ] && \
+   grep -q 'Linux Subsystem for macOS isolated instance' "$WRAPPER"; then
+  echo "    preserving existing entry wrapper: $WRAPPER"
+else
+  cat > "$WRAPPER" <<EOF
 #!/bin/sh
 # Linux Subsystem for macOS isolated instance '$NAME': own root/VM/ports,
 # existing VMs untouched. Environment is defined by the installer env file.
@@ -94,6 +122,7 @@ set -eu
 . "$ENV_FILE"
 exec "\$HOME/.local/bin/LsmManager" --setup "\$@"
 EOF
+fi
 chmod +x "$WRAPPER"
 echo "    entry: $WRAPPER"
 

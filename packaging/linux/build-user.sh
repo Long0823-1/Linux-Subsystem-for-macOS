@@ -9,6 +9,11 @@ set -eu
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 PREFIX=${LSM_INSTALL_PREFIX:-"$HOME/.local"}
 BUILD_DIR=${1:-"$SRC_DIR/build-linux"}
+# Reinstall/update must not reset user settings. Snapshot them first and
+# verify/restore after program files are replaced; reset only on request.
+. "$SRC_DIR/packaging/linux/preserve-settings.sh"
+lsm_preserve_begin
+if [ "${LSM_RESET_SETTINGS:-0}" = 1 ]; then lsm_reset_settings; fi
 mkdir -p "$BUILD_DIR/bin" "$PREFIX/bin" "$PREFIX/share/lsm/manager" "$PREFIX/share/lsm/guest" "$PREFIX/share/lsm/guest-agent"
 
 if command -v cmake >/dev/null 2>&1; then
@@ -58,8 +63,8 @@ else
   cp "$BUILD_DIR/bin/lsm" "$BUILD_DIR/bin/lsmlaunch" "$BUILD_DIR/bin/lsmd" "$PREFIX/bin/"
   cp -R "$SRC_DIR/src/lsm-manager/." "$PREFIX/share/lsm/manager/"
   cp "$SRC_DIR/packaging/linux/lsm.desktop" "$SRC_DIR/packaging/linux/lsmd.service" "$PREFIX/share/lsm/"
-  cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$PREFIX/share/lsm/"
-  chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh"
+  cp "$SRC_DIR/packaging/linux/install-user.sh" "$SRC_DIR/packaging/linux/agent-iso.sh" "$SRC_DIR/packaging/linux/installer.sh" "$SRC_DIR/packaging/linux/install-reims.sh" "$SRC_DIR/packaging/linux/preserve-settings.sh" "$PREFIX/share/lsm/"
+  chmod +x "$PREFIX/share/lsm/install-user.sh" "$PREFIX/share/lsm/agent-iso.sh" "$PREFIX/share/lsm/installer.sh" "$PREFIX/share/lsm/install-reims.sh" "$PREFIX/share/lsm/preserve-settings.sh"
   cp "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-offline-setup.sh" "$SRC_DIR/src/lsm-guest/provision/lsm-stage-installer.sh" "$PREFIX/share/lsm/guest/"
   chmod +x "$PREFIX/share/lsm/guest/lsm-session-policy.sh" "$PREFIX/share/lsm/guest/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest/lsm-offline-setup.sh" "$PREFIX/share/lsm/guest/lsm-stage-installer.sh"
   cp "$SRC_DIR/src/lsm-guest-agent/lsm_guest_agent.m" "$SRC_DIR/src/lsm-guest-agent/com.lsm.guestagent.plist" "$SRC_DIR/src/lsm-guest-agent/Info.plist" "$SRC_DIR/src/lsm-guest/agent/lsm-session-policy.sh" "$SRC_DIR/src/lsm-guest/agent/lsm-tcc-grant.sh" "$PREFIX/share/lsm/guest-agent/"
@@ -89,19 +94,20 @@ for pair in "wsm lsm" "wsmd lsmd" "wsmlaunch lsmlaunch" "WsmManager LsmManager";
 done
 mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps" "$HOME/.config/systemd/user"
 if [ "$MANAGER_OK" = 1 ]; then
-  sed "s|^Exec=.*|Exec=$PREFIX/bin/LsmManager|" "$PREFIX/share/lsm/lsm.desktop" > "$HOME/.local/share/applications/lsm.desktop"
+  lsm_install_preserving_user_file "$PREFIX/share/lsm/lsm.desktop" "$HOME/.local/share/applications/lsm.desktop" Exec "$PREFIX/bin/LsmManager"
 else
   echo "WARNING: Manager not installed; desktop entry not created/updated." >&2
 fi
-cp "$PREFIX/share/lsm/lsmd.service" "$HOME/.config/systemd/user/lsmd.service"
+lsm_install_preserving_user_file "$PREFIX/share/lsm/lsmd.service" "$HOME/.config/systemd/user/lsmd.service" ExecStart "$PREFIX/bin/lsmd"
 # LSM Manager shortcut on the Linux desktop (idempotent; respects the XDG
 # desktop directory and never overwrites a foreign file).
 if [ "$MANAGER_OK" = 1 ] && [ -x "$PREFIX/bin/lsm" ]; then
   "$PREFIX/bin/lsm" desktop-shortcut || echo "WARNING: desktop shortcut could not be created." >&2
 fi
-if [ -f "$PREFIX/share/lsm/manager/lsm.png" ]; then
+if [ -f "$PREFIX/share/lsm/manager/lsm.png" ] && [ ! -f "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png" ]; then
   cp "$PREFIX/share/lsm/manager/lsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png"
 fi
+lsm_preserve_finish
 
 # An already-running lsmd keeps old code in memory after an update (this
 # once made a re-import miss the runtime-asset fix). Restart a daemon

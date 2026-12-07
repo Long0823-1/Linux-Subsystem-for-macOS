@@ -211,8 +211,16 @@ inline bool save_lsm_root(const std::string& new_root) {
     namespace fs = std::filesystem; std::error_code ec;
     fs::path dir = fs::path(linux_xdg_dir("XDG_CONFIG_HOME", ".config")) / "lsm";
     fs::create_directories(dir, ec);
-    std::ofstream f(dir/"root.txt", std::ios::trunc); if (!f) return false;
-    f << new_root << "\n"; return static_cast<bool>(f);
+    fs::path file = dir / "root.txt";
+    std::string old_root;
+    { std::ifstream in(file); std::getline(in, old_root); }
+    if (!old_root.empty() && old_root != new_root && !fs::exists(dir / "root.txt.bak", ec))
+        fs::copy_file(file, dir / "root.txt.bak", ec);
+    fs::path tmp = file; tmp += ".tmp-lsm";
+    { std::ofstream f(tmp, std::ios::trunc); if (!f) return false;
+      f << new_root << "\n"; if (!f) { fs::remove(tmp, ec); return false; } }
+    fs::rename(tmp, file, ec);
+    return !ec;
 }
 inline void compute_recommended_guest_resources(uint32_t& out_vcpus, uint32_t& out_ram_mb) {
     unsigned threads = std::thread::hardware_concurrency(); if (!threads) threads=4;

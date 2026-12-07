@@ -130,6 +130,7 @@ struct Settings{
  uint32_t cpus=6,ram_mb=8192;std::string ui_scale="auto";bool idle_shutdown=false,auto_start=false;
  std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
  std::string current_vm; // imported VM chosen in setup; empty = env/default
+ std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
 struct InstallJob{
  std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
@@ -159,19 +160,44 @@ struct Daemon{
  }
  fs::path config_dir()const{return fs::path(root)/"runtime"/"config";}
  void load_settings(){
+   settings.preserved_lines.clear();
    std::ifstream f(config_dir()/"linux-settings.txt");std::string line;
-   while(std::getline(f,line)){auto eq=line.find('=');if(eq==std::string::npos)continue;std::string k=line.substr(0,eq),v=line.substr(eq+1);
+   while(std::getline(f,line)){
+     auto eq=line.find('=');
+     if(eq==std::string::npos){if(!line.empty())settings.preserved_lines.push_back(line);continue;}
+     std::string k=line.substr(0,eq),v=line.substr(eq+1);
+     bool known=true;
      try{if(k=="cpus")settings.cpus=std::stoul(v);else if(k=="ram_mb")settings.ram_mb=std::stoul(v);
      else if(k=="ui_scale")settings.ui_scale=v;else if(k=="idle_shutdown")settings.idle_shutdown=(v=="on");
      else if(k=="auto_start")settings.auto_start=(v=="on");
      else if(k=="display_mode"&&(v=="window"||v=="desktop"))settings.display_mode=v;
-     else if(k=="current_vm")settings.current_vm=v;}catch(...){}}
+     else if(k=="current_vm")settings.current_vm=v;
+     else if(k=="settings_version"){}
+     else known=false;}catch(...){known=false;}
+     // Reinstall/update and format migration must not discard settings
+     // this build does not understand.
+     if(!known)settings.preserved_lines.push_back(line);
+   }
  }
  void save_settings(){
-   std::error_code ec;fs::create_directories(config_dir(),ec);std::ofstream f(config_dir()/"linux-settings.txt",std::ios::trunc);
-   f<<"cpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
-    <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
-    <<"\ndisplay_mode="<<settings.display_mode<<"\ncurrent_vm="<<settings.current_vm<<"\n";
+   std::error_code ec;fs::create_directories(config_dir(),ec);
+   fs::path file=config_dir()/"linux-settings.txt";
+   // One-time backup when migrating a pre-versioned settings file.
+   if(fs::exists(file,ec)){
+     std::ifstream in(file);std::string all((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+     fs::path backup=config_dir()/"linux-settings.txt.bak-before-v1";
+     if(all.find("settings_version=")==std::string::npos&&!fs::exists(backup,ec))
+       fs::copy_file(file,backup,ec);
+   }
+   fs::path tmp=file;tmp+=".tmp-lsm";
+   {std::ofstream f(tmp,std::ios::trunc);if(!f)return;
+    f<<"settings_version=1\ncpus="<<settings.cpus<<"\nram_mb="<<settings.ram_mb<<"\nui_scale="<<settings.ui_scale
+     <<"\nidle_shutdown="<<(settings.idle_shutdown?"on":"off")<<"\nauto_start="<<(settings.auto_start?"on":"off")
+     <<"\ndisplay_mode="<<settings.display_mode<<"\ncurrent_vm="<<settings.current_vm<<"\n";
+    for(auto&line:settings.preserved_lines)f<<line<<"\n";
+    f.close();if(!f){fs::remove(tmp,ec);return;}}
+   fs::rename(tmp,file,ec);
+   if(ec){fs::remove(tmp,ec);}
  }
  void build_cfg(){
    cfg=lsm::core::VmConfig{};cfg.vcpus=settings.cpus;cfg.ram_mb=settings.ram_mb;
