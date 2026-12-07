@@ -335,7 +335,11 @@ PLIST
     [ -f "$P/lsm.png" ] && cp "$P/lsm.png" "$BUNDLE/Contents/Resources/lsm.png"
     ln -sfn /usr/local/lib/lsm/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent \
         "$D/usr/local/bin/lsm-guest-agent"
-    if [ -f "$P/com.lsm.guestagent.plist" ]; then
+    # BTM advisory: rewriting an identical LaunchAgent plist invalidates
+    # the background-item registration and macOS re-posts the
+    # background-activity notification. Only write on real change.
+    if [ -f "$P/com.lsm.guestagent.plist" ] && \
+       ! cmp -s "$P/com.lsm.guestagent.plist" "$H/Library/LaunchAgents/com.lsm.guestagent.plist" 2>/dev/null; then
         cp "$P/com.lsm.guestagent.plist" "$H/Library/LaunchAgents/com.lsm.guestagent.plist"
     fi
     log "prebuilt guest agent installed as .app bundle (CLT not required)"

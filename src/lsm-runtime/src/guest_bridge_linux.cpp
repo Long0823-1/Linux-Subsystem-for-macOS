@@ -28,7 +28,16 @@ void GuestBridge::stop(){
 bool GuestBridge::send_frame(proto::Channel ch,proto::MsgType type,const void* payload,uint32_t size){
  if(!connected_)return false;std::lock_guard<std::mutex> lk(send_mutex_);if(sock_==~static_cast<uintptr_t>(0))return false;
  proto::FrameHeader hdr{};hdr.channel=static_cast<uint16_t>(ch);hdr.type=static_cast<uint16_t>(type);hdr.seq=seq_.fetch_add(1);hdr.payload_size=size;
- int s=static_cast<int>(sock_);if(!send_exact(s,&hdr,sizeof(hdr)))return false;if(size&&payload&&!send_exact(s,payload,size))return false;events_tx_++;return true;
+ int s=static_cast<int>(sock_);
+ // Input callbacks run under the compositor lock; a blocking send to a
+ // stalled agent deadlocked the daemon (backend switch join vs pump
+ // thread in send, 1.4 MB queued). SO_SNDTIMEO bounds the send; on
+ // failure the frame stream may be torn, so drop the connection and
+ // let io_loop reconnect instead of wedging every caller.
+ if(!send_exact(s,&hdr,sizeof(hdr))||(size&&payload&&!send_exact(s,payload,size))){
+   ::shutdown(s,SHUT_RDWR);return false;
+ }
+ events_tx_++;return true;
 }
 void GuestBridge::io_loop(){
  std::vector<uint8_t> payload;
@@ -41,6 +50,7 @@ void GuestBridge::io_loop(){
   // socket (agent restarted / VM snapshot), so reconnect instead of
   // showing frozen windows forever.
   timeval rto{15,0};::setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&rto,sizeof(rto));
+  timeval sto{0,250000};::setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&sto,sizeof(sto));
   ::setsockopt(s,SOL_SOCKET,SO_SNDBUF,&buf,sizeof(buf));
   sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_port=htons(port_);
   if(::inet_pton(AF_INET,host_.c_str(),&addr.sin_addr)!=1||::connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0){::close(s);std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}

@@ -109,7 +109,15 @@ run_root ln -sfn "$BUNDLE/Contents/MacOS/lsm-guest-agent" "$BIN_LINK"
 
 echo "==> Registering LaunchAgent com.lsm.guestagent..."
 mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist" <<EOF
+# BTM advisory notification: rewriting the LaunchAgent plist (even with
+# identical content) or bootout/bootstrap on every update invalidates the
+# background-item registration and macOS re-posts the "lsm-guest-agent can
+# run in the background" notification each time (measured on Tahoe:
+# invalidateLaunchItem -> "plist or executable is modified" -> disposition
+# back to not-notified -> advisory re-posted). Only write the plist when
+# its content actually changes; for a plain binary update, kickstart the
+# already-registered job instead of re-registering it.
+cat > "$STAGE/com.lsm.guestagent.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -132,10 +140,18 @@ cat > "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist" <<EOF
 </dict>
 </plist>
 EOF
-"$LAUNCHCTL" bootout "gui/$(id -u)/com.lsm.guestagent" >/dev/null 2>&1 || true
-"$LAUNCHCTL" bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist" 2>/dev/null || \
-  "$LAUNCHCTL" load -w "$HOME/Library/LaunchAgents/com.lsm.guestagent.plist"
+AGENT_PLIST="$HOME/Library/LaunchAgents/com.lsm.guestagent.plist"
+if [ -f "$AGENT_PLIST" ] && cmp -s "$STAGE/com.lsm.guestagent.plist" "$AGENT_PLIST"; then
+  echo "    LaunchAgent plist unchanged; restarting without re-registering"
+  "$LAUNCHCTL" kickstart -k "gui/$(id -u)/com.lsm.guestagent" >/dev/null 2>&1 || \
+    "$LAUNCHCTL" bootstrap "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || \
+    "$LAUNCHCTL" load -w "$AGENT_PLIST"
+else
+  cp "$STAGE/com.lsm.guestagent.plist" "$AGENT_PLIST"
+  "$LAUNCHCTL" bootout "gui/$(id -u)/com.lsm.guestagent" >/dev/null 2>&1 || true
+  "$LAUNCHCTL" bootstrap "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || \
+    "$LAUNCHCTL" load -w "$AGENT_PLIST"
+fi
 
 mkdir -p "$HOME/.local/share/lsm" "$STATE_DIR"
 for f in lsm-session-policy.sh lsm-tcc-grant.sh; do
@@ -168,9 +184,13 @@ cat > "$STAGE/com.lsm.powerpolicy.plist" <<EOF
 </dict></plist>
 EOF
 run_root mkdir -p "$(dirname "$POWER_DAEMON")"
-run_root cp "$STAGE/com.lsm.powerpolicy.plist" "$POWER_DAEMON"
-run_root chown root:wheel "$POWER_DAEMON" 2>/dev/null || true
-run_root chmod 644 "$POWER_DAEMON"
+# Same BTM rule as the agent LaunchAgent: do not rewrite an identical
+# plist, or macOS re-posts the background-activity advisory.
+if ! cmp -s "$STAGE/com.lsm.powerpolicy.plist" "$POWER_DAEMON" 2>/dev/null; then
+  run_root cp "$STAGE/com.lsm.powerpolicy.plist" "$POWER_DAEMON"
+  run_root chown root:wheel "$POWER_DAEMON" 2>/dev/null || true
+  run_root chmod 644 "$POWER_DAEMON"
+fi
 run_root "$LAUNCHCTL" bootstrap system "$POWER_DAEMON" >/dev/null 2>&1 || \
   run_root "$LAUNCHCTL" kickstart -k system/com.lsm.powerpolicy >/dev/null 2>&1 || true
 POWERNAP=failed

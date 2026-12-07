@@ -1136,7 +1136,12 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       "PLIST=\"$HOME/Library/LaunchAgents/com.lsm.guestagent.plist\"; "
       "cp \"$PLIST\" \"$PLIST.lsm-backup\" 2>/dev/null; "
       "rm -rf \"$B.old\"; [ -d \"$B\" ] && mv \"$B\" \"$B.old\"; mv \"$B.new\" \"$B\"; "
-      "cat > \"$PLIST\" <<EOF\n"
+      // BTM advisory: rewriting the plist (even identical) or
+      // bootout/bootstrap on every update invalidates the background-item
+      // registration and macOS re-posts the background-activity
+      // notification. Stage the plist, compare, and only re-register when
+      // the content actually changes; otherwise kickstart in place.
+      "cat > \"$PLIST.new\" <<EOF\n"
       "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
       "<plist version=\"1.0\"><dict>\n"
@@ -1148,17 +1153,23 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       "</dict></plist>\n"
       "EOF\n"
       ": > /tmp/lsm-guest-agent.err; "
-      "launchctl bootout \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; "
+      "if [ -f \"$PLIST\" ] && cmp -s \"$PLIST.new\" \"$PLIST\"; then rm -f \"$PLIST.new\"; "
+      "launchctl kickstart -k \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1 || "
       "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; "
+      "else mv \"$PLIST.new\" \"$PLIST\"; "
+      "launchctl bootout \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; "
+      "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; fi; "
       "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 2; "
       "grep -q 'accessibility=granted' /tmp/lsm-guest-agent.err 2>/dev/null && break; done; "
       "if grep -q 'accessibility=granted' /tmp/lsm-guest-agent.err 2>/dev/null && "
       "grep -q 'screen_recording=granted' /tmp/lsm-guest-agent.err 2>/dev/null; then "
       "echo agent_update=ok; grep 'lsm-guest-agent]' /tmp/lsm-guest-agent.err | tail -2; "
       "else echo agent_update=rollback; "
-      "cp \"$PLIST.lsm-backup\" \"$PLIST\" 2>/dev/null; "
+      "if [ -f \"$PLIST.lsm-backup\" ] && ! cmp -s \"$PLIST.lsm-backup\" \"$PLIST\"; then "
+      "cp \"$PLIST.lsm-backup\" \"$PLIST\"; "
       "launchctl bootout \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; "
-      "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; fi";
+      "launchctl bootstrap \"gui/$(id -u)\" \"$PLIST\" 2>/dev/null || launchctl load -w \"$PLIST\"; "
+      "else launchctl kickstart -k \"gui/$(id -u)/com.lsm.guestagent\" >/dev/null 2>&1; fi; fi";
     std::string out;
     int rc=ssh_run(root_,user,ssh_port_,remote_update,out);
     log("agent update rc="+std::to_string(rc)+"\n"+out);
