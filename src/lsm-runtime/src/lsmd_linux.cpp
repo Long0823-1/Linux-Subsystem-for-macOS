@@ -2387,12 +2387,23 @@ struct Daemon{
  }
  void idle_loop(){
    int tick=0;
+   uint64_t prev_rejected=0,prev_presented=0;
    while(!g_stop){
      std::this_thread::sleep_for(std::chrono::seconds(2));
      // Force a resend every ~30 s: a restarted guest agent resets its
      // capture density to 1.0, and a fast restart can slip past the
      // disconnect check, leaving frames at nominal density forever.
-     send_capture_density(tick%15==14);
+     // The guest also clears its prev-frame diff on every density
+     // message, so a forced resend doubles as a full-frame request:
+     // when presents are being rejected en masse (geometry race left
+     // the host needing a full frame the guest will never send on
+     // its own), request one within 2 s instead of freezing.
+     uint64_t rejected=compositor.present_rejected_total();
+     uint64_t presented=compositor.presented_total();
+     bool reject_storm=rejected-prev_rejected>=10&&
+       presented-prev_presented<(rejected-prev_rejected)/4;
+     prev_rejected=rejected;prev_presented=presented;
+     send_capture_density(tick%15==14||reject_storm);
      if(++tick%5==0)csr_restore_tick();
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();

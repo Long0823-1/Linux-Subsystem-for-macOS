@@ -403,7 +403,15 @@ LSM restarts macOS into Recovery once (no macOS password), grants
 Accessibility/PostEvent from the agent's existing ScreenCapture TCC
 identity (TCC.db backed up first), enables Remote Login with LSM's SSH
 key, stages/updates the guest agent, restarts macOS, and syncs the
-installed app list + icons. It never resets a password or adds a sudoers
+installed app list + icons. For the Recovery boot it temporarily shows
+the OpenCore picker with a 30 s timeout (original ShowPicker/Timeout
+restored afterwards, whole-image backup kept) so the Cmd+R hotkey
+window cannot be missed, and in Recovery it mounts the sealed System
+volume read-only to reach sqlite3/codesign/csreq. The repair also
+writes Managed Preferences that suppress the BTM "background activity"
+advisory for the guest agent (notificationsettings with bool-false
+values plus servicemanagement label rules, system-wide and per-user;
+pre-existing files are backed up). It never resets a password or adds a sudoers
 entry. If FileVault locks the Data volume in Recovery, the repair reports
 that and the one manual action left is running `install.command` on the
 LSM_AGENT volume (or allowing lsm-guest-agent in Privacy & Security >

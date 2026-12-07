@@ -62,6 +62,10 @@ grep -q 'Users/taro' "$MOCK_LOG" || fail "chosen username not used"
 grep -q 'RealName Taro Yamada' "$MOCK_LOG" || fail "chosen display name not used"
 grep -q 'autoLoginUser taro' "$MOCK_LOG" || fail "auto-login user not set"
 grep -q 'com.openssh.sshd -bool false' "$MOCK_LOG" || fail "sshd override missing"
+grep -q '<key>NotificationsEnabled</key><false/>' "$MOCK_LOG" \
+  || fail "NotificationsEnabled is not a bool false"
+grep -q 'NotificationsEnabled = 0' "$MOCK_LOG" \
+  && fail "NotificationsEnabled written as integer 0"
 # Locale is language + chosen region; a region inside the tag is not duplicated.
 grep -q 'AppleLocale -string en_GB' "$MOCK_LOG" || fail "chosen locale not applied"
 grep -q 'com.apple.keylayout.ABC' "$MOCK_LOG" || fail "ABC fallback keyboard not enabled"

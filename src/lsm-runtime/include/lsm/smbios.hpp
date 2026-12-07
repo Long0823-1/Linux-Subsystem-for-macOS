@@ -108,4 +108,25 @@ bool opencore_set_boot_args_qcow2(const std::string& qcow2_path,
                                   std::string& error,
                                   bool allow_running_replace = false);
 
+// Misc>Boot picker visibility (ShowPicker <true/>/<false/> + Timeout
+// <integer>). Offline repair temporarily shows the picker with a long
+// timeout: with ShowPicker=false and Timeout=5 the Cmd+R hotkey window
+// is over before the host's QMP key hold reliably lands (measured on
+// Tahoe 2026-12-07: repeated attempts booted the normal desktop), so
+// Recovery was unreachable. Same backup+verify discipline; the caller
+// restores the original values after the repair boot.
+bool opencore_config_read_picker(const std::string& config_path,
+                                 bool& show_out, int& timeout_out,
+                                 std::string& error);
+bool opencore_config_set_picker(const std::string& config_path, bool show,
+                                int timeout, std::string& backup_path,
+                                std::string& error);
+bool opencore_read_picker_qcow2(const std::string& qcow2_path,
+                                bool& show_out, int& timeout_out,
+                                std::string& error);
+bool opencore_set_picker_qcow2(const std::string& qcow2_path, bool show,
+                               int timeout, std::string& backup_path,
+                               std::string& error,
+                               bool allow_running_replace = false);
+
 }  // namespace lsm::runtime

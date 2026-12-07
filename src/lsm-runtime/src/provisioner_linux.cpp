@@ -8,6 +8,7 @@
 #include "lsm/setup_assistant.hpp"
 #include "lsm/shell_integration.hpp"
 #include "lsm/setup_options.hpp"
+#include "lsm/smbios.hpp"
 #include "lsm/tcc_grant.hpp"
 #include "lsm/version.hpp"
 #include "lsm/vm_import.hpp"
@@ -426,15 +427,24 @@ bool Provisioner::boot_into_recovery(){
    if(reims("start --headless "+vm_)!=0)continue;
    for(int i=0;i<50;++i){std::string r;if(q.execute("{\"execute\":\"query-status\"}",r,500))break;
      std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+   // Hold Cmd+R down in long stretches instead of tapping R every
+   // 80 ms: OpenCore's PollAppleHotKeys samples the modifier+key state
+   // at its own instants during the (hidden, Timeout=5) picker window,
+   // and short taps can fall entirely between samples -- measured on
+   // Tahoe 2026-12-07, where whole boot attempts sailed past Recovery
+   // into the normal desktop and Terminal was never confirmed. A held
+   // chord is seen at every sample; releasing briefly between holds
+   // lets a late-enumerating USB keyboard register a fresh press.
+   log("boot_into_recovery attempt "+std::to_string(attempt+1)+
+       ": holding Cmd+R for OpenCore PollAppleHotKeys");
    auto t0=std::chrono::steady_clock::now();
-   while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(25)){
+   while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(30)){
      std::string r;
      q.execute(core::build_input_key_event_cmd({{"meta_l",true},{"r",true}}),r,1000);
-     std::this_thread::sleep_for(std::chrono::milliseconds(40));
-     q.execute(core::build_input_key_event_cmd({{"r",false}}),r,1000);
-     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+     std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+     q.execute(core::build_input_key_event_cmd({{"r",false},{"meta_l",false}}),r,1000);
+     std::this_thread::sleep_for(std::chrono::milliseconds(250));
    }
-   {std::string r;q.execute(core::build_input_key_event_cmd({{"meta_l",false}}),r,1000);}
    // Wait for a settled, lit UI before typing anything.
    uint64_t prev=0;int settled=0;
    for(int t=0;t<300;t+=5){
@@ -470,6 +480,15 @@ bool Provisioner::boot_into_recovery(){
      if(!language)break;
      log("Recovery Language picker detected; confirming preselected language");
      q.send_key_qcode("ret");sleep_s(10);
+   }
+   {
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(screen_dump(px,w,h))
+       log("Recovery boot attempt "+std::to_string(attempt+1)+
+           " settled screen "+std::to_string(w)+"x"+std::to_string(h));
+     else
+       log("Recovery boot attempt "+std::to_string(attempt+1)+
+           ": no screen dump (QMP screendump failed)");
    }
    if(open_recovery_terminal())return true;
    log("Recovery boot attempt failed");
@@ -936,9 +955,31 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
  set(ProvState::Preparing,-1,"Repairing guest integration",
      "Recovery will grant mouse/keyboard permission and enable app sync; no macOS password is needed");
  worker_=std::thread([this,vm,ssh_port,user_hint]{
-  auto finish_fail=[this](const std::string& why){
+  // Temporary OpenCore picker (ShowPicker + long Timeout) so the Cmd+R
+  // hotkey window cannot be missed; original values restored before
+  // macOS is started normally again, on every exit path.
+  bool picker_changed=false;bool picker_orig_show=false;
+  int picker_orig_timeout=5;
+  auto restore_picker=[this,&picker_changed,&picker_orig_show,
+                       &picker_orig_timeout]{
+    if(!picker_changed||vm_running())return;
+    std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
+    std::string backup,perr;
+    if(opencore_set_picker_qcow2(oc,picker_orig_show,picker_orig_timeout,
+                                 backup,perr)){
+      picker_changed=false;
+      log("OpenCore picker restored (ShowPicker="+
+          std::string(picker_orig_show?"true":"false")+" Timeout="+
+          std::to_string(picker_orig_timeout)+")");
+    }else{
+      log("OpenCore picker restore FAILED: "+perr+
+          " (picker stays visible; backup kept beside opencore.qcow2)");
+    }
+  };
+  auto finish_fail=[this,&restore_picker](const std::string& why){
     // Always leave macOS running again for the user, even on failure.
     std::string out;reims_argv({"set",vm_,"--extra-args",""},&out);
+    restore_picker();
     if(!vm_running())reims("start --headless "+vm_,&out);
     fail(why);
   };
@@ -1019,6 +1060,35 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       running_=false;return;
     }
   }
+  {
+    // Show the OpenCore picker with a long timeout for the repair
+    // boot(s): with ShowPicker=false/Timeout=5 the Cmd+R window ends
+    // before the QMP key hold reliably lands and the normal desktop
+    // boots instead (measured Tahoe 2026-12-07). Best effort: a
+    // picker edit failure still tries the plain hotkey path.
+    std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
+    std::string perr;
+    if(fs::exists(oc)&&
+       opencore_read_picker_qcow2(oc,picker_orig_show,
+                                  picker_orig_timeout,perr)){
+      if(!(picker_orig_show&&picker_orig_timeout>=30)){
+        std::string backup;
+        if(opencore_set_picker_qcow2(oc,true,30,backup,perr)){
+          picker_changed=true;
+          log("OpenCore picker temporarily shown (Timeout=30) for "
+              "Recovery entry; original ShowPicker="+
+              std::string(picker_orig_show?"true":"false")+" Timeout="+
+              std::to_string(picker_orig_timeout));
+        }else{
+          log("OpenCore picker edit failed, hotkey-only Recovery "
+              "entry: "+perr);
+        }
+      }
+    }else if(fs::exists(oc)){
+      log("OpenCore picker read failed, hotkey-only Recovery entry: "+
+          perr);
+    }
+  }
   bool ok=false;
   if(boot_into_recovery()){
     std::string cmd="{ ls /Volumes; ls /Volumes/*/lsm-offline-repair.sh; } > /tmp/lsm-repair.log 2>&1; "
@@ -1091,6 +1161,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     ::chmod(cfg.c_str(),0600);
   }
   set(ProvState::FirstBoot,-1,"Starting macOS","Waiting for Remote Login and the guest agent");
+  restore_picker();
   {
     std::string out;
     reims_argv({"set",vm_,"--ssh-port",std::to_string(ssh_port_)},&out);

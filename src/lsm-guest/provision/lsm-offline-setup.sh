@@ -19,7 +19,7 @@ for v in /Volumes/*; do
 done
 fi
 if [ -z "$D" ]; then
-    for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /Data/ {print $6}'); do
+    for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /\(Data\)/ {print $5}'); do
         diskutil mount "$dev" >/dev/null 2>&1 || true
         D=$(diskutil info "$dev" | awk -F': *' '/Mount Point/ {print $2}')
     done
@@ -175,13 +175,18 @@ done
 # the LSM user; existing files are merged by defaults write.
 for mpdir in "$MP" "$MP/$U"; do
     mkdir -p "$mpdir"
+    # Values must keep their MDM payload types: NotificationsEnabled and
+    # friends are <false/>, not integer 0 (an integer is ignored by
+    # usernotificationsd, measured on Tahoe 2026-12-07: the advisory was
+    # still posted with integer flags). XML dicts keep the exact types.
     defaults write "$mpdir/com.apple.notificationsettings" NotificationSettings -array \
-        '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
-        '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}'
+        '<dict><key>BundleIdentifier</key><string>com.apple.btmnotificationagent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>' \
+        '<dict><key>BundleIdentifier</key><string>com.apple.BTMNotificationAgent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>'
     defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
-        '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
-        '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
-        '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}'
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.keepawake</string></dict>' \
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.powerpolicy</string></dict>' \
+        '<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>'
     chmod 644 "$mpdir/com.apple.notificationsettings.plist" \
               "$mpdir/com.apple.servicemanagement.plist" 2>/dev/null || true
 done

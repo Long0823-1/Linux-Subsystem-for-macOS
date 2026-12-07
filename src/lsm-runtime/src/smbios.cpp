@@ -985,6 +985,148 @@ bool opencore_config_set_boot_args(const std::string& config_path,
       });
 }
 
+
+namespace {
+// Misc>Boot bounds; false when Misc or Boot is absent.
+bool misc_boot_bounds(const std::string& xml, size_t& begin, size_t& end) {
+  size_t mb, me;
+  if (!dict_bounds(xml, "Misc", 0, mb, me)) return false;
+  return dict_bounds(xml, "Boot", mb, begin, end) && begin < me;
+}
+bool picker_from_xml(const std::string& xml, bool& show, int& timeout,
+                     std::string& error) {
+  show = false; timeout = 5;
+  size_t begin, end;
+  if (!misc_boot_bounds(xml, begin, end)) return true;  // OC defaults
+  size_t vb, ve; std::string tag;
+  if (value_span(xml, "ShowPicker", begin, end, vb, ve, tag)) {
+    if (tag != "true" && tag != "false") {
+      error = "ShowPicker is not a bool in config.plist";
+      return false;
+    }
+    show = tag == "true";
+  }
+  if (value_span(xml, "Timeout", begin, end, vb, ve, tag)) {
+    if (tag != "integer") {
+      error = "Timeout is not an integer in config.plist";
+      return false;
+    }
+    try { timeout = std::stoi(value_text(xml, vb, ve, tag)); }
+    catch (...) {
+      error = "Timeout is not a number in config.plist";
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+bool opencore_config_read_picker(const std::string& config_path,
+                                 bool& show_out, int& timeout_out,
+                                 std::string& error) {
+  std::string xml;
+  if (!read_file(config_path, xml)) {
+    error = "cannot read " + config_path;
+    return false;
+  }
+  return picker_from_xml(xml, show_out, timeout_out, error);
+}
+
+bool opencore_config_set_picker(const std::string& config_path, bool show,
+                                int timeout, std::string& backup_path,
+                                std::string& error) {
+  if (timeout < 0 || timeout > 3600) {
+    error = "picker timeout out of range";
+    return false;
+  }
+  std::string xml;
+  if (!read_file(config_path, xml)) {
+    error = "cannot read " + config_path;
+    return false;
+  }
+  if (xml.find("<plist") == std::string::npos) {
+    error = config_path + " is not an XML plist";
+    return false;
+  }
+  SmbiosIdentity identity_before;
+  std::string identity_error;
+  bool have_identity =
+      smbios_read_config(config_path, identity_before, identity_error);
+  auto set_value = [&xml](size_t begin, size_t end, const std::string& key,
+                          const std::string& value_xml) {
+    size_t vb, ve; std::string tag;
+    if (value_span(xml, key, begin, end, vb, ve, tag)) {
+      xml.replace(vb, ve - vb, value_xml);
+    } else {
+      size_t close = xml.rfind("</dict>", end);
+      xml.insert(close, "\t\t\t<key>" + key + "</key>\n\t\t\t" + value_xml +
+                            "\n\t\t");
+    }
+  };
+  size_t begin, end;
+  if (!misc_boot_bounds(xml, begin, end)) {
+    size_t root_close = xml.rfind("</dict>");
+    if (root_close == std::string::npos) {
+      error = "no root dict in " + config_path;
+      return false;
+    }
+    xml.insert(root_close,
+               "\t<key>Misc</key>\n\t<dict>\n\t\t<key>Boot</key>\n\t\t<dict>\n"
+               "\t\t\t<key>ShowPicker</key>\n\t\t\t" +
+                   std::string(show ? "<true/>" : "<false/>") +
+                   "\n\t\t\t<key>Timeout</key>\n\t\t\t<integer>" +
+                   std::to_string(timeout) +
+                   "</integer>\n\t\t</dict>\n\t</dict>\n");
+  } else {
+    // Timeout first: replacing ShowPicker first would shift `end` only
+    // when it grows, and both edits stay inside [begin,end) either way
+    // because set_value re-searches from begin.
+    set_value(begin, end, "Timeout",
+              "<integer>" + std::to_string(timeout) + "</integer>");
+    if (!misc_boot_bounds(xml, begin, end)) {
+      error = "config structure broke while editing Misc>Boot";
+      return false;
+    }
+    set_value(begin, end, "ShowPicker", show ? "<true/>" : "<false/>");
+  }
+  bool check_show = false; int check_timeout = 0;
+  if (!picker_from_xml(xml, check_show, check_timeout, error) ||
+      check_show != show || check_timeout != timeout) {
+    if (error.empty()) error = "picker edit did not verify";
+    return false;
+  }
+  backup_path = timestamped_backup(config_path);
+  std::error_code ec;
+  fs::copy_file(config_path, backup_path, fs::copy_options::none, ec);
+  if (ec) { error = "backup failed: " + ec.message(); return false; }
+  std::string tmp = config_path + ".lsm-tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) { error = "cannot write " + tmp; return false; }
+    f << xml;
+    if (!f) { error = "write failed: " + tmp; return false; }
+  }
+  fs::rename(tmp, config_path, ec);
+  if (ec) { error = "replace failed: " + ec.message(); return false; }
+  std::string back_xml;
+  if (!read_file(config_path, back_xml) ||
+      !picker_from_xml(back_xml, check_show, check_timeout, error) ||
+      check_show != show || check_timeout != timeout) {
+    if (error.empty()) error = "picker re-read verification failed";
+    return false;
+  }
+  if (have_identity) {
+    SmbiosIdentity identity_after;
+    if (!smbios_read_config(config_path, identity_after, error) ||
+        !identity_matches(identity_before, identity_after)) {
+      error = "SMBIOS identity changed during picker edit (values not "
+              "printed); backup kept at " + backup_path;
+      return false;
+    }
+  }
+  return true;
+}
+
 bool opencore_read_csr_qcow2(const std::string& qcow2_path,
                              uint32_t& value_out, bool& present_out,
                              std::string& error) {
@@ -1118,6 +1260,44 @@ bool opencore_set_boot_args_qcow2(const std::string& qcow2_path,
           return false;
         if (!back_present || back_value != value) {
           err = "ESP re-read verification failed for boot-args; "
+                "original untouched";
+          return false;
+        }
+        return true;
+      });
+}
+
+
+bool opencore_read_picker_qcow2(const std::string& qcow2_path,
+                                bool& show_out, int& timeout_out,
+                                std::string& error) {
+  TempDir tmp;
+  if (tmp.path.empty()) { error = "could not create a temporary directory"; return false; }
+  fs::path raw, config; uint64_t offset = 0;
+  if (!extract_config(qcow2_path, tmp, raw, offset, config, error))
+    return false;
+  return opencore_config_read_picker(config.string(), show_out, timeout_out,
+                                     error);
+}
+
+bool opencore_set_picker_qcow2(const std::string& qcow2_path, bool show,
+                               int timeout, std::string& backup_path,
+                               std::string& error,
+                               bool allow_running_replace) {
+  return modify_opencore_qcow2(
+      qcow2_path, backup_path, error, allow_running_replace,
+      [show, timeout](const std::string& config, std::string& err) {
+        std::string config_backup;
+        return opencore_config_set_picker(config, show, timeout,
+                                          config_backup, err);
+      },
+      [show, timeout](const std::string& new_qcow2, std::string& err) {
+        bool back_show = false; int back_timeout = 0;
+        if (!opencore_read_picker_qcow2(new_qcow2, back_show, back_timeout,
+                                        err))
+          return false;
+        if (back_show != show || back_timeout != timeout) {
+          err = "ESP re-read verification failed for Misc>Boot picker; "
                 "original untouched";
           return false;
         }

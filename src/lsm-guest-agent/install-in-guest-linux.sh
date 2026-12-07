@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.8</string>
+<key>CFBundleShortVersionString</key><string>0.3.9</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>
@@ -118,15 +118,18 @@ echo "==> Registering LaunchAgent com.lsm.guestagent..."
 for mpdir in "/Library/Managed Preferences" \
              "/Library/Managed Preferences/$(id -un)"; do
   run_root mkdir -p "$mpdir" 2>/dev/null || true
+  # MDM payload types are exact: <false/>, not integer 0 (integer flags
+  # are ignored and the BTM advisory still posts; Tahoe 2026-12-07).
   run_root defaults write "$mpdir/com.apple.notificationsettings" \
     NotificationSettings -array \
-    '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
-    '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
+    '<dict><key>BundleIdentifier</key><string>com.apple.btmnotificationagent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>' \
+    '<dict><key>BundleIdentifier</key><string>com.apple.BTMNotificationAgent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>' \
     2>/dev/null || true
   run_root defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
-    '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
-    '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
-    '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}' \
+    '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
+    '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.keepawake</string></dict>' \
+    '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.powerpolicy</string></dict>' \
+    '<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
     2>/dev/null || true
 done
 # User-level notification prefs: usernoted honours com.apple.ncprefs

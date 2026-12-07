@@ -30,7 +30,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.8"
+#define LSM_AGENT_VERSION "0.3.9"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -184,6 +184,29 @@ static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payl
 static NSMutableDictionary<NSNumber *, NSData *> *g_prev_frames = nil;
 static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil;
 static double g_stat_proc_ms = 0;
+static uint64_t g_stat_shifts = 0;
+static double g_last_shift_at = 0; // mach seconds
+static double g_last_exact_at = 0;
+// Row similarity for scroll-shift: smooth-scroll animation renders
+// at fractional offsets, so shifted rows are never byte-identical
+// (antialiasing differs). Sample every 4th pixel; similar when
+// under 2% differ by more than 24 in any channel. Rows accepted as
+// similar keep the shifted pixels on both sides; an exact full
+// frame follows once input stops (see sync_visible_windows), and
+// drift beyond the threshold resends the row exact, so error is
+// self-bounding.
+static BOOL rows_similar(const uint8_t *a, const uint8_t *b, uint32_t w) {
+    int bad = 0, total = 0;
+    for (uint32_t x = 0; x < w; x += 4) {
+        const uint8_t *pa = a + x * 4, *pb = b + x * 4;
+        int d0 = (int)pa[0] - pb[0]; if (d0 < 0) d0 = -d0;
+        int d1 = (int)pa[1] - pb[1]; if (d1 < 0) d1 = -d1;
+        int d2 = (int)pa[2] - pb[2]; if (d2 < 0) d2 = -d2;
+        if (d0 > 24 || d1 > 24 || d2 > 24) bad++;
+        total++;
+    }
+    return bad * 50 < total;
+}
 static double g_stat_send_ms = 0;
 static uint64_t g_frames_sent_total = 0;
 static double g_last_frame_sent_at = 0; // mach seconds
@@ -217,6 +240,93 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     }
     uint8_t *prev = prevBuf.mutableBytes;
     size_t totalBytes = (size_t)stride * h;
+    // Scroll-shift encoding: during a scroll most rows are the
+    // previous frame shifted vertically. Re-encoding them as RLE
+    // cost ~25 MB/s on the link plus guest encode and host decode/
+    // present copies every frame. Detect the shift, apply it to
+    // prev (the host applies the same shift to its retained frame,
+    // pixel_format=7), and let the normal band diff send only the
+    // exposed/mismatched rows. A wrong detection is self-correcting:
+    // rows that do not match after the shift are resent by the diff.
+    int32_t shiftDy = 0;
+    uint32_t shiftY = 0, shiftH = 0;
+    if (havePrev && totalBytes >= 256 * 1024 && h >= 200) {
+        uint32_t probe = h / 2;
+        const uint8_t *probeRow = pixels + (size_t)probe * srcStride;
+        // Only bother when the probe row actually changed.
+        if (memcmp(probeRow, prev + (size_t)probe * stride, stride) != 0) {
+            // Frame-to-frame shift reaches ~105 px at density 1.65
+            // under 30 Hz scroll injection; search to 192 and score
+            // three probe rows so a blank/sparse row cannot pick a
+            // false small shift.
+            int32_t found = 0;
+            int bestScore = 0;
+            uint32_t probes[3] = {h / 4, h / 2, (3 * h) / 4};
+            for (int32_t d = 4; d <= 192; d++) {
+                for (int sign = 0; sign < 2; sign++) {
+                    int32_t cand = sign ? -d : d;
+                    int score = 0;
+                    for (int pi = 0; pi < 3; pi++) {
+                        int32_t sy = (int32_t)probes[pi] + cand;
+                        if (sy < 0 || sy >= (int32_t)h) continue;
+                        if (rows_similar(
+                                pixels + (size_t)probes[pi] * srcStride,
+                                prev + (size_t)sy * stride, w))
+                            score++;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        found = cand;
+                        if (score == 3) break;
+                    }
+                }
+                if (bestScore == 3) break;
+            }
+            if (bestScore < 2) found = 0;
+            if (found) {
+                // Changed-row bounds = shift region. Static chrome
+                // above/below stays out; mismatches inside are resent.
+                uint32_t y0 = 0;
+                while (y0 < h && memcmp(pixels + (size_t)y0 * srcStride,
+                                        prev + (size_t)y0 * stride,
+                                        stride) == 0) y0++;
+                uint32_t y1 = h;
+                while (y1 > y0 &&
+                       memcmp(pixels + (size_t)(y1 - 1) * srcStride,
+                              prev + (size_t)(y1 - 1) * stride,
+                              stride) == 0) y1--;
+                int32_t ady = found > 0 ? found : -found;
+                if (y1 > y0 + (uint32_t)(2 * ady + 32)) {
+                    // Verify sampled rows match under the shift.
+                    int match = 0, total = 0;
+                    for (uint32_t y = y0 + ady; y + ady < y1; y += 16) {
+                        int32_t sy = (int32_t)y + found;
+                        if (sy < (int32_t)y0 || sy >= (int32_t)y1) continue;
+                        total++;
+                        if (rows_similar(pixels + (size_t)y * srcStride,
+                                         prev + (size_t)sy * stride, w))
+                            match++;
+                    }
+                    if (total >= 4 && match * 10 >= total * 9) {
+                        // Apply to prev: rows [y0, y1) shift by -found
+                        // (content up = rows move to smaller y).
+                        if (found > 0)
+                            memmove(prev + (size_t)y0 * stride,
+                                    prev + (size_t)(y0 + found) * stride,
+                                    (size_t)(y1 - y0 - found) * stride);
+                        else
+                            memmove(prev + (size_t)(y0 - found) * stride,
+                                    prev + (size_t)y0 * stride,
+                                    (size_t)(y1 - y0 + found) * stride);
+                        shiftDy = found; g_stat_shifts++;
+                        g_last_shift_at = CACurrentMediaTime();
+                        shiftY = y0;
+                        shiftH = y1 - y0;
+                    }
+                }
+            }
+        }
+    }
     uint32_t bandCount = 1;
     if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 6;
     else if (totalBytes >= 256 * 1024 && h >= 128) bandCount = 4;
@@ -230,8 +340,15 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         int32_t y0 = -1, y1 = -1;
         if (havePrev) {
             for (uint32_t y = yStart; y < yEnd; y++) {
-                if (memcmp(prev + (size_t)y * stride,
-                           pixels + (size_t)y * srcStride, stride) != 0) {
+                BOOL changedRow;
+                if (shiftDy && y >= shiftY && y < shiftY + shiftH)
+                    changedRow = !rows_similar(
+                        pixels + (size_t)y * srcStride,
+                        prev + (size_t)y * stride, w);
+                else
+                    changedRow = memcmp(prev + (size_t)y * stride,
+                        pixels + (size_t)y * srcStride, stride) != 0;
+                if (changedRow) {
                     if (y0 < 0) y0 = (int32_t)y;
                     y1 = (int32_t)y + 1;
                 }
@@ -388,10 +505,13 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     NSDate *sendStart = [NSDate date];
     LsmWindowFrameHeader fh = {0};
     fh.window_id = wid; fh.width = w; fh.height = h; fh.stride = stride;
-    fh.pixel_format = 6;
+    fh.pixel_format = shiftDy ? 7 : 6;
     fh.dirty_x = 0; fh.dirty_y = minY; fh.dirty_w = w;
     fh.dirty_h = maxY - minY;
-    fh.iosurface_id = (uint64_t)payloadBytes;
+    // Format 7 payload: {int32 shift_dy, uint32 region_y,
+    // uint32 region_h} then the format-6 band payload.
+    size_t shiftBytes = shiftDy ? 12 : 0;
+    fh.iosurface_id = (uint64_t)(payloadBytes + shiftBytes);
     // Capture time (not send time): the host drops frames that were
     // captured before a newer frame it already presented. Polling
     // captures finishing late otherwise reverted rows in the retained
@@ -401,10 +521,14 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     LsmFrameHeader hdr = {.magic = LSM_MAGIC,
         .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
         .flags = 0, .seq = g_seq++,
-        .payload_size = (uint32_t)(sizeof(fh) + payloadBytes)};
+        .payload_size = (uint32_t)(sizeof(fh) + payloadBytes + shiftBytes)};
     BOOL ok = send_all(fd, &hdr, sizeof(hdr)) &&
-              send_all(fd, &fh, sizeof(fh)) &&
-              send_all(fd, &changed, 4);
+              send_all(fd, &fh, sizeof(fh));
+    if (ok && shiftDy) {
+        int32_t shiftHdr[3] = {shiftDy, (int32_t)shiftY, (int32_t)shiftH};
+        ok = send_all(fd, shiftHdr, sizeof(shiftHdr));
+    }
+    ok = ok && send_all(fd, &changed, 4);
     for (uint32_t i = 0; ok && i < bandCount; i++) {
         if (!bands[i].data) continue;
         uint32_t table[4] = {bands[i].y, bands[i].h, bands[i].len,
@@ -420,7 +544,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     g_stat_frames_sent++;
     g_frames_sent_total++;
     g_last_frame_sent_at = CACurrentMediaTime();
-    g_stat_bytes_sent += sizeof(fh) + payloadBytes;
+    g_stat_bytes_sent += sizeof(fh) + payloadBytes + shiftBytes;
     g_stat_send_ms += -[sendStart timeIntervalSinceNow] * 1000.0;
     return ok;
 }
@@ -791,8 +915,24 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         LsmWindowStream *ws = [LsmWindowStream new];
         ws.wid = 0; ws.density = density; ws.sourceRect = src;
         ws.size = src.size;
+        // Exclude Notification Center / widgets from the stream:
+        // the animated Weather widget redraws constantly (53% CPU,
+        // complete stream frames ~45/s at idle), forcing WindowServer
+        // to composite+scale the full 1.65x display and starving the
+        // focused app's scroll rendering. Banners/widgets are never
+        // shown rootless; the crop only needs app windows.
+        NSMutableArray *excluded = [NSMutableArray array];
+        for (id app in content.applications) {
+            NSString *bid = [app bundleIdentifier].lowercaseString ?: @"";
+            if ([bid containsString:@"notificationcenter"] ||
+                [bid containsString:@"widget"])
+                [excluded addObject:app];
+        }
+        if (excluded.count)
+            NSLog(@"[lsm-guest-agent] display stream excluding %lu widget/notification apps",
+                  (unsigned long)excluded.count);
         SCContentFilter *filter = [[SCContentFilter alloc]
-            initWithDisplay:display excludingApplications:@[] exceptingWindows:@[]];
+            initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = (size_t)MAX(1, lround(src.size.width * density));
         cfg.height = (size_t)MAX(1, lround(src.size.height * density));
@@ -800,7 +940,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
         cfg.minimumFrameInterval = CMTimeMake(1, 60);
-        cfg.queueDepth = 8;
+        cfg.queueDepth = 3; // latest frame wins; deep queues only add stale latency
         if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
             [cfg setValue:@NO forKey:@"capturesAudio"];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
@@ -827,6 +967,19 @@ static void sync_visible_windows(int fd) {
     static double tickMsAccum = 0; static int tickCount = 0;
     NSDate *syncStart = [NSDate date];
     if (!g_stat_since) g_stat_since = syncStart;
+    // Exact refresh after scroll-shift: rows accepted as similar
+    // carry stale antialiasing; once input stops, clear the diff
+    // base so the next capture is a full exact frame.
+    {
+        double nowMedia = CACurrentMediaTime();
+        if (g_last_shift_at > g_last_exact_at &&
+            nowMedia - g_last_input_at > 0.35 &&
+            nowMedia - g_last_shift_at > 0.35) {
+            [g_prev_frames removeAllObjects];
+            [g_prev_dims removeAllObjects];
+            g_last_exact_at = nowMedia;
+        }
+    }
     if (lastSync) {
         tickMsAccum += [syncStart timeIntervalSinceDate:lastSync] * 1000;
         tickCount++;
@@ -836,13 +989,14 @@ static void sync_visible_windows(int fd) {
         double secs = [syncStart timeIntervalSinceDate:g_stat_since];
         NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
               "proc=%.1fms send=%.1fms "
-              "frames=%.1f/s bytes=%.2fMB/s stream_complete=%llu idle=%llu",
+              "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
               g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
               g_stat_frames_sent ? g_stat_send_ms / g_stat_frames_sent : 0,
               g_stat_frames_sent / secs,
               g_stat_bytes_sent / secs / 1048576.0,
+              g_stat_shifts,
 #if LSM_HAVE_SCK
               g_focus_stream ? g_focus_stream.frameCount : 0,
               g_focus_stream ? g_focus_stream.idleCount : 0);
@@ -852,14 +1006,14 @@ static void sync_visible_windows(int fd) {
         g_stat_since = syncStart; tickMsAccum = 0; tickCount = 0;
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
         g_stat_capture_ms = 0; g_stat_captures = 0;
-        g_stat_proc_ms = 0; g_stat_send_ms = 0;
+        g_stat_proc_ms = 0; g_stat_send_ms = 0; g_stat_shifts = 0;
     }
     // Window enumeration (CGWindowList + descriptor diffing) costs
     // several ms; at 60 Hz pacing it caps the frame rate. Reuse the
     // last enumeration for 50 ms: descriptors/destroy detection lag
     // by at most that, frames keep flowing from the stream.
     static NSMutableArray<NSDictionary *> *cachedQueue = nil;
-    static NSMutableArray<NSValue *> *cachedOverlays = nil;
+    static NSMutableArray<NSDictionary *> *cachedOverlays = nil;
     static NSMutableSet<NSNumber *> *cachedCurrent = nil;
     static NSDate *lastEnumAt = nil;
     static uint64_t cachedFocusedWid = 0;
@@ -875,7 +1029,7 @@ static void sync_visible_windows(int fd) {
     // Capture queue: descriptors go out first, then windows are captured
     // in parallel (serial SCK capture of 3 windows ran at ~2 fps).
     NSMutableArray<NSDictionary *> *captureQueue = [NSMutableArray array];
-    NSMutableArray<NSValue *> *overlayRects = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *overlayRects = [NSMutableArray array];
     static uint64_t syncTick = 0;
     syncTick++;
     uint64_t focusedWid = 0;
@@ -906,9 +1060,26 @@ static void sync_visible_windows(int fd) {
                 // overlays count, or every window would be treated
                 // as overlapped forever.
                 if (br.size.width >= 16 && br.size.height >= 16 &&
-                    br.size.width < 1000 && br.size.height < 400)
-                    [overlayRects addObject:
-                        [NSValue valueWithRect:NSRectFromCGRect(br)]];
+                    br.size.width < 1000 && br.size.height < 400) {
+                    // Record z-order: CGWindowList is front-to-back,
+                    // so an overlay only lies over windows listed
+                    // after it. Desktop widgets (Notification Center,
+                    // behind every app window) intersected the focused
+                    // window's rect and forced nominal-density polling
+                    // capture at ~7 fps whenever a window sat over the
+                    // widget area (measured tick=26ms capture=52ms).
+                    [overlayRects addObject:@{
+                        @"rect": [NSValue valueWithRect:NSRectFromCGRect(br)],
+                        @"z": @(i)}];
+                    static NSDate *lastOverlayLog = nil;
+                    if (!lastOverlayLog ||
+                        [lastOverlayLog timeIntervalSinceNow] < -30.0) {
+                        lastOverlayLog = [NSDate date];
+                        NSLog(@"[lsm-guest-agent] overlay owner=%@ layer=%d z=%ld rect=%@",
+                              o, layerValue, (long)i,
+                              NSStringFromRect(NSRectFromCGRect(br)));
+                    }
+                }
             }
         }
         // Normal windows plus the transient surfaces apps open from
@@ -1050,6 +1221,7 @@ static void sync_visible_windows(int fd) {
             @"urgent": @(urgent),
             @"new": @(isNewWindow),
             @"layer": @(layerValue),
+            @"z": @(i),
         }];
     }
 
@@ -1160,12 +1332,25 @@ static void sync_visible_windows(int fd) {
         }
     }
     if (streamLive) {
+        // Idle throttle: the display stream delivers complete frames
+        // ~50/s even with nothing changing in app windows (animated
+        // desktop/menu elements), and diffing the focused window on
+        // every one burned agent CPU that WindowServer/TextEdit need
+        // during scroll. Without recent input, process stream frames
+        // at most every 25 ms; the dirty flag stays set so the
+        // latest frame is still sent, just coalesced.
+        static double lastStreamProcessAt = 0;
+        double nowMedia = CACurrentMediaTime();
+        BOOL idleThrottled = nowMedia - g_last_input_at > 0.5 &&
+            nowMedia - lastStreamProcessAt < 0.025;
+        if (!idleThrottled) lastStreamProcessAt = nowMedia;
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
         float streamDensity = g_focus_stream.density;
         CGRect streamSrc = g_focus_stream.sourceRect;
         uint64_t streamCapturedUs = 0;
         @synchronized (g_focus_stream) {
-            if (g_focus_stream.dirty && g_focus_stream.latestBuffer) {
+            if (!idleThrottled && g_focus_stream.dirty &&
+                g_focus_stream.latestBuffer) {
                 pb = CVPixelBufferRetain(g_focus_stream.latestBuffer);
                 fw = g_focus_stream.frameW; fh2 = g_focus_stream.frameH;
                 g_focus_stream.dirty = NO;
@@ -1206,8 +1391,10 @@ static void sync_visible_windows(int fd) {
                 {
                     CGRect jr = [job[@"rect"] rectValue];
                     BOOL overlapped = NO;
-                    for (NSValue *ov in overlayRects)
-                        if (CGRectIntersectsRect(jr, ov.rectValue)) {
+                    long jobZ = [job[@"z"] longValue];
+                    for (NSDictionary *ov in overlayRects)
+                        if ([ov[@"z"] longValue] < jobZ &&
+                            CGRectIntersectsRect(jr, [ov[@"rect"] rectValue])) {
                             overlapped = YES; break;
                         }
                     if (overlapped) {
@@ -1273,12 +1460,14 @@ static void sync_visible_windows(int fd) {
     {
         static NSMutableArray *pending = nil; // @{group, frames}
         if (!pending) pending = [NSMutableArray array];
-        while (pending.count >= 2) {
+        // Drain only finished captures. Blocking here on a 52 ms
+        // polling capture stalled the whole sync loop (tick=26 ms,
+        // stream frames queued behind it); a capture that is not
+        // done yet simply lands next tick.
+        while (pending.count > 0 &&
+               dispatch_group_wait(pending[0][@"group"],
+                                   DISPATCH_TIME_NOW) == 0) {
             NSDictionary *slot = pending[0];
-            // At most two captures in flight: six concurrent
-            // per-window captures saturated WindowServer (latency
-            // 150 ms -> 1.6 s) and starved the display stream.
-            dispatch_group_wait(slot[@"group"], DISPATCH_TIME_FOREVER);
             for (id frame in slot[@"frames"]) {
                 if (frame == [NSNull null]) continue;
                 NSDictionary *f = frame;
@@ -1296,7 +1485,11 @@ static void sync_visible_windows(int fd) {
             }
             [pending removeObjectAtIndex:0];
         }
-        if (captureQueue.count > 0) {
+        // At most two captures in flight: six concurrent per-window
+        // captures saturated WindowServer (latency 150 ms -> 1.6 s)
+        // and starved the display stream. When both slots are busy
+        // this tick's polling capture is skipped, not queued.
+        if (captureQueue.count > 0 && pending.count < 2) {
             NSUInteger qn = captureQueue.count;
             NSMutableArray *frames = [NSMutableArray arrayWithCapacity:qn];
             for (NSUInteger i = 0; i < qn; i++) [frames addObject:[NSNull null]];
@@ -1425,13 +1618,17 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                 inject_window_action((const LsmWindowActionEvent *)payload);
             } else if (hdr.type == 0x0126 && hdr.payload_size >= sizeof(float)) {
                 float d = *(const float *)payload;
-                if (d >= 1.0f && d <= 2.0f &&
-                    fabsf(d - g_capture_density) > 0.01f) {
-                    g_capture_density = d;
-                    NSLog(@"[lsm-guest-agent] capture density -> %.2f", d);
-                    // Next frames are at a new geometry; force full
-                    // frames so the host retained frame is replaced
-                    // atomically instead of patched with dirty spans.
+                if (d >= 1.0f && d <= 2.0f) {
+                    if (fabsf(d - g_capture_density) > 0.01f) {
+                        g_capture_density = d;
+                        NSLog(@"[lsm-guest-agent] capture density -> %.2f", d);
+                    }
+                    // Force full frames: at a new geometry the host
+                    // retained frame must be replaced atomically, and
+                    // a same-density resend is the host's full-frame
+                    // request after a present-reject storm (its
+                    // retained frame was cleared by a geometry race
+                    // and dirty spans alone can never heal it).
                     [g_prev_frames removeAllObjects];
                     [g_prev_dims removeAllObjects];
                 }

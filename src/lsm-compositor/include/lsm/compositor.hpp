@@ -121,6 +121,13 @@ public:
                             bool count_frame = true,
                             bool defer_present = false,
                             bool full_frame = false);
+    // Scroll-shift: move retained rows [region_y, region_y+region_h)
+    // by -dy (dy>0 = content moved up), mirroring the guest agent's
+    // prev-frame shift before it diffs the exposed rows. The next
+    // present's dirty span is unioned with the shifted region.
+    bool shift_retained_frame(uint64_t window_id, uint32_t width,
+                              uint32_t height, int32_t dy,
+                              uint32_t region_y, uint32_t region_h);
     uint64_t presented_total() const;  // frames presented, all windows
     uint64_t present_rejected_total() const; // stale-geometry drops
     bool ime_active() const;           // host text-input-v3 bound+enabled

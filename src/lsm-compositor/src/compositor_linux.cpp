@@ -14,6 +14,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <clocale>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -134,7 +136,7 @@ uint32_t keysym_to_vk(KeySym ks){
   case 0xffc4:return 0x76;case 0xffc5:return 0x77;case 0xffc6:return 0x78;
   case 0xffc7:return 0x79;case 0xffc8:return 0x7a;case 0xffc9:return 0x7b;
   case 0xff2a:case 0xff22:case 0xff30:return 0xf0; // zenkaku-hankaku/muhenkan/eisu
-  case 0xff23:case 0xff27:case 0xff31:return 0xf1; // henkan/hiragana-katakana/kana
+  case 0xff21:case 0xff23:case 0xff27:case 0xff31:return 0xf1; // kanji/henkan/hiragana-katakana/kana
   default:return 0;
  }
 }
@@ -454,6 +456,8 @@ struct RootlessCompositor::Impl{
      uint32_t pend_y=0,pend_h=0;bool pend_valid=false;};
    WlBuf wl_bufs[2]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
+   int drawn_w=0,drawn_h=0; // X11 client size at last full draw
+   uint32_t pend_shift_y=0,pend_shift_h=0;bool pend_shift_valid=false;
    bool needs_full_frame=true;
    bool host_placed=false;
    uint32_t wl_damage_y=0,wl_damage_h=0;
@@ -471,38 +475,68 @@ struct RootlessCompositor::Impl{
  double global_x_scale=1.0; bool x_is_xwayland=false;
  std::chrono::steady_clock::time_point x_poll_at{};
  unsigned int x_held_keycode=0;
+ std::unordered_set<unsigned int> x_suppressed_releases; // IM-consumed presses
  std::atomic<bool> running{false}; std::thread pump; mutable std::recursive_mutex mu;
  std::unordered_map<uint64_t,Entry> wins; std::unordered_map<Window,uint64_t> by_win;
  std::atomic<float> scale{1.0f},density{1.0f};
- void draw_locked(Entry& e){
+ // dirty_y/dirty_h are in guest-frame pixels; dirty_h==0 means the
+ // whole frame. Putting only the dirty rows through XPutImage is the
+ // X11 frame-rate lever: a full-frame put ships ~3.3 MB through the
+ // X socket (plus Xwayland's copy) even when only the text area moved.
+ void draw_locked(Entry& e,uint32_t dirty_y=0,uint32_t dirty_h=0){
    if(!dpy||!e.win||e.pixels.empty()||e.pw==0||e.ph==0)return;
    // Scale the guest frame to the host window size (manual scale / guest
    // density mismatch); nearest-neighbour keeps text edges crisp.
    int tw=e.client_w>0?e.client_w:static_cast<int>(e.pw);
    int th=e.client_h>0?e.client_h:static_cast<int>(e.ph);
-   char* copy=nullptr;uint32_t iw=e.pw,ih=e.ph;int istride=static_cast<int>(e.stride);
+   if(dirty_h==0||dirty_y>=e.ph||e.drawn_w!=tw||e.drawn_h!=th){
+     dirty_y=0;dirty_h=e.ph;
+   }
+   dirty_h=std::min(dirty_h,e.ph-dirty_y);
+   // Destination row span covering the dirty source rows.
+   int dy0=static_cast<int>(static_cast<uint64_t>(dirty_y)*th/e.ph);
+   int dy1=static_cast<int>((static_cast<uint64_t>(dirty_y+dirty_h)*th+e.ph-1)/e.ph);
+   dy1=std::clamp(dy1,dy0+1,th);
+   char* copy=nullptr;uint32_t iw=e.pw,ih=static_cast<uint32_t>(dy1-dy0);
+   int istride=static_cast<int>(e.stride);
    bool borrowed=false;
    if(tw==static_cast<int>(e.pw)&&th==static_cast<int>(e.ph)){
-     // Zero-copy: XImage borrows the retained frame; detach before
-     // destroy so XDestroyImage does not free it. put_image is
-     // synchronous under the compositor lock.
-     copy=reinterpret_cast<char*>(e.pixels.data());borrowed=true;
+     // Zero-copy: XImage borrows the retained frame's dirty rows;
+     // detach before destroy so XDestroyImage does not free it.
+     // put_image is synchronous under the compositor lock.
+     copy=reinterpret_cast<char*>(e.pixels.data()+
+         static_cast<size_t>(dy0)*e.stride);borrowed=true;
    }else{
-     copy=static_cast<char*>(std::malloc(static_cast<size_t>(tw)*th*4)); if(!copy)return;
-     for(int y=0;y<th;++y){
-       const uint8_t* src=&e.pixels[static_cast<size_t>(std::min<int>(e.ph-1,y*static_cast<int>(e.ph)/th))*e.stride];
-       uint32_t* dst=reinterpret_cast<uint32_t*>(copy+static_cast<size_t>(y)*tw*4);
-       for(int xx=0;xx<tw;++xx)
-         dst[xx]=reinterpret_cast<const uint32_t*>(src)[std::min<int>(e.pw-1,xx*static_cast<int>(e.pw)/tw)];
+     copy=static_cast<char*>(std::malloc(static_cast<size_t>(tw)*ih*4));
+     if(!copy)return;
+     // Fixed-point source steps: the old per-pixel integer division
+     // (xx*pw/tw) cost more than the copy itself at density 1.65.
+     uint32_t xstep=static_cast<uint32_t>(
+         (static_cast<uint64_t>(e.pw)<<16)/static_cast<uint32_t>(tw));
+     uint32_t ystep=static_cast<uint32_t>(
+         (static_cast<uint64_t>(e.ph)<<16)/static_cast<uint32_t>(th));
+     for(int y=dy0;y<dy1;++y){
+       uint32_t sy=std::min<uint32_t>(e.ph-1,
+           static_cast<uint32_t>((static_cast<uint64_t>(y)*ystep)>>16));
+       const uint32_t* src=reinterpret_cast<const uint32_t*>(
+           &e.pixels[static_cast<size_t>(sy)*e.stride]);
+       uint32_t* dst=reinterpret_cast<uint32_t*>(
+           copy+static_cast<size_t>(y-dy0)*tw*4);
+       uint32_t acc=0;
+       for(int xx=0;xx<tw;++xx){
+         dst[xx]=src[std::min<uint32_t>(e.pw-1,acc>>16)];
+         acc+=xstep;
+       }
      }
-     iw=tw;ih=th;istride=tw*4;
+     iw=static_cast<uint32_t>(tw);istride=tw*4;
    }
    XImage* img=x.create_image(dpy,x_argb_visual?x_argb_visual:x.default_visual(dpy,screen),
        static_cast<unsigned>(x_argb_visual?x_argb_depth:x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
    if(!img){if(!borrowed)std::free(copy);return;}
-   x.put_image(dpy,e.win,e.gc,img,0,0,0,0,iw,ih);
+   x.put_image(dpy,e.win,e.gc,img,0,0,0,dy0,iw,ih);
    if(borrowed)img->data=nullptr;
    x.destroy_image(img); x.flush(dpy);
+   e.drawn_w=tw;e.drawn_h=th;
  }
  // ---- Native Wayland backend state/methods ----
  std::string backend_pref="auto",active_backend,started_pref,backend_note;
@@ -656,10 +690,22 @@ struct RootlessCompositor::Impl{
    wl.proxy_add_listener(wl_ti,listener,this);
    ime_active_v=true;
  }
+ int wl_ti_cursor_x=0,wl_ti_cursor_y=0;
  void wl_ti_set_enabled(bool on){
    if(!wl_ti)return;
    wl.proxy_marshal_flags(wl_ti,on?1:2,nullptr,1,0);
-   if(on)wl.proxy_marshal_flags(wl_ti,6,nullptr,1,0,0,0,1,1);
+   // Cursor rectangle anchors the IM candidate/preedit popup; without
+   // updating it the popup sticks to the window's top-left corner.
+   if(on)wl.proxy_marshal_flags(wl_ti,6,nullptr,1,0,
+       wl_ti_cursor_x,wl_ti_cursor_y,1,1);
+   wl.proxy_marshal_flags(wl_ti,7,nullptr,1,0);
+   if(wl_dpy)wl.display_flush(wl_dpy);
+ }
+ void wl_ti_update_cursor_locked(int x,int y){
+   wl_ti_cursor_x=std::max(0,x);wl_ti_cursor_y=std::max(0,y);
+   if(!wl_ti||!wl_keyboard_window)return;
+   wl.proxy_marshal_flags(wl_ti,6,nullptr,1,0,
+       wl_ti_cursor_x,wl_ti_cursor_y,1,1);
    wl.proxy_marshal_flags(wl_ti,7,nullptr,1,0);
    if(wl_dpy)wl.display_flush(wl_dpy);
  }
@@ -947,6 +993,7 @@ struct RootlessCompositor::Impl{
        self->wl.display_flush(self->wl_dpy);return;
      }
    }
+   if(state==1)self->wl_ti_update_cursor_locked(lx,ly);
    if(!self->cb.on_mouse_button)return;
    self->flush_move_locked(e);
    proto::InputMouseButtonEvent be{};be.window_id=id;
@@ -1008,6 +1055,7 @@ struct RootlessCompositor::Impl{
    if(wi!=self->wins.end())self->flush_move_locked(wi->second);
    proto::InputKeyEvent ke{};ke.window_id=self->wl_keyboard_window;
    ke.vk_code=evdev_to_vk(key);ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
+   if(ke.vk_code==0)return; // unmapped physical key: guest would see mac 255
    ke.modifiers=self->wl_mods;ke.pressed=state==1;
    if(ke.pressed){self->wl_held_key=key;
      self->wl_held_since=std::chrono::steady_clock::now();
@@ -1272,7 +1320,23 @@ struct RootlessCompositor::Impl{
        // ARGB8888 is premultiplied; guest pixels are not guaranteed
        // to be. Scale RGB where alpha<255 (corners/shadow) so no
        // bright fringe remains around the rounded window edge.
-       for(uint32_t xx=0;xx<e.pw;++xx){
+       // Interior pixels are opaque: test two alphas per 64-bit word
+       // instead of branching per pixel over the whole dirty span
+       // (that scan cost more than the memcpy at density 1.65).
+       uint32_t xx=0;
+       for(;xx+1<e.pw;xx+=2){
+         uint64_t word;std::memcpy(&word,dst+xx*4,8);
+         if((word&0xFF000000FF000000ull)==0xFF000000FF000000ull)continue;
+         for(uint32_t k=0;k<2;++k){
+           uint8_t a=dst[(xx+k)*4+3];
+           if(a!=255){
+             dst[(xx+k)*4+0]=static_cast<uint8_t>(dst[(xx+k)*4+0]*a/255);
+             dst[(xx+k)*4+1]=static_cast<uint8_t>(dst[(xx+k)*4+1]*a/255);
+             dst[(xx+k)*4+2]=static_cast<uint8_t>(dst[(xx+k)*4+2]*a/255);
+           }
+         }
+       }
+       if(xx<e.pw){
          uint8_t a=dst[xx*4+3];
          if(a!=255){
            dst[xx*4+0]=static_cast<uint8_t>(dst[xx*4+0]*a/255);
@@ -1576,7 +1640,13 @@ struct RootlessCompositor::Impl{
       // caller (backend switch appeared to hang the daemon at ~40% CPU).
       int event_budget=64;
       while(dpy&&event_budget-->0&&x.pending(dpy)>0){any=true;XEvent ev{};x.next_event(dpy,&ev);
-       if(x.filter_event&&x.filter_event(&ev,0))continue; // IM consumed it
+       if(x.filter_event&&x.filter_event(&ev,0)){
+         // IM consumed it. The IM later re-queues a synthetic release
+         // for composing keys; forwarding it gave the guest a key-up
+         // with no key-down, so remember to drop that release.
+         if(ev.type==KeyPress)x_suppressed_releases.insert(ev.xkey.keycode);
+         continue;
+       }
        Window w=ev.xany.window; auto it=by_win.find(w); if(it==by_win.end())continue; uint64_t id=it->second;
        if(ev.type==Expose){auto wi=wins.find(id);if(wi!=wins.end())draw_locked(wi->second);}
        else if(ev.type==ConfigureNotify){auto wi=wins.find(id);if(wi!=wins.end()&&(wi->second.client_w!=ev.xconfigure.width||wi->second.client_h!=ev.xconfigure.height||wi->second.client_x!=ev.xconfigure.x||wi->second.client_y!=ev.xconfigure.y)){auto&e=wi->second;e.client_w=ev.xconfigure.width;e.client_h=ev.xconfigure.height;e.client_x=ev.xconfigure.x;e.client_y=ev.xconfigure.y;
@@ -1593,16 +1663,22 @@ struct RootlessCompositor::Impl{
          // Plain ASCII single chars keep the key path (shortcuts etc.).
          if(n>0&&(status==2||status==4)){
            buf[n]=0;bool ascii=n==1&&static_cast<unsigned char>(buf[0])<0x80;
-           if(!ascii){cb.on_input_text(id,std::string(buf,n));continue;}
+           if(!ascii){x_suppressed_releases.insert(ev.xkey.keycode);
+             cb.on_input_text(id,std::string(buf,n));continue;}
          }
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
+         if(ke.vk_code==0){x_suppressed_releases.insert(ev.xkey.keycode);continue;}
+         x_suppressed_releases.erase(ev.xkey.keycode);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=1;
          ke.repeat=(x_held_keycode==ev.xkey.keycode)?1:0;x_held_keycode=ev.xkey.keycode;
          flush_move_locked(wi->second);
          if(cb.on_key)cb.on_key(ke);
        }
        else if((ev.type==KeyPress||ev.type==KeyRelease)&&cb.on_key){
+         if(ev.type==KeyRelease&&x_suppressed_releases.erase(ev.xkey.keycode))continue;
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
+         if(ke.vk_code==0)continue;
+         if(ev.type==KeyPress)x_suppressed_releases.erase(ev.xkey.keycode);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;
          ke.repeat=(ke.pressed&&x_held_keycode==ev.xkey.keycode)?1:0;
          if(ke.pressed)x_held_keycode=ev.xkey.keycode;
@@ -1688,8 +1764,28 @@ bool RootlessCompositor::start(InputCallbacks callbacks,std::string& err){
  // Host IME on X11 via XIM (preedit rendered by the IM server,
  // committed text forwarded like Wayland text-input commits).
  if(impl_->x.open_im&&impl_->x.create_ic&&impl_->x.utf8_lookup_string){
-   if(impl_->x.set_locale_modifiers)impl_->x.set_locale_modifiers("");
-   impl_->xim=impl_->x.open_im(impl_->dpy,nullptr,nullptr,nullptr);
+   // XIM needs a real locale: without setlocale the C locale makes
+   // XOpenIM succeed but composition/commit never deliver (verified
+   // against nested KWin+fcitx5: romaji leaked, no commit string).
+   std::setlocale(LC_ALL,"");
+   if(!impl_->x.supports_locale||impl_->x.supports_locale()){
+     const char* mods=std::getenv("XMODIFIERS");
+     if(mods&&*mods){
+       if(impl_->x.set_locale_modifiers)impl_->x.set_locale_modifiers("");
+       impl_->xim=impl_->x.open_im(impl_->dpy,nullptr,nullptr,nullptr);
+     }else{
+       // Plasma sessions do not export XMODIFIERS; without it XOpenIM
+       // opens a dummy IM and host IME silently does nothing. Probe
+       // the IM servers a KDE session actually runs.
+       for(const char* cand:{"@im=fcitx","@im=ibus"}){
+         setenv("XMODIFIERS",cand,1);
+         if(impl_->x.set_locale_modifiers)impl_->x.set_locale_modifiers("");
+         impl_->xim=impl_->x.open_im(impl_->dpy,nullptr,nullptr,nullptr);
+         if(impl_->xim)break;
+       }
+       if(!impl_->xim)unsetenv("XMODIFIERS");
+     }
+   }
    if(impl_->xim)impl_->ime_active_v=true;
  }
  impl_->wm_protocols=impl_->x.intern_atom(impl_->dpy,"WM_PROTOCOLS",0);
@@ -1962,10 +2058,18 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    }
  }
  bool full_span=!dirty_payload||(dy==0&&dh>=h);
+ // A retained frame at exactly this geometry is a valid base for a
+ // dirty span even when needs_full_frame is set (backend switch kept
+ // the pixels). Rejecting partials then livelocked: the guest diffs
+ // against its previous frame and never resends a full frame, so
+ // every frame was rejected while the guest streamed at 27 fps
+ // (measured: 575 rejects, presented ~0).
+ bool retained_valid=e.pw==w&&e.ph==h&&e.stride==stride&&
+   e.pixels.size()==static_cast<size_t>(stride)*h;
  // Banded frames arrive as several present calls; full_frame says
  // the bands together cover every row, so the first band must not
  // be rejected as a partial frame.
- if(e.needs_full_frame&&!full_span&&!full_frame){
+ if(e.needs_full_frame&&!full_span&&!full_frame&&!retained_valid){
    if(count_frame)++impl_->present_rejected_v;
    return false;
  }
@@ -1973,14 +2077,18 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    if(!full_span&&!full_frame){
      // Geometry changed but this is only a dirty span: applying it to
      // a zeroed retained frame leaves the rest stale/blank/repeated.
-     e.needs_full_frame=true;
+     // Only poison when there is no retained frame at all: a nominal
+     // polling span arriving while a valid stream frame is retained
+     // must not block every following stream span.
+     if(e.pixels.empty())e.needs_full_frame=true;
      if(count_frame)++impl_->present_rejected_v;
      return false;
    }
    e.pw=w;e.ph=h;e.stride=stride;e.pixels.assign(static_cast<size_t>(stride)*h,0);
+   e.drawn_w=e.drawn_h=0;
    for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=h;b.pend_valid=true;}
  }
- if(full_span||full_frame)e.needs_full_frame=false;
+ if(full_span||full_frame||retained_valid)e.needs_full_frame=false;
  uint32_t x0=std::min(dx,w),y0=std::min(dy,h);uint32_t cw=dw?std::min(dw,w-x0):w-x0;uint32_t ch=dh?std::min(dh,h-y0):h-y0;
  if(dirty_payload){
    // Payload holds only rows [dy, dy+dh) of the full frame.
@@ -2001,7 +2109,9 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    double rpt=(e.desc.style_flags&0x20)?10.0:18.0;
    int r=static_cast<int>(std::lround(rpt*dens));
    r=std::min(r,std::min(static_cast<int>(w),static_cast<int>(h))/2);
-   if(r>2){
+   // Only when the copied span touches the corner rows; a scroll
+   // span in the middle leaves the already-masked corners intact.
+   if(r>2&&(y0<static_cast<uint32_t>(r)||y0+ch>h-static_cast<uint32_t>(r))){
      double rr=static_cast<double>(r)-1.5;
      for(int cy=0;cy<r;++cy)for(int cx=0;cx<r;++cx){
        double dx=r-cx-0.5,dy=r-cy-0.5;
@@ -2012,7 +2122,21 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
      }
    }
  }
- e.last_dirty_y=y0;e.last_dirty_h=ch?ch:h;
+ // Deferred band presents accumulate the dirty union; overwriting
+ // with the last band left earlier bands out of the Wayland damage /
+ // buffer-pending span and the X11 dirty put.
+ if(e.pend_shift_valid){
+   uint32_t uy=std::min(e.pend_shift_y,y0);
+   uint32_t uy1=std::max(e.pend_shift_y+e.pend_shift_h,y0+(ch?ch:h));
+   e.last_dirty_y=uy;e.last_dirty_h=uy1-uy;
+   e.pend_shift_valid=false;e.pend_shift_h=0;
+ }else if(count_frame||e.last_dirty_h==0){
+   e.last_dirty_y=y0;e.last_dirty_h=ch?ch:h;
+ }else{
+   uint32_t uy=std::min(e.last_dirty_y,y0);
+   uint32_t uy1=std::max(e.last_dirty_y+e.last_dirty_h,y0+(ch?ch:h));
+   e.last_dirty_y=uy;e.last_dirty_h=uy1-uy;
+ }
  if(count_frame){++e.frames;++impl_->presented_total_v;}
  // Density from normal windows only: a 50px menu pill once skewed
  // guest_density to 0.055 and with it the capture-density request.
@@ -2020,8 +2144,38 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
  if(!defer_present){
    if(impl_->use_wayland())impl_->wl_present_locked(e);
-   else impl_->draw_locked(e);
+   else impl_->draw_locked(e,e.last_dirty_y,e.last_dirty_h);
  }
+ return true;
+}
+bool RootlessCompositor::shift_retained_frame(uint64_t id,uint32_t w,uint32_t h,
+                                              int32_t dy,uint32_t region_y,
+                                              uint32_t region_h){
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ auto it=impl_->wins.find(id);
+ if(it==impl_->wins.end())return false;
+ auto&e=it->second;
+ int32_t ady=dy>0?dy:-dy;
+ if(dy==0||ady>512||e.pw!=w||e.ph!=h||e.needs_full_frame||
+    e.pixels.size()!=static_cast<size_t>(e.stride)*h||
+    region_y>=h||region_h==0||region_y+region_h>h||
+    region_h<=static_cast<uint32_t>(ady)){
+   ++impl_->present_rejected_v;
+   return false;
+ }
+ // Mirror the guest prev-frame shift exactly (content up by dy:
+ // rows move to smaller y). Exposed rows keep stale pixels until
+ // the band span present that immediately follows overwrites them.
+ if(dy>0)
+   std::memmove(&e.pixels[static_cast<size_t>(region_y)*e.stride],
+       &e.pixels[static_cast<size_t>(region_y+dy)*e.stride],
+       static_cast<size_t>(region_h-dy)*e.stride);
+ else
+   std::memmove(&e.pixels[static_cast<size_t>(region_y-dy)*e.stride],
+       &e.pixels[static_cast<size_t>(region_y)*e.stride],
+       static_cast<size_t>(region_h+dy)*e.stride);
+ e.pend_shift_y=region_y;e.pend_shift_h=region_h;
+ e.pend_shift_valid=true;
  return true;
 }
 RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w,uint32_t h,uint32_t frame_count,bool){

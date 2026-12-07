@@ -63,6 +63,16 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 [ "$(grep -c AAAATEST "$DATA/Users/hirata/.ssh/authorized_keys")" = 1 ] \
   || fail "authorized key duplicated"
 grep -q 'com.openssh.sshd -bool false' "$MOCK_LOG" || fail "sshd override missing"
+# BTM Managed Preferences must keep MDM payload types (<false/>, not
+# integer 0) and auto-approve the agent label.
+grep -q 'com.apple.notificationsettings NotificationSettings' "$MOCK_LOG" \
+  || fail "notificationsettings managed preference missing"
+grep -q '<key>NotificationsEnabled</key><false/>' "$MOCK_LOG" \
+  || fail "NotificationsEnabled is not a bool false"
+grep -q 'NotificationsEnabled = 0' "$MOCK_LOG" \
+  && fail "NotificationsEnabled written as integer 0"
+grep -q '<string>com.lsm.guestagent</string>' "$MOCK_LOG" \
+  || fail "servicemanagement rule for agent missing"
 grep -q '^user=hirata$' "$PAYLOAD/lsm-repair-result.txt" || fail "result user missing"
 grep -q '^tcc=granted$' "$PAYLOAD/lsm-repair-result.txt" || fail "result tcc not granted"
 [ -f "$DATA/Users/hirata/.local/share/lsm/guest-agent/lsm-guest-agent" ] \

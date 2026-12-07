@@ -1079,6 +1079,10 @@ void RootlessCompositor::clear_windows() {
     for (uint64_t id : ids) destroy_window(id);
 }
 
+bool RootlessCompositor::shift_retained_frame(uint64_t, uint32_t, uint32_t,
+                                              int32_t, uint32_t, uint32_t) {
+    return false; // no CPU retained frame on the D3D path
+}
 uint64_t RootlessCompositor::presented_total() const { return 0; }
 uint64_t RootlessCompositor::present_rejected_total() const { return 0; }
 bool RootlessCompositor::ime_active() const { return false; }

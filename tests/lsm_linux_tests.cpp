@@ -248,6 +248,21 @@ int main(){
    CHECK(opencore_config_set_csr(cfgp.string(),0,backup,e));
    CHECK(opencore_config_read_csr(cfgp.string(),csr,present,e));
    CHECK(present&&csr==0);
+   // Misc>Boot picker toggle (offline-repair Recovery entry): defaults
+   // when absent, exact bool/integer types, restore round-trip.
+   {bool show=true;int timeout=0;
+    CHECK(opencore_config_read_picker(cfgp.string(),show,timeout,e));
+    CHECK(!show&&timeout==5);
+    CHECK(opencore_config_set_picker(cfgp.string(),true,30,backup,e));
+    CHECK(opencore_config_read_picker(cfgp.string(),show,timeout,e));
+    CHECK(show&&timeout==30);
+    CHECK(opencore_config_set_picker(cfgp.string(),false,5,backup,e));
+    CHECK(opencore_config_read_picker(cfgp.string(),show,timeout,e));
+    CHECK(!show&&timeout==5);
+    std::ifstream f(cfgp);std::string xml((std::istreambuf_iterator<char>(f)),
+         std::istreambuf_iterator<char>());
+    CHECK(xml.find("<key>ShowPicker</key>")!=std::string::npos);
+    CHECK(xml.find("iMac20,1")!=std::string::npos);}
    // Existing NVRAM without Delete: entry is added exactly once.
    {std::ofstream f(cfgp);f<<"<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n"
      "\t<key>NVRAM</key>\n\t<dict>\n\t\t<key>Add</key>\n\t\t<dict>\n"
@@ -283,6 +298,11 @@ int main(){
    CHECK(comp.list_windows().size()==1);
    comp.clear_windows();
    CHECK(comp.list_windows().empty());
+   // Host IME toggle keys (private VKs from evdev/keysym mapping) must
+   // reach the guest as eisu/kana, not the invalid 0xFF keycode.
+   CHECK(lsm::compositor::vk_to_mac_keycode(0xf0)==0x66); // eisu
+   CHECK(lsm::compositor::vk_to_mac_keycode(0xf1)==0x68); // kana
+   CHECK(lsm::compositor::vk_to_mac_keycode(0)==0xFF);    // unmapped sentinel
  }
 
  // Disk image inspect/import (source never modified)

@@ -25,10 +25,33 @@ P=${1:?payload dir}
 WANT_USER=${2:-}
 log() { echo "lsm-repair: $*"; }
 # Recovery's own PATH lacks sqlite3/codesign/csreq; the installed system
-# volume (mounted beside Data) ships them under usr/bin.
+# volume ships them under usr/bin. Measured on Tahoe (2026-12-07): the
+# sealed System volume is NOT mounted in Recovery (only Data, Preboot
+# and "macOS Base System" are), so scanning /Volumes alone finds
+# nothing and the repair died with "sqlite3 not available" before the
+# TCC grant. Mount the System volume read-only on demand, then rescan.
+# diskutil apfs list line: "APFS Volume Disk (Role): disk1s4 (System)"
+# -- the device is field 5, not 6.
+mount_system_volume() {
+  for dev in $(diskutil apfs list 2>/dev/null \
+      | awk '/APFS Volume Disk \(Role\):/ && /\(System\)/ {print $5}'); do
+    case "$dev" in disk[0-9]*) ;; *) continue ;; esac
+    diskutil mount readOnly "$dev" >/dev/null 2>&1 \
+      || diskutil mount "$dev" >/dev/null 2>&1 || true
+  done
+}
 find_tool() {
+  for d in /usr/bin /bin /usr/sbin /sbin; do
+    if [ -x "$d/$1" ]; then echo "$d/$1"; return 0; fi
+  done
   if command -v "$1" >/dev/null 2>&1; then command -v "$1"; return 0; fi
   for v in /Volumes/*; do
+    case "$v" in */LSMPAYLOAD|*/LSM_AGENT|*/Installer) continue ;; esac
+    if [ -x "$v/usr/bin/$1" ]; then echo "$v/usr/bin/$1"; return 0; fi
+  done
+  mount_system_volume
+  for v in /Volumes/*; do
+    case "$v" in */LSMPAYLOAD|*/LSM_AGENT|*/Installer) continue ;; esac
     if [ -x "$v/usr/bin/$1" ]; then echo "$v/usr/bin/$1"; return 0; fi
   done
   return 1
@@ -47,10 +70,12 @@ tcc=$RESULT_TCC
 ssh_enabled=$RESULT_SSH
 "
   mount -u -w "$P" >/dev/null 2>&1 || true
-  printf '%s' "$out" >"$P/lsm-repair-result.txt" 2>/dev/null || true
+  # Subshell: a read-only payload volume (vvfat mounts ro in Recovery)
+  # must not print a redirection error or affect the exit status.
+  ( printf '%s' "$out" >"$P/lsm-repair-result.txt" ) 2>/dev/null || true
   if [ -n "${H:-}" ] && [ -d "$H" ]; then
     mkdir -p "$H/.local/share/lsm" 2>/dev/null || true
-    printf '%s' "$out" >"$H/.local/share/lsm/repair-result.txt" 2>/dev/null || true
+    ( printf '%s' "$out" >"$H/.local/share/lsm/repair-result.txt" ) 2>/dev/null || true
   fi
 }
 
@@ -64,7 +89,7 @@ if [ -z "$D" ]; then
   done
 fi
 if [ -z "$D" ]; then
-  for dev in $(diskutil apfs list 2>/dev/null | awk '/APFS Volume Disk \(Role\):/ && /Data/ {print $6}'); do
+  for dev in $(diskutil apfs list 2>/dev/null | awk '/APFS Volume Disk \(Role\):/ && /\(Data\)/ {print $5}'); do
     diskutil mount "$dev" >/dev/null 2>&1 || true
     D=$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}')
   done
@@ -140,13 +165,24 @@ MP="$D/Library/Managed Preferences"
 # the LSM user; existing files are merged by defaults write.
 for mpdir in "$MP" "$MP/$U"; do
     mkdir -p "$mpdir"
+    if [ -n "$BACKUP" ]; then
+        for f in com.apple.notificationsettings.plist com.apple.servicemanagement.plist; do
+            [ -f "$mpdir/$f" ] && cp "$mpdir/$f" \
+                "$BACKUP/managed-preferences-$(basename "$mpdir")-$f" 2>/dev/null || true
+        done
+    fi
+    # Values must keep their MDM payload types: NotificationsEnabled and
+    # friends are <false/>, not integer 0 (an integer is ignored by
+    # usernotificationsd, measured on Tahoe 2026-12-07: the advisory was
+    # still posted with integer flags). XML dicts keep the exact types.
     defaults write "$mpdir/com.apple.notificationsettings" NotificationSettings -array \
-        '{BundleIdentifier = "com.apple.btmnotificationagent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}' \
-        '{BundleIdentifier = "com.apple.BTMNotificationAgent"; NotificationsEnabled = 0; CriticalAlertEnabled = 0;}'
+        '<dict><key>BundleIdentifier</key><string>com.apple.btmnotificationagent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>' \
+        '<dict><key>BundleIdentifier</key><string>com.apple.BTMNotificationAgent</string><key>NotificationsEnabled</key><false/><key>CriticalAlertEnabled</key><false/><key>ShowInLockScreen</key><false/><key>ShowInNotificationCenter</key><false/><key>AlertType</key><integer>0</integer><key>BadgesEnabled</key><false/><key>SoundsEnabled</key><false/></dict>'
     defaults write "$mpdir/com.apple.servicemanagement" Rules -array \
-        '{RuleType = Label; RuleValue = "com.lsm.guestagent";}' \
-        '{RuleType = Label; RuleValue = "com.lsm.keepawake";}' \
-        '{RuleType = BundleIdentifier; RuleValue = "com.lsm.guestagent";}'
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.keepawake</string></dict>' \
+        '<dict><key>RuleType</key><string>Label</string><key>RuleValue</key><string>com.lsm.powerpolicy</string></dict>' \
+        '<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>'
     chmod 644 "$mpdir/com.apple.notificationsettings.plist" \
               "$mpdir/com.apple.servicemanagement.plist" 2>/dev/null || true
 done
@@ -261,8 +297,12 @@ if [ -n "$BACKUP" ]; then
 fi
 NOW=$(date +%s)
 SQLITE=${LSM_REPAIR_SQLITE3:-$(find_tool sqlite3 || true)}
+log "tools: sqlite3=${SQLITE:-none} codesign=${CODESIGN:-none} csreq=${CSREQ:-none}"
 if [ -z "$SQLITE" ] || [ ! -x "$SQLITE" ]; then
   log "sqlite3 not available in Recovery or on the system volume"
+  ls -1 /Volumes 2>/dev/null || true
+  diskutil apfs list 2>/dev/null \
+    | grep -E 'APFS Volume Disk|Name:|Mount Point:' || true
   RESULT_TCC=no-sqlite3; write_result; exit 3
 fi
 

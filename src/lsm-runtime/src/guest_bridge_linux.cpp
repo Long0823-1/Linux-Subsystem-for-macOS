@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <memory>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -109,16 +110,26 @@ void GuestBridge::io_loop(){
              compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,raw.data(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
          }
        }
-       else if(fh.pixel_format==6&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
-               fh.iosurface_id>=4&&fh.iosurface_id<=avail){
+       else if((fh.pixel_format==6||fh.pixel_format==7)&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
+               fh.iosurface_id>=(fh.pixel_format==7?16u:4u)&&fh.iosurface_id<=avail){
          // Banded frame (guest agent 0.3.3+): uint32 band_count, per
          // band {y,h,len,flags} (flags bit0=raw else zlib), then band
          // payloads. Bands decompress into one span buffer and
          // present once; the guest diffs/compresses bands in parallel.
+         // Format 7 (scroll-shift): {int32 dy, uint32 region_y,
+         // uint32 region_h} precedes the band payload; the retained
+         // frame is shifted after bands validate, before present.
          const uint8_t* p=payload.data()+sizeof(fh);
+         int32_t shift_dy=0;uint32_t shift_y=0,shift_h=0;
+         size_t shift_bytes=0;
+         if(fh.pixel_format==7){
+           std::memcpy(&shift_dy,p,4);std::memcpy(&shift_y,p+4,4);
+           std::memcpy(&shift_h,p+8,4);shift_bytes=12;p+=12;
+         }
          uint32_t band_count=0;std::memcpy(&band_count,p,4);
          size_t table_bytes=4+static_cast<size_t>(band_count)*16;
-         if(band_count>0&&band_count<=64&&table_bytes<=fh.iosurface_id){
+         if(band_count>0&&band_count<=64&&
+            shift_bytes+table_bytes<=fh.iosurface_id){
            struct Band{uint32_t y,h,len,flags;const uint8_t* data;};
            std::vector<Band> bands;bands.reserve(band_count);
            size_t off=table_bytes;bool valid=true;
@@ -126,21 +137,22 @@ void GuestBridge::io_loop(){
              Band b{};std::memcpy(&b.y,p+4+i*16,4);std::memcpy(&b.h,p+8+i*16,4);
              std::memcpy(&b.len,p+12+i*16,4);std::memcpy(&b.flags,p+16+i*16,4);
              if(b.h==0||b.y<fh.dirty_y||b.y+b.h>fh.dirty_y+fh.dirty_h||
-                off+b.len>fh.iosurface_id)valid=false;
+                shift_bytes+off+b.len>fh.iosurface_id)valid=false;
              else{b.data=p+off;off+=b.len;bands.push_back(b);}
            }
-           if(valid&&off==fh.iosurface_id){
+           if(valid&&shift_bytes+off==fh.iosurface_id){
             static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
             using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
             static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
-            // Present each band at its own dirty_y: rows between band
-            // spans are unchanged and must keep the retained frame.
-            // (Assembling one union span zero-filled those gaps and
-            // showed a black band across the window.)
-            // Decode and validate every band before touching the
-            // retained frame, then present once. Presenting band by
-            // band exposed partial frames; a failed later band left
-            // mixed old/new rows (repeated text) on screen.
+            // Bands tile the dirty span contiguously (guest extends
+            // each changed band to the next), so decode them in
+            // parallel into one span buffer and present once: serial
+            // decode + zero-initialised per-band vectors + one
+            // present (lock, retained copy, corner mask) per band
+            // kept this io thread busy ~30% of a core during scroll
+            // and delayed receiving the next frame. Every band is
+            // still validated before the retained frame is touched;
+            // a failed band drops the whole frame.
             std::sort(bands.begin(),bands.end(),
                       [](const Band&a,const Band&b){return a.y<b.y;});
             bool tiling=true;uint32_t expect_y=fh.dirty_y;
@@ -149,56 +161,69 @@ void GuestBridge::io_loop(){
               expect_y=b.y+b.h;
             }
             if(expect_y!=fh.dirty_y+fh.dirty_h)tiling=false;
-            std::vector<std::vector<uint8_t>> decoded;
-            decoded.reserve(bands.size());
-            bool all_ok=tiling;
-            for(auto&b:bands){
-              size_t band_need=static_cast<size_t>(fh.stride)*b.h;
-              std::vector<uint8_t> raw(band_need,0);
-              bool ok=true;
-              if(b.flags&2){
-                // RLE band (guest agent 0.3.6+): {uint32 count,
-                // uint32 pixel} records; count==0xFFFFFFFF is a
-                // literal {0xFFFFFFFF, uint32 n, n pixels}.
-                size_t total_px=band_need/4, produced=0;
-                const uint8_t* rp=b.data; size_t remain=b.len;
-                uint32_t* dst=reinterpret_cast<uint32_t*>(raw.data());
-                while(ok&&remain>=8){
-                  uint32_t count=0,px=0;
-                  std::memcpy(&count,rp,4);std::memcpy(&px,rp+4,4);
-                  rp+=8;remain-=8;
-                  if(count==0xFFFFFFFFu){
-                    if(px==0||produced+px>total_px||remain<static_cast<size_t>(px)*4)ok=false;
-                    else{std::memcpy(dst+produced,rp,static_cast<size_t>(px)*4);
-                      produced+=px;rp+=static_cast<size_t>(px)*4;
-                      remain-=static_cast<size_t>(px)*4;}
-                  }else{
-                    if(count==0||produced+count>total_px)ok=false;
-                    else{for(uint32_t i=0;i<count;i++)dst[produced+i]=px;
-                      produced+=count;}
+            if(tiling){
+              size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
+              std::unique_ptr<uint8_t[]> span(new uint8_t[span_need]);
+              std::vector<char> band_ok(bands.size(),1);
+              auto decode=[&](size_t i){
+                const Band& b=bands[i];
+                size_t band_need=static_cast<size_t>(fh.stride)*b.h;
+                uint8_t* raw=span.get()+
+                    static_cast<size_t>(b.y-fh.dirty_y)*fh.stride;
+                bool ok=true;
+                if(b.flags&2){
+                  // RLE band (guest agent 0.3.6+): {uint32 count,
+                  // uint32 pixel} records; count==0xFFFFFFFF is a
+                  // literal {0xFFFFFFFF, uint32 n, n pixels}.
+                  size_t total_px=band_need/4, produced=0;
+                  const uint8_t* rp=b.data; size_t remain=b.len;
+                  uint32_t* dst=reinterpret_cast<uint32_t*>(raw);
+                  while(ok&&remain>=8){
+                    uint32_t count=0,px=0;
+                    std::memcpy(&count,rp,4);std::memcpy(&px,rp+4,4);
+                    rp+=8;remain-=8;
+                    if(count==0xFFFFFFFFu){
+                      if(px==0||produced+px>total_px||remain<static_cast<size_t>(px)*4)ok=false;
+                      else{std::memcpy(dst+produced,rp,static_cast<size_t>(px)*4);
+                        produced+=px;rp+=static_cast<size_t>(px)*4;
+                        remain-=static_cast<size_t>(px)*4;}
+                    }else{
+                      if(count==0||produced+count>total_px)ok=false;
+                      else{std::fill_n(dst+produced,count,px);
+                        produced+=count;}
+                    }
                   }
+                  if(produced!=total_px)ok=false;
+                }else if(b.flags&1){
+                  if(b.len!=band_need)ok=false;
+                  else std::memcpy(raw,b.data,band_need);
+                }else{
+                  if(!uncompress_fn)ok=false;
+                  else{unsigned long raw_len=band_need;
+                    if(uncompress_fn(raw,&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;}
                 }
-                if(produced!=total_px)ok=false;
-              }else if(b.flags&1){
-                if(b.len!=band_need)ok=false;
-                else std::memcpy(raw.data(),b.data,band_need);
+                band_ok[i]=ok?1:0;
+              };
+              if(bands.size()>1&&span_need>=512*1024){
+                std::vector<std::thread> workers;
+                workers.reserve(bands.size()-1);
+                for(size_t i=1;i<bands.size();++i)
+                  workers.emplace_back(decode,i);
+                decode(0);
+                for(auto&t:workers)t.join();
               }else{
-                if(!uncompress_fn)ok=false;
-                else{unsigned long raw_len=band_need;
-                  if(uncompress_fn(raw.data(),&raw_len,b.data,b.len)!=0||raw_len!=band_need)ok=false;}
+                for(size_t i=0;i<bands.size();++i)decode(i);
               }
-              if(!ok)all_ok=false;
-              decoded.push_back(std::move(raw));
-            }
-            if(all_ok){
-              for(size_t i=0;i<bands.size();++i){
-                bool last=i+1==bands.size();
+              bool all_ok=true;
+              for(char ok:band_ok)if(!ok)all_ok=false;
+              if(all_ok&&shift_dy!=0)
+                all_ok=compositor_.shift_retained_frame(
+                    fh.window_id,fh.width,fh.height,shift_dy,
+                    shift_y,shift_h);
+              if(all_ok)
                 compositor_.present_bgra_frame(
                     fh.window_id,fh.width,fh.height,fh.stride,
-                    decoded[i].data(),0,bands[i].y,fh.width,bands[i].h,
-                    true,i==0,!last,
-                    fh.dirty_y==0&&fh.dirty_h>=fh.height);
-              }
+                    span.get(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
             }
           }
         }
