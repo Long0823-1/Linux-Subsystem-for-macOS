@@ -427,28 +427,103 @@ bool Provisioner::boot_into_recovery(){
    if(reims("start --headless "+vm_)!=0)continue;
    for(int i=0;i<50;++i){std::string r;if(q.execute("{\"execute\":\"query-status\"}",r,500))break;
      std::this_thread::sleep_for(std::chrono::milliseconds(200));}
-   // Hold Cmd+R down in long stretches instead of tapping R every
-   // 80 ms: OpenCore's PollAppleHotKeys samples the modifier+key state
-   // at its own instants during the (hidden, Timeout=5) picker window,
-   // and short taps can fall entirely between samples -- measured on
-   // Tahoe 2026-12-07, where whole boot attempts sailed past Recovery
-   // into the normal desktop and Terminal was never confirmed. A held
-   // chord is seen at every sample; releasing briefly between holds
-   // lets a late-enumerating USB keyboard register a fresh press.
+   // Two entry routes, interleaved:
+   //  1. Hold Cmd+R in long stretches for OpenCore's action hotkey.
+   //     Short taps can fall between PollAppleHotKeys samples.
+   //  2. When the caller temporarily shows the picker with Timeout=0,
+   //     detect the picker screen and select the Recovery entry
+   //     directly (Right, then Return). Measured on Tahoe 2026-12-07:
+   //     Cmd+R alone repeatedly sailed past Recovery into the normal
+   //     desktop, while the picker showed macOS / Recovery / Reset
+   //     NVRAM and Right+Return reached the Recovery Language picker.
+   // Picker detection uses the measured screen shape: almost entirely
+   // black (lit fraction < 5%) with a large neutral-gray selection
+   // rectangle in the centre band. The selection centroid moves right
+   // by ~0.04 of the width when Right lands, which is verified before
+   // Return is sent; if the centroid already sits right of centre the
+   // Recovery entry is taken as already selected and Right is skipped
+   // (avoiding stepping onto a tool entry such as Reset NVRAM).
+   auto picker_centroid=[this](double& cx)->bool{
+     std::vector<uint8_t> px;int w=0,h=0;
+     if(!screen_dump(px,w,h)||w<100||h<100)return false;
+     size_t lit=0,n=0,gray=0;double sx=0;
+     for(int y=0;y<h;y+=8)for(int x=0;x<w;x+=8,++n){
+       const uint8_t* p=&px[(static_cast<size_t>(y)*w+x)*3];
+       if(p[0]+p[1]+p[2]>60)++lit;
+       if(x>=w/4&&x<3*w/4&&y>=h/3&&y<2*h/3&&
+          p[0]>=80&&p[0]<=180&&std::abs(p[0]-p[1])<18&&
+          std::abs(p[1]-p[2])<18){++gray;sx+=x;}
+     }
+     if(!n||lit*20>=n||gray<300)return false;
+     cx=sx/static_cast<double>(gray)/w;
+     return true;
+   };
    log("boot_into_recovery attempt "+std::to_string(attempt+1)+
-       ": holding Cmd+R for OpenCore PollAppleHotKeys");
+       ": Cmd+R hold + OpenCore picker Recovery selection");
+   bool picker_selected=false,picker_seen=false;
+   auto release_cmd_r=[&]{
+     std::string r;
+     q.execute(core::build_input_key_event_cmd(
+       {{"r",false},{"meta_l",false},{"meta_r",false}}),r,1000);
+     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+   };
    auto t0=std::chrono::steady_clock::now();
-   while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(30)){
+   while(std::chrono::steady_clock::now()-t0<std::chrono::seconds(90)){
+     double cx=0;
+     if(picker_centroid(cx)){
+       picker_seen=true;
+       log("OpenCore picker detected (selection centroid x="+
+           std::to_string(cx)+"); selecting Recovery entry");
+       // The Cmd+R holds above go through input-send-event; if a
+       // modifier release is missed by the firmware keyboard, the
+       // picker sees Cmd+Right / Cmd+Return and ignores both
+       // (measured Tahoe 2026-12-07: manual send-key Right moved the
+       // selection, the interleaved code path never did). Release
+       // explicitly, and stop Cmd+R once the picker is up.
+       release_cmd_r();
+       if(cx<0.46){
+         for(int tries=0;tries<5&&!picker_selected;++tries){
+           // send_key_qcode uses QMP send-key: input-send-event
+           // never moved the picker selection (Tahoe 2026-12-07).
+           bool sent=q.send_key_qcode("right");
+           log(std::string("picker Right send-key ")+(sent?"ok":"FAILED"));
+           sleep_s(2);
+           double cx2=0;
+           if(picker_centroid(cx2)&&cx2>cx+0.015){
+             log("picker selection moved right (centroid x="+
+                 std::to_string(cx2)+")");
+             picker_selected=true;
+           }else{
+             log("picker selection did not move yet; retrying Right");
+           }
+         }
+       }else{
+         picker_selected=true;
+       }
+       if(picker_selected){
+         release_cmd_r();
+         bool sent=q.send_key_qcode("ret");
+         log(std::string("picker Return send-key ")+(sent?"ok":"FAILED"));
+         sleep_s(5);
+         break;
+       }
+     }
+     if(picker_seen){sleep_s(2);continue;}
      std::string r;
      q.execute(core::build_input_key_event_cmd({{"meta_l",true},{"r",true}}),r,1000);
      std::this_thread::sleep_for(std::chrono::milliseconds(2000));
      q.execute(core::build_input_key_event_cmd({{"r",false},{"meta_l",false}}),r,1000);
      std::this_thread::sleep_for(std::chrono::milliseconds(250));
    }
-   // Wait for a settled, lit UI before typing anything.
-   uint64_t prev=0;int settled=0;
+   // Wait for a settled, lit UI before typing anything. If the
+   // picker is still up (selection never landed, Timeout=0), fail
+   // this attempt fast instead of waiting out the full settle window
+   // on a screen that will never change.
+   uint64_t prev=0;int settled=0;bool picker_stuck=false;
    for(int t=0;t<300;t+=5){
      sleep_s(5);
+     double pcx=0;
+     if(picker_centroid(pcx)){picker_stuck=true;break;}
      std::vector<uint8_t> px;int w=0,h=0;
      if(!screen_dump(px,w,h)){settled=0;prev=0;continue;}
      uint64_t sig=1469598103934665603ull;size_t lit=0,n=0;
@@ -461,6 +536,11 @@ bool Provisioner::boot_into_recovery(){
      settled=(sig==prev)?settled+1:0;prev=sig;
      if(settled>=3)break;
      if(t>=295)sig=0;
+   }
+   if(picker_stuck){
+     log("OpenCore picker still shown; Recovery entry was not "
+         "selected, retrying boot attempt");
+     continue;
    }
    // Imported systems can stop at the Recovery Language picker (no menu
    // bar, so Utilities > Terminal is unreachable). English is preselected;
@@ -976,9 +1056,19 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
           " (picker stays visible; backup kept beside opencore.qcow2)");
     }
   };
-  auto finish_fail=[this,&restore_picker](const std::string& why){
+  auto finish_fail=[this,&restore_picker,&picker_changed](
+                       const std::string& why){
     // Always leave macOS running again for the user, even on failure.
+    // If the picker was temporarily shown (Timeout=0) the VM may be
+    // sitting in the picker or on the normal desktop; restore_picker
+    // cannot edit opencore.qcow2 while it runs, so stop first, restore
+    // the original picker values, then start normally. Without this
+    // the picker stayed visible after a failed repair.
     std::string out;reims_argv({"set",vm_,"--extra-args",""},&out);
+    if(picker_changed&&vm_running()){
+      reims("stop "+vm_+" --force",&out);
+      for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+    }
     restore_picker();
     if(!vm_running())reims("start --headless "+vm_,&out);
     fail(why);
@@ -1061,21 +1151,25 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     }
   }
   {
-    // Show the OpenCore picker with a long timeout for the repair
-    // boot(s): with ShowPicker=false/Timeout=5 the Cmd+R window ends
-    // before the QMP key hold reliably lands and the normal desktop
-    // boots instead (measured Tahoe 2026-12-07). Best effort: a
-    // picker edit failure still tries the plain hotkey path.
+    // Show the OpenCore picker with Timeout=0 (no auto-boot) for the
+    // repair boot(s): boot_into_recovery detects the picker screen
+    // and selects the Recovery entry with Right+Return. With
+    // ShowPicker=false/Timeout=5, and even with Timeout=30, Cmd+R
+    // repeatedly missed and the normal desktop booted instead
+    // (measured Tahoe 2026-12-07); Timeout=0 also guarantees the VM
+    // cannot auto-boot past the picker while selection is verified.
+    // Original values are restored on every exit path. Best effort:
+    // a picker edit failure still tries the plain hotkey path.
     std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
     std::string perr;
     if(fs::exists(oc)&&
        opencore_read_picker_qcow2(oc,picker_orig_show,
                                   picker_orig_timeout,perr)){
-      if(!(picker_orig_show&&picker_orig_timeout>=30)){
+      if(!(picker_orig_show&&picker_orig_timeout==0)){
         std::string backup;
-        if(opencore_set_picker_qcow2(oc,true,30,backup,perr)){
+        if(opencore_set_picker_qcow2(oc,true,0,backup,perr)){
           picker_changed=true;
-          log("OpenCore picker temporarily shown (Timeout=30) for "
+          log("OpenCore picker temporarily shown (Timeout=0) for "
               "Recovery entry; original ShowPicker="+
               std::string(picker_orig_show?"true":"false")+" Timeout="+
               std::to_string(picker_orig_timeout));

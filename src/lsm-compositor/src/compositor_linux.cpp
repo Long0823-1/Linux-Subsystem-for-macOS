@@ -457,6 +457,7 @@ struct RootlessCompositor::Impl{
    WlBuf wl_bufs[2]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
    int drawn_w=0,drawn_h=0; // X11 client size at last full draw
+   std::vector<uint8_t> x_scale_buf; // reused X11 scaled-draw buffer
    uint32_t pend_shift_y=0,pend_shift_h=0;bool pend_shift_valid=false;
    bool needs_full_frame=true;
    bool host_placed=false;
@@ -499,42 +500,60 @@ struct RootlessCompositor::Impl{
    dy1=std::clamp(dy1,dy0+1,th);
    char* copy=nullptr;uint32_t iw=e.pw,ih=static_cast<uint32_t>(dy1-dy0);
    int istride=static_cast<int>(e.stride);
-   bool borrowed=false;
-   if(tw==static_cast<int>(e.pw)&&th==static_cast<int>(e.ph)){
-     // Zero-copy: XImage borrows the retained frame's dirty rows;
-     // detach before destroy so XDestroyImage does not free it.
-     // put_image is synchronous under the compositor lock.
+   if(tw<=static_cast<int>(e.pw)&&th<=static_cast<int>(e.ph)&&
+      static_cast<int>(e.pw)-tw<=1&&static_cast<int>(e.ph)-th<=1){
+     // 1:1 (within 1 px rounding between guest capture size and the
+     // X window size): zero-copy put of the dirty rows, cropping at
+     // most one edge pixel. The rounding mismatch used to fall into
+     // the per-pixel NN scale below for the whole dirty span, which
+     // is the density-1.65 X11 frame-rate cliff.
+     dy0=static_cast<int>(dirty_y);ih=dirty_h;
      copy=reinterpret_cast<char*>(e.pixels.data()+
-         static_cast<size_t>(dy0)*e.stride);borrowed=true;
+         static_cast<size_t>(dy0)*e.stride);
    }else{
-     copy=static_cast<char*>(std::malloc(static_cast<size_t>(tw)*ih*4));
-     if(!copy)return;
-     // Fixed-point source steps: the old per-pixel integer division
-     // (xx*pw/tw) cost more than the copy itself at density 1.65.
-     uint32_t xstep=static_cast<uint32_t>(
-         (static_cast<uint64_t>(e.pw)<<16)/static_cast<uint32_t>(tw));
+     // Reused scale buffer: malloc/free of a multi-MB span per frame
+     // churned mmap/arena under the compositor lock.
+     size_t need=static_cast<size_t>(tw)*ih*4;
+     if(e.x_scale_buf.size()<need)e.x_scale_buf.resize(need);
+     copy=reinterpret_cast<char*>(e.x_scale_buf.data());
      uint32_t ystep=static_cast<uint32_t>(
          (static_cast<uint64_t>(e.ph)<<16)/static_cast<uint32_t>(th));
-     for(int y=dy0;y<dy1;++y){
-       uint32_t sy=std::min<uint32_t>(e.ph-1,
-           static_cast<uint32_t>((static_cast<uint64_t>(y)*ystep)>>16));
-       const uint32_t* src=reinterpret_cast<const uint32_t*>(
-           &e.pixels[static_cast<size_t>(sy)*e.stride]);
-       uint32_t* dst=reinterpret_cast<uint32_t*>(
-           copy+static_cast<size_t>(y-dy0)*tw*4);
-       uint32_t acc=0;
-       for(int xx=0;xx<tw;++xx){
-         dst[xx]=src[std::min<uint32_t>(e.pw-1,acc>>16)];
-         acc+=xstep;
+     if(tw==static_cast<int>(e.pw)){
+       // Equal width, different height: row-mapped memcpy, no
+       // per-pixel work.
+       for(int y=dy0;y<dy1;++y){
+         uint32_t sy=std::min<uint32_t>(e.ph-1,
+             static_cast<uint32_t>((static_cast<uint64_t>(y)*ystep)>>16));
+         std::memcpy(copy+static_cast<size_t>(y-dy0)*tw*4,
+             &e.pixels[static_cast<size_t>(sy)*e.stride],
+             static_cast<size_t>(tw)*4);
+       }
+     }else{
+       // Fixed-point source steps: the old per-pixel integer division
+       // (xx*pw/tw) cost more than the copy itself at density 1.65.
+       uint32_t xstep=static_cast<uint32_t>(
+           (static_cast<uint64_t>(e.pw)<<16)/static_cast<uint32_t>(tw));
+       for(int y=dy0;y<dy1;++y){
+         uint32_t sy=std::min<uint32_t>(e.ph-1,
+             static_cast<uint32_t>((static_cast<uint64_t>(y)*ystep)>>16));
+         const uint32_t* src=reinterpret_cast<const uint32_t*>(
+             &e.pixels[static_cast<size_t>(sy)*e.stride]);
+         uint32_t* dst=reinterpret_cast<uint32_t*>(
+             copy+static_cast<size_t>(y-dy0)*tw*4);
+         uint32_t acc=0;
+         for(int xx=0;xx<tw;++xx){
+           dst[xx]=src[std::min<uint32_t>(e.pw-1,acc>>16)];
+           acc+=xstep;
+         }
        }
      }
      iw=static_cast<uint32_t>(tw);istride=tw*4;
    }
    XImage* img=x.create_image(dpy,x_argb_visual?x_argb_visual:x.default_visual(dpy,screen),
        static_cast<unsigned>(x_argb_visual?x_argb_depth:x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
-   if(!img){if(!borrowed)std::free(copy);return;}
+   if(!img)return;
    x.put_image(dpy,e.win,e.gc,img,0,0,0,dy0,iw,ih);
-   if(borrowed)img->data=nullptr;
+   img->data=nullptr; // buffer owned by the entry, never by XImage
    x.destroy_image(img); x.flush(dpy);
    e.drawn_w=tw;e.drawn_h=th;
  }
@@ -1312,22 +1331,22 @@ struct RootlessCompositor::Impl{
        y0=std::min(y0,b.pend_y);
        y1=std::max(y1,std::min(e.ph,b.pend_y+b.pend_h));
      }
-     size_t row_bytes=static_cast<size_t>(e.pw)*4;
-     for(uint32_t y=y0;y<y1;++y){
-       const uint8_t* src=e.pixels.data()+static_cast<size_t>(y)*e.stride;
-       uint8_t* dst=static_cast<uint8_t*>(b.map)+static_cast<size_t>(y)*e.stride;
-       std::memcpy(dst,src,row_bytes);
-       // ARGB8888 is premultiplied; guest pixels are not guaranteed
-       // to be. Scale RGB where alpha<255 (corners/shadow) so no
-       // bright fringe remains around the rounded window edge.
-       // Interior pixels are opaque: test two alphas per 64-bit word
-       // instead of branching per pixel over the whole dirty span
-       // (that scan cost more than the memcpy at density 1.65).
-       uint32_t xx=0;
-       for(;xx+1<e.pw;xx+=2){
-         uint64_t word;std::memcpy(&word,dst+xx*4,8);
-         if((word&0xFF000000FF000000ull)==0xFF000000FF000000ull)continue;
-         for(uint32_t k=0;k<2;++k){
+     // Flat span copy + alpha scan when rows are tightly packed
+     // (guest stride is always pw*4): one memcpy for the union span
+     // and a 4-pixel SWAR alpha test, instead of per-row memcpy and
+     // a 2-pixel scan restarting every row.
+     // ARGB8888 is premultiplied; guest pixels are not guaranteed
+     // to be. Scale RGB where alpha<255 (corners/shadow) so no
+     // bright fringe remains around the rounded window edge.
+     auto premultiply=[&](uint8_t* dst,size_t pixels){
+       size_t xx=0;
+       for(;xx+3<pixels;xx+=4){
+         uint64_t w0,w1;
+         std::memcpy(&w0,dst+xx*4,8);
+         std::memcpy(&w1,dst+xx*4+8,8);
+         if(((w0&w1)&0xFF000000FF000000ull)==0xFF000000FF000000ull)
+           continue;
+         for(size_t k=0;k<4;++k){
            uint8_t a=dst[(xx+k)*4+3];
            if(a!=255){
              dst[(xx+k)*4+0]=static_cast<uint8_t>(dst[(xx+k)*4+0]*a/255);
@@ -1336,13 +1355,29 @@ struct RootlessCompositor::Impl{
            }
          }
        }
-       if(xx<e.pw){
+       for(;xx<pixels;++xx){
          uint8_t a=dst[xx*4+3];
          if(a!=255){
            dst[xx*4+0]=static_cast<uint8_t>(dst[xx*4+0]*a/255);
            dst[xx*4+1]=static_cast<uint8_t>(dst[xx*4+1]*a/255);
            dst[xx*4+2]=static_cast<uint8_t>(dst[xx*4+2]*a/255);
          }
+       }
+     };
+     if(e.stride==e.pw*4){
+       uint8_t* dst=static_cast<uint8_t*>(b.map)+
+           static_cast<size_t>(y0)*e.stride;
+       std::memcpy(dst,e.pixels.data()+static_cast<size_t>(y0)*e.stride,
+                   static_cast<size_t>(y1-y0)*e.stride);
+       premultiply(dst,static_cast<size_t>(y1-y0)*e.pw);
+     }else{
+       size_t row_bytes=static_cast<size_t>(e.pw)*4;
+       for(uint32_t y=y0;y<y1;++y){
+         uint8_t* dst=static_cast<uint8_t*>(b.map)+
+             static_cast<size_t>(y)*e.stride;
+         std::memcpy(dst,e.pixels.data()+
+             static_cast<size_t>(y)*e.stride,row_bytes);
+         premultiply(dst,e.pw);
        }
      }
      e.wl_damage_y=y0;e.wl_damage_h=y1-y0;
@@ -1886,6 +1921,24 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
  // every following dirty span reject forever (black windows).
  bool size_changed=e.desc.bounds.width!=desc.bounds.width||
                    e.desc.bounds.height!=desc.bounds.height;
+ double zoom=impl_->entry_zoom(e)*impl_->scale.load();
+ int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
+ // Descriptor heartbeat (~every 2-4 s per window) with nothing
+ // changed: skip the re-present / move-resize / XInternAtom round
+ // trips the full path does under the compositor lock, which
+ // stalled frame presents as a periodic hitch. A scale change
+ // alters w/h vs requested and still takes the full path, as does
+ // any bounds/title/focus/style change.
+ if(!is_new&&title==e.title&&
+    (identity.empty()||identity==e.identity)&&
+    desc.pid==e.desc.pid&&desc.style_flags==e.desc.style_flags&&
+    desc.bounds.x==e.desc.bounds.x&&desc.bounds.y==e.desc.bounds.y&&
+    desc.bounds.width==e.desc.bounds.width&&
+    desc.bounds.height==e.desc.bounds.height&&
+    desc.visible==e.desc.visible&&desc.focused==e.desc.focused&&
+    desc.scale_factor==e.desc.scale_factor&&
+    w==e.requested_w&&h==e.requested_h)
+   return true;
  e.desc=desc;e.title=title;
  if(size_changed&&!is_new){
    // Geometry and frame must apply atomically: drop the old frame so
@@ -1896,8 +1949,6 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    e.pixels.clear();e.pw=0;e.ph=0;e.stride=0;e.needs_full_frame=true;
    for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=0;b.pend_valid=true;}
  }
- double zoom=impl_->entry_zoom(e)*impl_->scale.load();
- int w=std::max(1,static_cast<int>(std::lround(desc.bounds.width*zoom)));int h=std::max(1,static_cast<int>(std::lround(desc.bounds.height*zoom)));
  if(impl_->use_wayland()){
    if(is_new){
      if(!impl_->wl_create_window_locked(desc.window_id,e,w,h)){
@@ -2091,8 +2142,10 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  if(full_span||full_frame||retained_valid)e.needs_full_frame=false;
  uint32_t x0=std::min(dx,w),y0=std::min(dy,h);uint32_t cw=dw?std::min(dw,w-x0):w-x0;uint32_t ch=dh?std::min(dh,h-y0):h-y0;
  if(dirty_payload){
-   // Payload holds only rows [dy, dy+dh) of the full frame.
-   for(uint32_t y=0;y<ch;++y)std::memcpy(&e.pixels[static_cast<size_t>(y0+y)*stride],pixels+static_cast<size_t>(y)*stride,static_cast<size_t>(w)*4);
+   // Payload holds only rows [dy, dy+dh) of the full frame, tightly
+   // packed at the retained stride: one memcpy for the whole span.
+   std::memcpy(&e.pixels[static_cast<size_t>(y0)*stride],pixels,
+               static_cast<size_t>(ch)*stride);
  }else if(dx==0&&dy==0&&cw==w&&ch==h)std::memcpy(e.pixels.data(),pixels,static_cast<size_t>(stride)*h);
  else for(uint32_t y=0;y<ch;++y)std::memcpy(&e.pixels[static_cast<size_t>(y0+y)*stride+x0*4],pixels+static_cast<size_t>(y0+y)*stride+x0*4,static_cast<size_t>(cw)*4);
  // Rounded-corner alpha mask: display-stream crops have alpha=255
@@ -2111,14 +2164,20 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    r=std::min(r,std::min(static_cast<int>(w),static_cast<int>(h))/2);
    // Only when the copied span touches the corner rows; a scroll
    // span in the middle leaves the already-masked corners intact.
-   if(r>2&&(y0<static_cast<uint32_t>(r)||y0+ch>h-static_cast<uint32_t>(r))){
+   // Only the corner rows the copied span actually overwrote need
+   // re-masking; a scroll span touching the bottom rows used to
+   // re-run the top corners too, every frame.
+   bool touch_top=y0<static_cast<uint32_t>(r);
+   bool touch_bottom=y0+ch>h-static_cast<uint32_t>(r);
+   if(r>2&&(touch_top||touch_bottom)){
      double rr=static_cast<double>(r)-1.5;
      for(int cy=0;cy<r;++cy)for(int cx=0;cx<r;++cx){
        double dx=r-cx-0.5,dy=r-cy-0.5;
        if(dx*dx+dy*dy<=rr*rr)continue;
        auto clear=[&](uint32_t px,uint32_t py){
          if(px<w&&py<h)e.pixels[static_cast<size_t>(py)*stride+px*4+3]=0;};
-       clear(cx,cy);clear(w-1-cx,cy);clear(cx,h-1-cy);clear(w-1-cx,h-1-cy);
+       if(touch_top){clear(cx,cy);clear(w-1-cx,cy);}
+       if(touch_bottom){clear(cx,h-1-cy);clear(w-1-cx,h-1-cy);}
      }
    }
  }

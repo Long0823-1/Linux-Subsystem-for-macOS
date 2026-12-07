@@ -169,6 +169,9 @@ struct WindowActionEvent {
 
 struct CaptureDensityEvent {
     float density = 1.0f; // requested frame pixels per macOS point (1..2)
+    // bit0: force a full frame (guest clears its diff base) even when
+    // the density is unchanged. Periodic density resends leave it
+    // clear so they no longer cost a full-frame hitch every ~30 s.
     uint32_t reserved = 0;
 };
 

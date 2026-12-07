@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.9</string>
+<key>CFBundleShortVersionString</key><string>0.3.10</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>
@@ -132,6 +132,137 @@ for mpdir in "/Library/Managed Preferences" \
     '<dict><key>RuleType</key><string>BundleIdentifier</string><key>RuleValue</key><string>com.lsm.guestagent</string></dict>' \
     2>/dev/null || true
 done
+# Direct Managed Preferences files are removed by the profile daemon
+# on boot when no configuration profile backs them (Tahoe 2026-12-07).
+# Stage a real configuration profile in ConfigurationProfiles/Setup;
+# macOS installs it on the next boot. Best effort.
+CPSETUP="/private/var/db/ConfigurationProfiles/Setup"
+run_root mkdir -p "$CPSETUP" 2>/dev/null || true
+PROFILE_TMP=$(mktemp /tmp/lsm-btm-profile.XXXXXX)
+cat >"$PROFILE_TMP" <<'LSM_PROFILE'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>NotificationSettings</key>
+			<array>
+				<dict>
+					<key>AlertType</key>
+					<integer>0</integer>
+					<key>BadgesEnabled</key>
+					<false/>
+					<key>BundleIdentifier</key>
+					<string>com.apple.btmnotificationagent</string>
+					<key>CriticalAlertEnabled</key>
+					<false/>
+					<key>NotificationsEnabled</key>
+					<false/>
+					<key>ShowInLockScreen</key>
+					<false/>
+					<key>ShowInNotificationCenter</key>
+					<false/>
+					<key>SoundsEnabled</key>
+					<false/>
+				</dict>
+				<dict>
+					<key>AlertType</key>
+					<integer>0</integer>
+					<key>BadgesEnabled</key>
+					<false/>
+					<key>BundleIdentifier</key>
+					<string>com.apple.BTMNotificationAgent</string>
+					<key>CriticalAlertEnabled</key>
+					<false/>
+					<key>NotificationsEnabled</key>
+					<false/>
+					<key>ShowInLockScreen</key>
+					<false/>
+					<key>ShowInNotificationCenter</key>
+					<false/>
+					<key>SoundsEnabled</key>
+					<false/>
+				</dict>
+			</array>
+			<key>PayloadDisplayName</key>
+			<string>Notifications</string>
+			<key>PayloadIdentifier</key>
+			<string>com.lsm.btm-suppression.notifications</string>
+			<key>PayloadType</key>
+			<string>com.apple.notificationsettings</string>
+			<key>PayloadUUID</key>
+			<string>4D6AD8A3-D87F-4A0A-97C1-792760217A7F</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Service Management - Managed Login Items</string>
+			<key>PayloadIdentifier</key>
+			<string>com.lsm.btm-suppression.servicemanagement</string>
+			<key>PayloadType</key>
+			<string>com.apple.servicemanagement</string>
+			<key>PayloadUUID</key>
+			<string>3B4D9E37-7AF2-4CF3-9EC2-21FA249F2B03</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Rules</key>
+			<array>
+				<dict>
+					<key>RuleType</key>
+					<string>Label</string>
+					<key>RuleValue</key>
+					<string>com.lsm.guestagent</string>
+				</dict>
+				<dict>
+					<key>RuleType</key>
+					<string>Label</string>
+					<key>RuleValue</key>
+					<string>com.lsm.keepawake</string>
+				</dict>
+				<dict>
+					<key>RuleType</key>
+					<string>Label</string>
+					<key>RuleValue</key>
+					<string>com.lsm.powerpolicy</string>
+				</dict>
+				<dict>
+					<key>RuleType</key>
+					<string>BundleIdentifier</string>
+					<key>RuleValue</key>
+					<string>com.lsm.guestagent</string>
+				</dict>
+			</array>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Suppresses the background-item advisory for the LSM guest agent and approves its login item.</string>
+	<key>PayloadDisplayName</key>
+	<string>Linux Subsystem for macOS Background Items</string>
+	<key>PayloadIdentifier</key>
+	<string>com.lsm.btm-suppression</string>
+	<key>PayloadOrganization</key>
+	<string>Linux Subsystem for macOS</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>2CB05D74-E4FD-440E-8A61-AF1C49E30E2B</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
+LSM_PROFILE
+run_root cp "$PROFILE_TMP" "$CPSETUP/com.lsm.btm-suppression.mobileconfig" 2>/dev/null || true
+run_root chmod 644 "$CPSETUP/com.lsm.btm-suppression.mobileconfig" 2>/dev/null || true
+run_root rm -f "/private/var/db/ConfigurationProfiles/.profileSetupDone" \
+  "$CPSETUP/.profileSetupDone" 2>/dev/null || true
+rm -f "$PROFILE_TMP"
 # User-level notification prefs: usernoted honours com.apple.ncprefs
 # per-bundle flags. flags must be an INTEGER 0 (a string "0" written by
 # defaults is ignored and the BTM banner still shows; measured on

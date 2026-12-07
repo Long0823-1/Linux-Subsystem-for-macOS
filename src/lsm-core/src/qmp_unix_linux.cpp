@@ -102,7 +102,25 @@ bool QmpUnixClient::send_mouse_click(int32_t x,int32_t y,const std::string& butt
  if(!c.command(down,resp))return false;std::this_thread::sleep_for(std::chrono::milliseconds(80));
  if(c.command(up,resp))return true;c.command(up,resp);return false;
 }
-bool QmpUnixClient::send_key_qcode(const std::string& q)const{return send_key_combo({q},30);}
+bool QmpUnixClient::send_key_qcode(const std::string& q)const{
+ // Use QMP send-key, not input-send-event: measured on Tahoe
+ // 2026-12-07, input-send-event key events (even held 250 ms) never
+ // moved the OpenCore picker selection or confirmed the Recovery
+ // Language picker, while send-key with hold-time did both. The
+ // input-send-event path apparently reaches a keyboard OpenCore's
+ // USB stack does not poll.
+ std::string resp;
+ // QEMU serves one client per QMP socket; a screendump or status
+ // poll that just closed can still be occupying it, which made
+ // every picker Right fail while a manual send-key succeeded
+ // (Tahoe 2026-12-07). Retry briefly instead of giving up.
+ for(int i=0;i<8;++i){
+   if(execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\""+q+"\"}],\"hold-time\":200}}",resp,5000))
+     return true;
+   std::this_thread::sleep_for(std::chrono::milliseconds(400));
+ }
+ return false;
+}
 bool QmpUnixClient::send_key_combo(const std::vector<std::string>& qs,uint32_t hold_ms)const{
  if(qs.empty())return true;Conn c;if(!c.open_path(socket_path_,2000))return false;std::string resp;
  std::vector<std::pair<std::string,bool>> down,up;for(auto&q:qs)down.emplace_back(q,true);for(auto it=qs.rbegin();it!=qs.rend();++it)up.emplace_back(*it,false);

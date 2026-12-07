@@ -73,6 +73,19 @@ grep -q 'NotificationsEnabled = 0' "$MOCK_LOG" \
   && fail "NotificationsEnabled written as integer 0"
 grep -q '<string>com.lsm.guestagent</string>' "$MOCK_LOG" \
   || fail "servicemanagement rule for agent missing"
+# Direct Managed Preferences are removed on boot without a backing
+# profile, so a real configuration profile must be staged in
+# ConfigurationProfiles/Setup for next-boot install.
+PROFILE="$DATA/private/var/db/ConfigurationProfiles/Setup/com.lsm.btm-suppression.mobileconfig"
+[ -f "$PROFILE" ] || fail "BTM suppression profile not staged"
+grep -q '<string>com.lsm.btm-suppression</string>' "$PROFILE" \
+  || fail "profile identifier missing"
+grep -q '<string>com.apple.notificationsettings</string>' "$PROFILE" \
+  || fail "profile notifications payload missing"
+grep -q '<string>com.apple.servicemanagement</string>' "$PROFILE" \
+  || fail "profile servicemanagement payload missing"
+grep -q '<key>RuleValue</string>' "$PROFILE" \
+  && fail "profile has mismatched RuleValue tag"
 grep -q '^user=hirata$' "$PAYLOAD/lsm-repair-result.txt" || fail "result user missing"
 grep -q '^tcc=granted$' "$PAYLOAD/lsm-repair-result.txt" || fail "result tcc not granted"
 [ -f "$DATA/Users/hirata/.local/share/lsm/guest-agent/lsm-guest-agent" ] \

@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
-#include <memory>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -17,7 +21,89 @@
 namespace lsm::runtime {
 namespace {
 bool recv_exact(int s,void* buf,size_t len){auto*p=static_cast<uint8_t*>(buf);while(len){ssize_t n=::recv(s,p,len,0);if(n<=0)return false;p+=n;len-=static_cast<size_t>(n);}return true;}
-bool send_exact(int s,const void* buf,size_t len){auto*p=static_cast<const uint8_t*>(buf);while(len){ssize_t n=::send(s,p,len,MSG_NOSIGNAL);if(n<=0)return false;p+=n;len-=static_cast<size_t>(n);}return true;}
+// One writev for header+payload: input callbacks run under the
+// compositor lock, and two send()s per scroll/key event doubled the
+// syscall + TCP segment count on the input path (TCP_NODELAY).
+bool send_frame_gather(int s,const void* hdr,size_t hdr_len,
+                       const void* payload,size_t payload_len){
+ iovec iov[2]={{const_cast<void*>(hdr),hdr_len},
+               {const_cast<void*>(payload),payload_len}};
+ int count=payload_len?2:1;
+ while(count>0){
+  ssize_t n=::writev(s,iov,count);
+  if(n<=0)return false;
+  while(n>0&&count>0){
+   if(static_cast<size_t>(n)>=iov[0].iov_len){
+    n-=static_cast<ssize_t>(iov[0].iov_len);
+    --count;
+    if(count>0)iov[0]=iov[1];
+   }else{
+    iov[0].iov_base=static_cast<uint8_t*>(iov[0].iov_base)+n;
+    iov[0].iov_len-=static_cast<size_t>(n);
+    n=0;
+   }
+  }
+ }
+ return true;
+}
+// Persistent band-decode workers. Spawning up to 5 std::threads per
+// frame cost more than the RLE decode itself (measured locally:
+// 1.11 ms vs 0.54 ms serial for a 1980x1100 dirty span) and churned
+// the scheduler against the QEMU vCPU threads. Workers live for the
+// process lifetime; the io thread submits one frame's bands, decodes
+// band 0 itself, and waits for the rest.
+struct BandDecodePool{
+ std::mutex mu;
+ std::condition_variable cv_start,cv_done;
+ const std::function<void(size_t)>* job=nullptr;
+ size_t next=0,total=0,done=0;
+ uint64_t generation=0;
+ BandDecodePool(){
+  for(int i=0;i<5;++i)std::thread([this]{worker();}).detach();
+ }
+ void worker(){
+  uint64_t seen=0;
+  for(;;){
+   const std::function<void(size_t)>* job=nullptr;
+   size_t idx=0;
+   {
+    std::unique_lock<std::mutex> lk(mu);
+    cv_start.wait(lk,[&]{
+     return generation!=seen&&next<total;});
+    seen=generation;
+    idx=next++;job=this->job;
+   }
+   (*job)(idx);
+   {
+    std::lock_guard<std::mutex> lk(mu);
+    if(++done>=total)cv_done.notify_one();
+    // More bands than workers (protocol allows 64): re-arm for the
+    // same generation instead of waiting for the next frame.
+    if(next<total)seen=generation-1;
+   }
+  }
+ }
+ // Run job(0..count-1); band 0 on the calling thread.
+ void run(size_t count,const std::function<void(size_t)>& job_fn){
+  if(count<=1){if(count)job_fn(0);return;}
+  {
+   std::lock_guard<std::mutex> lk(mu);
+   job=&job_fn;next=1;total=count;done=1;++generation;
+  }
+  cv_start.notify_all();
+  job_fn(0);
+  std::unique_lock<std::mutex> lk(mu);
+  cv_done.wait(lk,[&]{return done>=total;});
+  job=nullptr;
+ }
+};
+// Leaked on purpose: detached workers wait on the pool mutex/CVs
+// for the process lifetime, so the pool must never be destroyed
+// (a static pool's destructor at exit hung shutdown).
+BandDecodePool& band_pool(){
+ static BandDecodePool* pool=new BandDecodePool();
+ return *pool;
+}
 }
 GuestBridge::GuestBridge(compositor::RootlessCompositor& c,services::ClipboardBridge& cb,services::WasapiAudioBridge& a)
  :compositor_(c),clipboard_(cb),audio_(a){}
@@ -37,13 +123,14 @@ bool GuestBridge::send_frame(proto::Channel ch,proto::MsgType type,const void* p
  // thread in send, 1.4 MB queued). SO_SNDTIMEO bounds the send; on
  // failure the frame stream may be torn, so drop the connection and
  // let io_loop reconnect instead of wedging every caller.
- if(!send_exact(s,&hdr,sizeof(hdr))||(size&&payload&&!send_exact(s,payload,size))){
+ if(!send_frame_gather(s,&hdr,sizeof(hdr),payload,size)){
    ::shutdown(s,SHUT_RDWR);return false;
  }
  events_tx_++;return true;
 }
 void GuestBridge::io_loop(){
  std::vector<uint8_t> payload;
+ std::vector<uint8_t> span_buf; // reused band-decode span (no per-frame alloc)
  std::unordered_map<uint64_t,uint64_t> last_frame_ts;
  while(running_){
   int s=::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
@@ -163,12 +250,13 @@ void GuestBridge::io_loop(){
             if(expect_y!=fh.dirty_y+fh.dirty_h)tiling=false;
             if(tiling){
               size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
-              std::unique_ptr<uint8_t[]> span(new uint8_t[span_need]);
+              if(span_buf.size()<span_need)span_buf.resize(span_need);
+              uint8_t* span=span_buf.data();
               std::vector<char> band_ok(bands.size(),1);
-              auto decode=[&](size_t i){
+              std::function<void(size_t)> decode=[&](size_t i){
                 const Band& b=bands[i];
                 size_t band_need=static_cast<size_t>(fh.stride)*b.h;
-                uint8_t* raw=span.get()+
+                uint8_t* raw=span+
                     static_cast<size_t>(b.y-fh.dirty_y)*fh.stride;
                 bool ok=true;
                 if(b.flags&2){
@@ -205,12 +293,7 @@ void GuestBridge::io_loop(){
                 band_ok[i]=ok?1:0;
               };
               if(bands.size()>1&&span_need>=512*1024){
-                std::vector<std::thread> workers;
-                workers.reserve(bands.size()-1);
-                for(size_t i=1;i<bands.size();++i)
-                  workers.emplace_back(decode,i);
-                decode(0);
-                for(auto&t:workers)t.join();
+                band_pool().run(bands.size(),decode);
               }else{
                 for(size_t i=0;i<bands.size();++i)decode(i);
               }
@@ -223,7 +306,7 @@ void GuestBridge::io_loop(){
               if(all_ok)
                 compositor_.present_bgra_frame(
                     fh.window_id,fh.width,fh.height,fh.stride,
-                    span.get(),0,fh.dirty_y,fh.width,fh.dirty_h,true);
+                    span,0,fh.dirty_y,fh.width,fh.dirty_h,true);
             }
           }
         }

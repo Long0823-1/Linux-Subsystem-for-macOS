@@ -22,6 +22,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <string.h>
@@ -30,7 +31,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.9"
+#define LSM_AGENT_VERSION "0.3.10"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -142,13 +143,27 @@ static BOOL ax_window_matches(AXUIElementRef win, uint64_t wid, NSRect r) {
     return fabs(pos.x - r.origin.x) <= 4 && fabs(pos.y - r.origin.y) <= 4;
 }
 static BOOL g_send_failed = NO;
-static BOOL send_all(int fd, const void *buf, size_t len) {
-    const uint8_t *p = (const uint8_t *)buf;
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
+
+// Gather-write a whole message in one syscall. A window frame used
+// to go out as ~16 send()s (frame header, window header, shift
+// header, band count, per-band table, per-band payload); with
+// TCP_NODELAY each became its own segment through virtio-net and
+// its own recv on the host io thread, delaying the next frame.
+static BOOL writev_all(int fd, struct iovec *iov, int count) {
+    while (count > 0) {
+        ssize_t n = writev(fd, iov, count);
         if (n <= 0) { g_send_failed = YES; return NO; }
-        p += n;
-        len -= (size_t)n;
+        while (n > 0 && count > 0) {
+            if ((size_t)n >= iov[0].iov_len) {
+                n -= (ssize_t)iov[0].iov_len;
+                iov++;
+                count--;
+            } else {
+                iov[0].iov_base = (uint8_t *)iov[0].iov_base + n;
+                iov[0].iov_len -= (size_t)n;
+                n = 0;
+            }
+        }
     }
     return YES;
 }
@@ -163,11 +178,11 @@ static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payl
         .seq = g_seq++,
         .payload_size = size
     };
-    if (!send_all(fd, &hdr, sizeof(hdr))) return NO;
-    if (size > 0 && payload) {
-        return send_all(fd, payload, size);
-    }
-    return YES;
+    struct iovec iov[2] = {
+        {&hdr, sizeof(hdr)},
+        {(void *)payload, size},
+    };
+    return writev_all(fd, iov, size > 0 && payload ? 2 : 1);
 }
 
 // Send one window frame, diffing rows against the previous frame of the
@@ -197,12 +212,20 @@ static double g_last_exact_at = 0;
 // self-bounding.
 static BOOL rows_similar(const uint8_t *a, const uint8_t *b, uint32_t w) {
     int bad = 0, total = 0;
+    // Early exit: once bad samples alone exceed the 2% budget for
+    // the whole row the verdict cannot recover. False shift
+    // candidates and genuinely changed rows used to scan every
+    // sampled pixel anyway (the shift search tries up to 384
+    // candidates x 3 probe rows per frame).
+    int budget = (int)((w + 3) / 4) / 50;
     for (uint32_t x = 0; x < w; x += 4) {
         const uint8_t *pa = a + x * 4, *pb = b + x * 4;
         int d0 = (int)pa[0] - pb[0]; if (d0 < 0) d0 = -d0;
         int d1 = (int)pa[1] - pb[1]; if (d1 < 0) d1 = -d1;
         int d2 = (int)pa[2] - pb[2]; if (d2 < 0) d2 = -d2;
-        if (d0 > 24 || d1 > 24 || d2 > 24) bad++;
+        if (d0 > 24 || d1 > 24 || d2 > 24) {
+            if (++bad > budget) return NO;
+        }
         total++;
     }
     return bad * 50 < total;
@@ -381,10 +404,11 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
             prevChanged = (int32_t)i;
         }
     }
-    // Phase 2 (parallel): pack + compress each (now contiguous) band.
-    dispatch_apply(bandCount,
-        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-        ^(size_t bi) {
+    // Phase 2: pack + compress each (now contiguous) band. Parallel
+    // for large spans; a scroll-shift frame's exposed rows are a
+    // small span where dispatch_apply's wakeups cost more than the
+    // encode, so those encode serially on the sync thread.
+    void (^encodeBand)(size_t) = ^(size_t bi) {
         if (!bands[bi].h) return;
         uint32_t dy = bands[bi].y, dh = bands[bi].h;
         size_t spanBytes = (size_t)stride * dh;
@@ -489,7 +513,18 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         bands[bi].data = packed;
         bands[bi].len = (uint32_t)spanBytes;
         bands[bi].flags = 1; // raw
-    });
+    };
+    {
+        size_t dirtyBytes = 0;
+        for (uint32_t i = 0; i < bandCount; i++)
+            dirtyBytes += (size_t)stride * bands[i].h;
+        if (dirtyBytes >= 512 * 1024)
+            dispatch_apply(bandCount,
+                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                encodeBand);
+        else
+            for (uint32_t i = 0; i < bandCount; i++) encodeBand(i);
+    }
     uint32_t changed = 0;
     uint32_t minY = h, maxY = 0;
     size_t payloadBytes = 4;
@@ -522,23 +557,30 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         .version = LSM_PROTO_VERSION, .channel = 2, .type = 0x0103,
         .flags = 0, .seq = g_seq++,
         .payload_size = (uint32_t)(sizeof(fh) + payloadBytes + shiftBytes)};
-    BOOL ok = send_all(fd, &hdr, sizeof(hdr)) &&
-              send_all(fd, &fh, sizeof(fh));
-    if (ok && shiftDy) {
-        int32_t shiftHdr[3] = {shiftDy, (int32_t)shiftY, (int32_t)shiftH};
-        ok = send_all(fd, shiftHdr, sizeof(shiftHdr));
-    }
-    ok = ok && send_all(fd, &changed, 4);
-    for (uint32_t i = 0; ok && i < bandCount; i++) {
+    int32_t shiftHdr[3] = {shiftDy, (int32_t)shiftY, (int32_t)shiftH};
+    uint32_t (*tables)[4] = malloc(sizeof(uint32_t[4]) * bandCount);
+    struct iovec *iov = malloc(sizeof(struct iovec) * (4 + 2 * bandCount));
+    int niov = 0;
+    iov[niov++] = (struct iovec){&hdr, sizeof(hdr)};
+    iov[niov++] = (struct iovec){&fh, sizeof(fh)};
+    if (shiftDy)
+        iov[niov++] = (struct iovec){shiftHdr, sizeof(shiftHdr)};
+    iov[niov++] = (struct iovec){&changed, 4};
+    uint32_t ti = 0;
+    for (uint32_t i = 0; i < bandCount; i++) {
         if (!bands[i].data) continue;
-        uint32_t table[4] = {bands[i].y, bands[i].h, bands[i].len,
-                             bands[i].flags};
-        ok = send_all(fd, table, sizeof(table));
+        tables[ti][0] = bands[i].y; tables[ti][1] = bands[i].h;
+        tables[ti][2] = bands[i].len; tables[ti][3] = bands[i].flags;
+        iov[niov++] = (struct iovec){tables[ti], sizeof(tables[ti])};
+        ti++;
     }
-    for (uint32_t i = 0; ok && i < bandCount; i++) {
+    for (uint32_t i = 0; i < bandCount; i++) {
         if (!bands[i].data) continue;
-        ok = send_all(fd, bands[i].data, bands[i].len);
+        iov[niov++] = (struct iovec){bands[i].data, bands[i].len};
     }
+    BOOL ok = writev_all(fd, iov, niov);
+    free(tables);
+    free(iov);
     for (uint32_t i = 0; i < bandCount; i++) free(bands[i].data);
     free(bands);
     g_stat_frames_sent++;
@@ -924,8 +966,16 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         NSMutableArray *excluded = [NSMutableArray array];
         for (id app in content.applications) {
             NSString *bid = [app bundleIdentifier].lowercaseString ?: @"";
+            // Dock / Control Center are never rootless windows
+            // either (owner-filtered in enumeration, transient
+            // surfaces capture per-window); excluding them keeps
+            // WindowServer from compositing their animated surfaces
+            // into every streamed frame. Exact IDs only: a substring
+            // match could exclude a real app window from the crop.
             if ([bid containsString:@"notificationcenter"] ||
-                [bid containsString:@"widget"])
+                [bid containsString:@"widget"] ||
+                [bid isEqualToString:@"com.apple.dock"] ||
+                [bid isEqualToString:@"com.apple.controlcenter"])
                 [excluded addObject:app];
         }
         if (excluded.count)
@@ -1618,19 +1668,28 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                 inject_window_action((const LsmWindowActionEvent *)payload);
             } else if (hdr.type == 0x0126 && hdr.payload_size >= sizeof(float)) {
                 float d = *(const float *)payload;
+                // Payload word 2 bit0: force a full frame at the
+                // same density (host present-reject storm; its
+                // retained frame was cleared by a geometry race
+                // and dirty spans alone can never heal it).
+                uint32_t flags = hdr.payload_size >= 8
+                    ? ((const uint32_t *)payload)[1] : 0;
                 if (d >= 1.0f && d <= 2.0f) {
-                    if (fabsf(d - g_capture_density) > 0.01f) {
+                    BOOL changed = fabsf(d - g_capture_density) > 0.01f;
+                    if (changed) {
                         g_capture_density = d;
                         NSLog(@"[lsm-guest-agent] capture density -> %.2f", d);
                     }
-                    // Force full frames: at a new geometry the host
-                    // retained frame must be replaced atomically, and
-                    // a same-density resend is the host's full-frame
-                    // request after a present-reject storm (its
-                    // retained frame was cleared by a geometry race
-                    // and dirty spans alone can never heal it).
-                    [g_prev_frames removeAllObjects];
-                    [g_prev_dims removeAllObjects];
+                    // Full frame only on a real density change (new
+                    // geometry must replace the host retained frame
+                    // atomically) or an explicit force. The host's
+                    // periodic same-density resend used to clear the
+                    // diff base every ~30 s, costing a full-frame
+                    // encode/send/decode hitch each time.
+                    if (changed || (flags & 1u)) {
+                        [g_prev_frames removeAllObjects];
+                        [g_prev_dims removeAllObjects];
+                    }
                 }
             } else if (hdr.type == 0x0124 && hdr.payload_size > 0) {
                 // InputText: UTF-8 text (host IME commit) as unicode key events.
@@ -1759,15 +1818,23 @@ int main(int argc, const char *argv[]) {
                     sync_visible_windows(client);
                     if (g_send_failed) break; // host gone; accept anew
 
-                    // Sync macOS clipboard -> Windows host
-                    NSPasteboard *pb = [NSPasteboard generalPasteboard];
-                    if (pb.changeCount != lastPasteboardCount) {
-                        lastPasteboardCount = pb.changeCount;
-                        NSString *str = [pb stringForType:NSPasteboardTypeString];
-                        if (str) {
-                            const char *utf8 = str.UTF8String;
-                            send_frame(client, 3 /* Clipboard */, 0x0201 /* ClipboardData */,
-                                       utf8, (uint32_t)strlen(utf8));
+                    // Sync macOS clipboard -> host, checked at most
+                    // every 100 ms: changeCount every sync tick is
+                    // pasteboard-server traffic on the frame path
+                    // for a change the user makes by hand.
+                    static double lastClipboardCheck = 0;
+                    double nowMedia = CACurrentMediaTime();
+                    if (nowMedia - lastClipboardCheck >= 0.1) {
+                        lastClipboardCheck = nowMedia;
+                        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                        if (pb.changeCount != lastPasteboardCount) {
+                            lastPasteboardCount = pb.changeCount;
+                            NSString *str = [pb stringForType:NSPasteboardTypeString];
+                            if (str) {
+                                const char *utf8 = str.UTF8String;
+                                send_frame(client, 3 /* Clipboard */, 0x0201 /* ClipboardData */,
+                                           utf8, (uint32_t)strlen(utf8));
+                            }
                         }
                     }
 
@@ -1782,7 +1849,26 @@ int main(int argc, const char *argv[]) {
                     // keep the wait at 1 ms for smoothness.
                     BOOL flowing = CACurrentMediaTime() -
                         g_last_frame_sent_at < 0.15;
-                    struct timeval tv = {0, flowing ? 1000 : 8000};
+                    // Under load the next stream frame is already
+                    // dirty when this sync finishes; the fixed 1 ms
+                    // wait then adds straight onto the frame period
+                    // (~3% at 30 fps). Only wait when there is no
+                    // frame waiting to process.
+                    BOOL frameWaiting = NO;
+#if LSM_HAVE_SCK
+                    // Recent input only: without it the sync loop
+                    // idle-throttles stream processing to 25 ms and
+                    // dirty stays set, so skipping the wait would
+                    // spin the loop at idle.
+                    if (g_focus_stream &&
+                        CACurrentMediaTime() - g_last_input_at < 0.5) {
+                        @synchronized (g_focus_stream) {
+                            frameWaiting = g_focus_stream.dirty;
+                        }
+                    }
+#endif
+                    struct timeval tv = {0, frameWaiting ? 0
+                                                  : (flowing ? 1000 : 8000)};
                     select(client + 1, &rfds, NULL, NULL, &tv);
                 }
             }
