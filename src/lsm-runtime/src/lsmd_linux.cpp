@@ -36,6 +36,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -137,6 +138,7 @@ struct Settings{
  std::string rootless_backend="auto"; // auto, x11, wayland (native)
  std::string rootless_scale="auto"; // auto (host monitor DPI) or manual multiplier
  std::string guest_performance="balanced"; // off, balanced, performance (guest visual effects)
+ bool cpu_pinning=true; // pin QEMU vCPU threads to host cores (rootless FPS)
  std::string current_vm; // imported VM chosen in setup; empty = env/default
  std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
@@ -184,6 +186,7 @@ struct Daemon{
      else if(k=="rootless_scale"&&(v=="auto"||(std::atof(v.c_str())>=0.5&&std::atof(v.c_str())<=3)))settings.rootless_scale=v;
      else if(k=="current_vm")settings.current_vm=v;
      else if(k=="guest_performance"&&(v=="off"||v=="balanced"||v=="performance"))settings.guest_performance=v;
+     else if(k=="cpu_pinning"&&(v=="on"||v=="off"))settings.cpu_pinning=(v=="on");
      else if(k=="settings_version"){}
      else known=false;}catch(...){known=false;}
      // Reinstall/update and format migration must not discard settings
@@ -209,7 +212,8 @@ struct Daemon{
      <<"\nrootless_backend="<<settings.rootless_backend
      <<"\nrootless_scale="<<settings.rootless_scale
      <<"\ncurrent_vm="<<settings.current_vm
-     <<"\nguest_performance="<<settings.guest_performance<<"\n";
+     <<"\nguest_performance="<<settings.guest_performance
+     <<"\ncpu_pinning="<<(settings.cpu_pinning?"on":"off")<<"\n";
     for(auto&line:settings.preserved_lines)f<<line<<"\n";
     f.close();if(!f){fs::remove(tmp,ec);return;}}
    fs::rename(tmp,file,ec);
@@ -839,6 +843,7 @@ struct Daemon{
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
     <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
     <<",\"guest_performance\":\""<<settings.guest_performance<<"\""
+    <<",\"cpu_pinning\":"<<(settings.cpu_pinning?"true":"false")
     <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
     <<",\"guest_refresh_rate\":\""<<esc(toml_value(toml,"refresh_rate"))<<"\""
     <<",\"host_scale\":"<<compositor.host_scale()
@@ -864,7 +869,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\",\"guest_refresh_rate\":\"next-start\",\"guest_performance\":\"immediately\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\",\"guest_refresh_rate\":\"next-start\",\"guest_performance\":\"immediately\",\"cpu_pinning\":\"immediately\"}"
     <<"}";
    return o.str();
  }
@@ -1585,6 +1590,12 @@ struct Daemon{
       }
       settings.guest_performance=mode;save_settings();
       send_guest_performance();
+    }
+    if(kv.count("cpu_pinning")){
+      std::string v=kv["cpu_pinning"];
+      if(v!="on"&&v!="off"){code=400;return err_json("cpu pinning must be on or off");}
+      settings.cpu_pinning=(v=="on");save_settings();
+      apply_cpu_pinning(true);
     }
     if(kv.count("guest_resolution")){
       // Guest framebuffer size in vm.toml [display]. 3840x2160 lets
@@ -2492,6 +2503,61 @@ struct Daemon{
      return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display_mode\":\""+settings.display_mode+"\",\"rootless_visible\":"+(compositor.windows_visible()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"present_rejected_total\":"+std::to_string(compositor.present_rejected_total())+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";}
    code=404;return err_json("unknown route: "+method+" "+path);
  }
+
+ // QEMU vCPU thread pinning. Unpinned, the hot vCPUs (WindowServer
+ // and friends) migrate across cores/NUMA nodes and rootless FPS
+ // drops: measured on Arch (40 physical cores, 2 NUMA, 32 vCPUs,
+ // 673x439 rAF target window, Wayland density 1.0) 46.1-47.8 fps
+ // unpinned vs 48.9-49.3 pinned, scale 1.65 42.6 vs 45.6
+ // (2026-12-08). Each vCPU thread gets its own host core; QEMU's
+ // emulator/reims/IO threads share the reserved tail cores so they
+ // do not steal cycles from a vCPU. Re-applied from the idle loop
+ // because reims spawns new graphics threads while running.
+ long long pinned_qemu_pid=0;
+ std::set<long long> pinned_tids;
+ void apply_cpu_pinning(bool force=false){
+   build_cfg();
+   fs::path dir=vm_dir_for(cfg.name);
+   long long pid=0;
+   {std::string t=read_file(dir/"qemu.pid");
+    parse_ll(t.substr(0,t.find_first_of("\r\n")),pid);}
+   if(pid<=0||::kill(static_cast<pid_t>(pid),0)!=0){
+     pinned_qemu_pid=0;pinned_tids.clear();return;
+   }
+   // Only ever touch our QEMU: the pid file could be stale and the
+   // pid reused by an unrelated process.
+   std::string comm=read_file(fs::path("/proc")/std::to_string(pid)/"comm");
+   if(comm.rfind("qemu",0)!=0){pinned_qemu_pid=0;pinned_tids.clear();return;}
+   if(pid!=pinned_qemu_pid){pinned_qemu_pid=pid;pinned_tids.clear();force=true;}
+   long host_cpus=sysconf(_SC_NPROCESSORS_ONLN);
+   if(host_cpus<4)return;
+   long reserve=std::min(8L,std::max(1L,host_cpus/5));
+   long vcpu_cores=host_cpus-reserve;
+   std::error_code ec;
+   fs::path tasks=fs::path("/proc")/std::to_string(pid)/"task";
+   for(auto& e:fs::directory_iterator(tasks,ec)){
+     long long tid=0;
+     if(!parse_ll(e.path().filename().string(),tid)||tid<=0)continue;
+     if(!force&&pinned_tids.count(tid))continue;
+     std::string tcomm=read_file(e.path()/"comm");
+     while(!tcomm.empty()&&(tcomm.back()=='\n'||tcomm.back()=='\r'))tcomm.pop_back();
+     cpu_set_t set;CPU_ZERO(&set);
+     if(settings.cpu_pinning){
+       long long vcpu=-1;
+       if(tcomm.rfind("CPU ",0)==0){
+         auto slash=tcomm.find('/');
+         if(slash!=std::string::npos)
+           parse_ll(tcomm.substr(4,slash-4),vcpu);
+       }
+       if(vcpu>=0)CPU_SET(static_cast<int>(vcpu%vcpu_cores),&set);
+       else for(long c=vcpu_cores;c<host_cpus;++c)CPU_SET(static_cast<int>(c),&set);
+     }else{
+       for(long c=0;c<host_cpus;++c)CPU_SET(static_cast<int>(c),&set);
+     }
+     if(sched_setaffinity(static_cast<pid_t>(tid),sizeof(set),&set)==0)
+       pinned_tids.insert(tid);
+   }
+ }
  void send_rootless_visible(){
    if(!bridge.is_connected())return;
    lsm::proto::RootlessVisibleEvent ev{};
@@ -2574,6 +2640,7 @@ struct Daemon{
      if(settings.display_mode!="window")compositor.set_windows_visible(false);
      send_rootless_visible(); // agent restart defaults to visible
      if(tick%15==7)send_guest_performance(); // agent restart re-applies
+     apply_cpu_pinning(); // pin new QEMU/reims threads as they appear
      if(tick%15==14&&bridge.is_connected())
        desktop_window_set_visible(settings.display_mode=="desktop");
      if(g_stop)break;

@@ -662,6 +662,7 @@ function renderVmSettings(r) {
   $("vm-rootless-backend").value = r.rootless_backend || "auto";
   $("vm-rootless-scale").value = r.rootless_scale || "auto";
   $("vm-guest-performance").value = r.guest_performance || "balanced";
+  $("vm-cpu-pinning").value = r.cpu_pinning === false ? "off" : "on";
   if (r.guest_resolution) $("vm-guest-resolution").value = r.guest_resolution;
   const monitors = (r.monitors || []).map(m =>
     `${m.name} ${m.width}x${m.height} @ ${Number(m.scale || 1).toFixed(2)}x (${Math.round(m.dpi || 96)} DPI)`).join(" · ");
@@ -711,6 +712,17 @@ $("vm-guest-performance").onchange = async () => {
   }).catch(() => ({ ok: false }));
   if (!r.ok) { toast(r.error || "Couldn't save guest performance.", "bad"); await refreshVmSettings(name); return; }
   toast(`Guest performance: ${mode}. Applied immediately.`);
+  await refreshVmSettings(name);
+};
+
+$("vm-cpu-pinning").onchange = async () => {
+  const name = $("vm-select").value;
+  const v = $("vm-cpu-pinning").value;
+  const r = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`, {
+    method: "POST", body: `cpu_pinning=${v}\n`,
+  }).catch(() => ({ ok: false }));
+  if (!r.ok) { toast(r.error || "Couldn't save CPU pinning.", "bad"); await refreshVmSettings(name); return; }
+  toast(`CPU pinning: ${v}. Applied immediately.`);
   await refreshVmSettings(name);
 };
 

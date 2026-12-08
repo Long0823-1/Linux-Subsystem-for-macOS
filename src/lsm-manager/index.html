@@ -135,6 +135,11 @@
               <option value="balanced">Balanced</option>
               <option value="performance">Performance</option>
             </select></div>
+          <div class="row"><div><div class="row-title">CPU pinning</div><div class="row-sub">Pins each QEMU vCPU thread to its own host core and keeps QEMU/reims helper threads on reserved cores. Raises rootless FPS on many-core hosts. Applies immediately.</div></div>
+            <select id="vm-cpu-pinning" aria-label="CPU pinning">
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select></div>
         </div>
       </section>
       <section class="group">

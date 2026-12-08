@@ -32,7 +32,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.20"
+#define LSM_AGENT_VERSION "0.3.21"
 
 #pragma pack(push, 1)
 typedef struct {
