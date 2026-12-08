@@ -111,6 +111,7 @@ void GuestBridge::io_loop() {
             std::lock_guard<std::mutex> lock(send_mutex_);
             sock_ = static_cast<uintptr_t>(s);
         }
+        session_frames_.store(0);
         connected_.store(true);
 
         while (running_.load()) {
@@ -123,6 +124,7 @@ void GuestBridge::io_loop() {
                 break;
             }
             frames_rx_.fetch_add(1);
+            session_frames_.fetch_add(1);
 
             auto msg_type = static_cast<proto::MsgType>(hdr.type);
             if (msg_type == proto::MsgType::WindowCreated || msg_type == proto::MsgType::WindowUpdated) {
@@ -172,6 +174,7 @@ void GuestBridge::io_loop() {
         }
 
         connected_.store(false);
+        session_frames_.store(0);
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
             if (sock_ != INVALID_SOCKET) {

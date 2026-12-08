@@ -467,10 +467,12 @@ struct Daemon{
      return false;
    }
    wake_vm_best_effort();
-   // bridge.is_connected() only means the QEMU hostfwd accepted a TCP
-   // connection; sending before the agent's first frame loses the request
-   // (measured on Arch: events_sent=1, frames_received=0, no window).
-   if(bridge.is_connected()&&bridge.frames_received()>0&&send_launch_app(info))return true;
+   // agent_ready(), not is_connected(): QEMU hostfwd accepts TCP while
+   // macOS is still booting, and cumulative frames_received stays >0
+   // across VM restarts, so the old check sent the launch into the void
+   // after a VM stop (measured 2026-12-08: sent, no window, agent
+   // connected later with nothing opened).
+   if(bridge.agent_ready()&&send_launch_app(info))return true;
 
    bool running=show_running(vm_show(cfg.name));
    if(!running){
@@ -504,7 +506,7 @@ struct Daemon{
      while(std::chrono::steady_clock::now()<deadline){
        if(settings.display_mode=="window")ensure_compositor();
        add_hostfwds();
-       if(bridge.is_connected()&&bridge.frames_received()>0&&send_launch_app(info)){
+       if(bridge.agent_ready()&&send_launch_app(info)){
          daemon_log("launch_app: sent "+info.id+" after guest agent connected");
          return;
        }
@@ -1999,6 +2001,11 @@ struct Daemon{
          qmp=vm.send_qmp_command("{\"execute\":\"query-status\"}",resp);
        }else if(!fs::exists(cfg.system_disk)){
          state="not_installed";
+       }else if(state=="not_installed"){
+         // Disk exists but this daemon never started the VM (e.g. it
+         // stopped while lsmd was restarted): that is stopped, not
+         // not_installed.
+         state="stopped";
        }
      }
      std::ostringstream o;

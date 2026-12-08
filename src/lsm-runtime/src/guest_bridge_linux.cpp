@@ -189,11 +189,12 @@ void GuestBridge::io_loop(){
   // New guest session: window ids from a previous boot are meaningless.
   compositor_.clear_windows();
   last_frame_ts.clear();
+  session_frames_=0;
   connected_=true;
   while(running_){
    proto::FrameHeader hdr{};if(!recv_exact(s,&hdr,sizeof(hdr))||!proto::validate_header(hdr))break;
    payload.resize(hdr.payload_size);if(hdr.payload_size&&!recv_exact(s,payload.data(),hdr.payload_size))break;
-   frames_rx_++;auto type=static_cast<proto::MsgType>(hdr.type);
+   frames_rx_++;session_frames_++;auto type=static_cast<proto::MsgType>(hdr.type);
    if(type==proto::MsgType::WindowCreated||type==proto::MsgType::WindowUpdated){
      if(payload.size()>=sizeof(proto::WindowDescriptor)){proto::WindowDescriptor d{};std::memcpy(&d,payload.data(),sizeof(d));size_t max_title=payload.size()-sizeof(d);size_t tlen=std::min<size_t>(d.title_len,max_title);std::string full(reinterpret_cast<const char*>(payload.data()+sizeof(d)),tlen);
        std::string title=full,identity;
@@ -435,7 +436,7 @@ void GuestBridge::io_loop(){
        if(need>0&&need<=avail)audio_.write_float_pcm(reinterpret_cast<const float*>(payload.data()+sizeof(ah)),ah.frame_count);}
    }
   }
-  connected_=false;screen_recording_=-1;accessibility_=-1;post_event_=-1;
+  connected_=false;session_frames_=0;screen_recording_=-1;accessibility_=-1;post_event_=-1;
   {std::lock_guard<std::mutex> lk(version_mutex_);agent_version_.clear();}
   // Guest gone (stop/restart/crash): do not keep listing its windows.
   compositor_.clear_windows();

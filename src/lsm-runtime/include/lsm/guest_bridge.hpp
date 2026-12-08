@@ -28,6 +28,11 @@ public:
     void stop();
 
     bool is_connected() const noexcept { return connected_.load(); }
+    // TCP connect alone is not readiness: QEMU hostfwd accepts the
+    // connection while macOS is still booting and the agent is not
+    // listening yet, so frames sent then are lost. Ready means the
+    // agent has actually sent a frame on this connection.
+    bool agent_ready() const noexcept { return connected_.load() && session_frames_.load() > 0; }
     // -1 unknown, 0 denied (user must grant in macOS Settings), 1 granted
     int screen_recording() const noexcept { return screen_recording_.load(); }
     int accessibility() const noexcept { return accessibility_.load(); }
@@ -67,6 +72,7 @@ private:
     std::atomic<int> post_event_{-1};
     std::atomic<bool> connected_{false};
     std::atomic<uint64_t> frames_rx_{0};
+    std::atomic<uint64_t> session_frames_{0};
     std::atomic<uint64_t> guest_stream_complete_{0};
     std::atomic<uint64_t> guest_win_complete_{0};
     std::atomic<uint64_t> guest_coalesced_{0};
