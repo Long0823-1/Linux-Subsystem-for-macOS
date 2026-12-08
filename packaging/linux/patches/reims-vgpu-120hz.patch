@@ -1,0 +1,87 @@
+LSM patch for steelbrain/reims-vgpu (base 43208fdfd): let a VM's set
+refresh rate stand above the host screen's, so the guest display can run
+at 120 Hz on a 60 Hz panel. WindowServer work slipping past one 60 Hz
+vblank quantizes rootless capture to ~30 fps; a 120 Hz guest grid
+measured 41-48 fps presented (Wayland, density 1.0) vs 30-35 at 60 Hz.
+
+- reims-vgpu-graphics: fixed_rate_mode clamp is skipped only when
+  REIMS_VGPU_ALLOW_HIGH_REFRESH=1 in the QEMU process environment.
+- reims-ctl: pushes that variable whenever vm.toml sets refresh_rate
+  (the vm.toml setting is the opt-in), beside
+  REIMS_VGPU_WINDOW_REFRESH_RATE.
+- reims-vgpu: HeadlessScreen honours the set rate too (was window-only),
+  so headless starts get the same guest rate.
+
+Applied by packaging/linux/install-reims.sh; set the rate per VM with
+lsmd's guest_refresh_rate setting (120 recommended) or
+`reims-ctl set <vm> --refresh-rate 120`.
+
+diff --git a/crates/reims-ctl/src/qemu.rs b/crates/reims-ctl/src/qemu.rs
+index dc2ded25a..11ee4af1e 100644
+--- a/crates/reims-ctl/src/qemu.rs
++++ b/crates/reims-ctl/src/qemu.rs
+@@ -312,6 +312,9 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
+     }
+     if let Some(hz) = c.display.refresh_rate.filter(|_| library) {
+         env.push(("REIMS_VGPU_WINDOW_REFRESH_RATE".into(), hz.to_string()));
++        // LSM patch: a rate set for the VM stands even above the host
++        // screen's (a 120 Hz guest display on a 60 Hz panel).
++        env.push(("REIMS_VGPU_ALLOW_HIGH_REFRESH".into(), "1".into()));
+     }
+     if library && c.profile.gpu_choice(ctx.host) {
+         let dri_prime = c.gpu.dri_prime()?;
+diff --git a/crates/reims-vgpu-graphics/src/display.rs b/crates/reims-vgpu-graphics/src/display.rs
+index 70622867b..b619b74f1 100644
+--- a/crates/reims-vgpu-graphics/src/display.rs
++++ b/crates/reims-vgpu-graphics/src/display.rs
+@@ -331,6 +331,23 @@ fn larger_mode(first: Mode, room: u64) -> Option<Mode> {
+     )
+ }
+ 
++/// Whether `REIMS_VGPU_ALLOW_HIGH_REFRESH` lets a set refresh rate above the
++/// host screen's stand (LSM patch): the guest then runs its display clock
++/// faster than the host panel, which a rootless capture pipeline wants --
++/// WindowServer work that slips past one 60 Hz vblank quantizes to ~30 fps,
++/// while a 120 Hz guest grid lets it present at 40-60. Read once.
++fn allow_high_refresh() -> bool {
++    use std::sync::OnceLock;
++    static ALLOW: OnceLock<bool> = OnceLock::new();
++    *ALLOW.get_or_init(|| {
++        std::env::var("REIMS_VGPU_ALLOW_HIGH_REFRESH").is_ok_and(|v| {
++            ["1", "true", "yes", "on"]
++                .iter()
++                .any(|w| v.trim().eq_ignore_ascii_case(w))
++        })
++    })
++}
++
+ /// The first mode of a display whose rate is set to `fixed` ([`Screen::fixed_rate`]), in
+ /// thousandths of a hertz, where its screen offers `mode`: `mode` at `fixed`, or at `mode`'s
+ /// own rate where `fixed` is above it, as the host's screen keeps running at its own and shows
+@@ -338,7 +355,7 @@ fn larger_mode(first: Mode, room: u64) -> Option<Mode> {
+ /// display offers is at that one ([`offered_modes`]). Whether `fixed` was above the screen's
+ /// rate, and so lowered to it, comes back beside the mode.
+ pub fn fixed_rate_mode(mode: Mode, fixed: u32) -> (Mode, bool) {
+-    let clamped = mode.refresh_mhz > 0 && fixed > mode.refresh_mhz;
++    let clamped = mode.refresh_mhz > 0 && fixed > mode.refresh_mhz && !allow_high_refresh();
+     let refresh_mhz = if clamped { mode.refresh_mhz } else { fixed };
+     (
+         Mode {
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 323eae852..89fdfdd03 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -6755,6 +6755,13 @@ impl Screen for HeadlessScreen {
+         self.mode
+     }
+ 
++    /// The VM's refresh rate where one is set, as a window's screen gives it
++    /// (LSM patch): a headless display offers it too, at most its mode's
++    /// rate unless `REIMS_VGPU_ALLOW_HIGH_REFRESH` lets it stand higher.
++    fn fixed_rate(&self) -> Option<u32> {
++        reims_vgpu_window::env::settings().refresh_mhz
++    }
++
+     fn scanout(&self, scanout: Option<Scanout>) {
+         *self.shown.scanout.lock() = scanout;
+     }

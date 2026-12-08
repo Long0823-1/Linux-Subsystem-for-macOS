@@ -836,6 +836,7 @@ struct Daemon{
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
     <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
     <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
+    <<",\"guest_refresh_rate\":\""<<esc(toml_value(toml,"refresh_rate"))<<"\""
     <<",\"host_scale\":"<<compositor.host_scale()
     <<",\"effective_scale\":"<<compositor.effective_scale()
     <<",\"guest_density\":"<<compositor.guest_density()
@@ -859,7 +860,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\",\"guest_refresh_rate\":\"next-start\"}"
     <<"}";
    return o.str();
  }
@@ -1605,6 +1606,22 @@ struct Daemon{
       {std::ofstream f(tmp,std::ios::trunc);f<<out;if(!f){code=500;return err_json("could not write vm.toml");}}
       std::error_code ec;fs::rename(tmp,toml_path,ec);
       if(ec){code=500;return err_json("could not replace vm.toml");}
+    }
+    if(kv.count("guest_refresh_rate")){
+      // Guest display refresh rate in vm.toml [display] refresh_rate.
+      // A rate above the 60 Hz host panel (reims-vgpu LSM patch lets
+      // the set rate stand above the screen's) keeps WindowServer
+      // work from quantizing rootless capture to ~30 fps: measured
+      // presented rAF target (Wayland, density 1.0) 30-35 fps at
+      // 60 Hz, 41-48 at 120 Hz, 46-50 at 240 Hz, so 240 is the
+      // recommended setting. "auto" clears it back to the host
+      // screen's rate.
+      std::string rate=kv["guest_refresh_rate"];
+      static const char* allowed[]={"auto","60","90","120","144","240"};
+      bool ok=false;for(auto a:allowed)if(rate==a)ok=true;
+      if(!ok){code=400;return err_json("guest refresh rate must be one of auto, 60, 90, 120, 144, 240");}
+      std::string out;int rc=provisioner.reims("set "+name+" --refresh-rate "+rate,&out);
+      if(rc!=0){code=409;return err_json("Could not save guest refresh rate: "+failure_detail(out,rc,"reims-ctl set"));}
     }
     if(kv.count("cpus")||kv.count("memory_mib")){
        std::string toml=read_file(dir/"vm.toml");

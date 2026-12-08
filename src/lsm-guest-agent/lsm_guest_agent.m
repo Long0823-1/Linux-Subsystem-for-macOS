@@ -32,7 +32,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.17"
+#define LSM_AGENT_VERSION "0.3.18"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -1255,8 +1255,9 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 // trigger files under ~/.local/share/lsm/ select capture variants
 // at stream creation so supply rates can be A/B measured on the
 // live guest without rebuilding: fps-display-primary (display
-// stream instead of per-window), fps-interval60, fps-queue3,
-// fps-srgb, fps-capres-best, fps-capres-nominal. Cached 1 s.
+// stream instead of per-window), fps-interval60, fps-interval240,
+// fps-queue3, fps-queue10, fps-srgb, fps-capres-best,
+// fps-capres-nominal. Cached 1 s.
 static BOOL lsm_trigger(NSString *name) {
     static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
     static NSDate *cacheAt = nil;
@@ -1433,14 +1434,17 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
-        // 120 Hz minimum interval + queueDepth 6: the guest
-        // display is 60 Hz, but a 60 Hz interval quantizes SCK
-        // delivery to the display tick and a 3-deep pool lets
-        // WindowServer stall on the buffer the agent is encoding.
-        // Latest frame still wins in the callback.
-        cfg.minimumFrameInterval =
-            CMTimeMake(1, lsm_trigger(@"fps-interval60") ? 60 : 120);
-        cfg.queueDepth = lsm_trigger(@"fps-queue3") ? 3 : 6;
+        // 240 Hz minimum interval + queueDepth 6: with the guest
+        // display at 240 Hz (guest_refresh_rate), a 120 Hz interval
+        // quantizes SCK delivery below what WindowServer produces
+        // (measured presented rAF 45.3 -> 46.9-48.4 fps, Wayland
+        // density 1.0); a 3-deep pool lets WindowServer stall on
+        // the buffer the agent is encoding. Latest frame still
+        // wins in the callback.
+        cfg.minimumFrameInterval = CMTimeMake(1,
+            lsm_trigger(@"fps-interval60") ? 60 : 240);
+        cfg.queueDepth = lsm_trigger(@"fps-queue3") ? 3
+            : lsm_trigger(@"fps-queue10") ? 10 : 6;
         lsm_apply_capture_variants(cfg);
         if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
             [cfg setValue:@YES forKey:@"shouldBeOpaque"];
@@ -1580,7 +1584,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
             nws.highRate = key.unsignedLongLongValue == focusedWid;
-            nws.rateHz = nws.highRate ? 120
+            nws.rateHz = nws.highRate ? 240
                 : (lsm_trigger(@"fps-unfocused2") ? 2
                    : lsm_trigger(@"fps-unfocused5") ? 5 : 10);
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
@@ -1595,8 +1599,9 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.minimumFrameInterval = CMTimeMake(1,
                 (nws.highRate && lsm_trigger(@"fps-interval60"))
                     ? 60 : nws.rateHz);
-            cfg.queueDepth = (nws.highRate &&
-                !lsm_trigger(@"fps-queue3")) ? 6 : 3;
+            cfg.queueDepth = !nws.highRate ? 3
+                : lsm_trigger(@"fps-queue3") ? 3
+                : lsm_trigger(@"fps-queue10") ? 10 : 6;
             lsm_apply_capture_variants(cfg);
             // Normal windows are opaque apart from the rounded
             // corners, which the host masks itself; opaque capture
