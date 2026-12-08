@@ -472,6 +472,9 @@ struct RootlessCompositor::Impl{
    int drawn_w=0,drawn_h=0; // X11 client size at last full draw
    std::vector<uint8_t> x_scale_buf; // reused X11 scaled-draw buffer
    uint32_t pend_shift_y=0,pend_shift_h=0;bool pend_shift_valid=false;
+   // Banded frame whose count_frame band arrived deferred: count
+   // it only when the final band actually commits.
+   bool pend_present_count=false;
    bool needs_full_frame=true;
    bool host_placed=false;
    uint32_t wl_damage_y=0,wl_damage_h=0;
@@ -498,8 +501,8 @@ struct RootlessCompositor::Impl{
  // whole frame. Putting only the dirty rows through XPutImage is the
  // X11 frame-rate lever: a full-frame put ships ~3.3 MB through the
  // X socket (plus Xwayland's copy) even when only the text area moved.
- void draw_locked(Entry& e,uint32_t dirty_y=0,uint32_t dirty_h=0){
-   if(!dpy||!e.win||e.pixels.empty()||e.pw==0||e.ph==0)return;
+ bool draw_locked(Entry& e,uint32_t dirty_y=0,uint32_t dirty_h=0){
+   if(!dpy||!e.win||e.pixels.empty()||e.pw==0||e.ph==0)return false;
    // Scale the guest frame to the host window size (manual scale / guest
    // density mismatch); nearest-neighbour keeps text edges crisp.
    int tw=e.client_w>0?e.client_w:static_cast<int>(e.pw);
@@ -570,11 +573,12 @@ struct RootlessCompositor::Impl{
    }
    XImage* img=x.create_image(dpy,x_argb_visual?x_argb_visual:x.default_visual(dpy,screen),
        static_cast<unsigned>(x_argb_visual?x_argb_depth:x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
-   if(!img)return;
+   if(!img)return false;
    x.put_image(dpy,e.win,e.gc,img,0,0,host_offset_x(e),dy0+host_offset_y(e),iw,ih);
    img->data=nullptr; // buffer owned by the entry, never by XImage
    x.destroy_image(img); x.flush(dpy);
    e.drawn_w=tw;e.drawn_h=th;
+   return true;
  }
  // ---- Native Wayland backend state/methods ----
  std::string backend_pref="auto",active_backend,started_pref,backend_note;
@@ -582,6 +586,7 @@ struct RootlessCompositor::Impl{
  std::atomic<double> detected_host_scale{1.0},guest_density_v{1.0};
  std::atomic<uint64_t> presented_total_v{0};
  std::atomic<uint64_t> present_rejected_v{0};
+ std::atomic<uint64_t> wl_buffer_busy_drops_v{0};
  std::atomic<bool> ime_active_v{false};
  double manual_scale() const {
    if(scale_pref=="auto")return 0;
@@ -1494,9 +1499,9 @@ struct RootlessCompositor::Impl{
    wl.display_flush(wl_dpy);
    return true;
  }
- void wl_present_locked(Entry& e){
-   if(e.host_minimized)return; // taskbar keeps icon; present on restore
-   if(!wl_dpy||!e.wl_surface||!e.wl_configured||e.pixels.empty()||!e.pw||!e.ph)return;
+ bool wl_present_locked(Entry& e){
+   if(e.host_minimized)return false; // taskbar keeps icon; present on restore
+   if(!wl_dpy||!e.wl_surface||!e.wl_configured||e.pixels.empty()||!e.pw||!e.ph)return false;
    size_t size=static_cast<size_t>(e.stride)*e.ph;
    // Pick a free reusable buffer (double buffering); if both are still
    // held by the compositor, drop this frame instead of allocating.
@@ -1504,11 +1509,13 @@ struct RootlessCompositor::Impl{
    for(int i=0;i<3;++i){int c=(e.wl_buf_next+i)%3;
      if(!e.wl_bufs[c].busy){idx=c;break;}}
    if(idx<0){
-     // Retained frame advanced while both buffers are compositor-held.
-     // Mark both buffers fully pending or the next reuse copies only a
+     // Retained frame advanced while all buffers are compositor-held.
+     // Mark buffers fully pending or the next reuse copies only a
      // later dirty span and stale/repeated rows remain on screen.
+     // Counted: this drop used to be invisible in presented/rejected.
+     ++wl_buffer_busy_drops_v;
      for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
-     return;
+     return false;
    }
    e.wl_buf_next=(idx+1)%3;
    auto&b=e.wl_bufs[idx];
@@ -1521,14 +1528,14 @@ struct RootlessCompositor::Impl{
    }
    if(!b.buffer){
      b.fd=::memfd_create("lsm-wayland-frame",MFD_CLOEXEC);
-     if(b.fd<0)return;
-     if(::ftruncate(b.fd,static_cast<off_t>(size))!=0){::close(b.fd);b.fd=-1;return;}
+     if(b.fd<0)return false;
+     if(::ftruncate(b.fd,static_cast<off_t>(size))!=0){::close(b.fd);b.fd=-1;return false;}
      b.map=::mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_SHARED,b.fd,0);
-     if(b.map==MAP_FAILED){::close(b.fd);b.fd=-1;b.map=nullptr;return;}
+     if(b.map==MAP_FAILED){::close(b.fd);b.fd=-1;b.map=nullptr;return false;}
      b.size=size;
      WlProxy* pool=wl.proxy_marshal_flags(wl_shm,0,wl.shm_pool_i,1,0,nullptr,b.fd,
                                           static_cast<int32_t>(size));
-     if(!pool)return;
+     if(!pool)return false;
      // ARGB8888 = 0: guest BGRA bytes map directly and alpha is
      // honoured, so the macOS rounded corners/shadow show instead of
      // a square opaque edge (XRGB ignored alpha).
@@ -1536,7 +1543,7 @@ struct RootlessCompositor::Impl{
          static_cast<int32_t>(e.pw),static_cast<int32_t>(e.ph),
          static_cast<int32_t>(e.stride),0u);
      wl.proxy_marshal_flags(pool,1,nullptr,1,1);
-     if(!b.buffer)return;
+     if(!b.buffer)return false;
      b.pw=e.pw;b.ph=e.ph;b.stride=e.stride;
      b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true; // fresh: copy all rows
      static void (*buffer_listener[])(void)={
@@ -1656,6 +1663,7 @@ struct RootlessCompositor::Impl{
                             0,0,static_cast<int32_t>(e.pw),static_cast<int32_t>(e.ph));
    wl.proxy_marshal_flags(e.wl_surface,6,nullptr,wl_compositor_version,0);
    wl.display_flush(wl_dpy);
+   return true;
  }
 
  // Minimize the HOST window only: the guest window stays on screen
@@ -2196,6 +2204,7 @@ double RootlessCompositor::effective_scale() const {
 double RootlessCompositor::guest_density() const {return impl_->guest_density_v.load();}
 uint64_t RootlessCompositor::presented_total() const {return impl_->presented_total_v.load();}
 uint64_t RootlessCompositor::present_rejected_total() const {return impl_->present_rejected_v.load();}
+uint64_t RootlessCompositor::wl_buffer_busy_drops_total() const {return impl_->wl_buffer_busy_drops_v.load();}
 bool RootlessCompositor::ime_active() const {return impl_->ime_active_v.load();}
 void RootlessCompositor::refresh_windows(){
  if(!impl_->windows_visible.load())return; // Desktop mode: stay hidden
@@ -2607,14 +2616,25 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    uint32_t uy1=std::max(e.last_dirty_y+e.last_dirty_h,y0+(ch?ch:h));
    e.last_dirty_y=uy;e.last_dirty_h=uy1-uy;
  }
- if(count_frame&&impl_->windows_visible.load()){++e.frames;++impl_->presented_total_v;}
+ // Presented counts on commit success, not on frame arrival:
+ // a frame whose Wayland buffers were all compositor-held (or
+ // whose window is minimized/hidden) never reached the screen.
+ // Banded frames count on the final band (count_frame rides the
+ // first band, defer_present the rest).
+ if(count_frame&&defer_present)e.pend_present_count=true;
  // Density from normal windows only: a 50px menu pill once skewed
  // guest_density to 0.055 and with it the capture-density request.
  if(e.desc.bounds.width>=200&&!(e.desc.style_flags&0x20))
    impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
- if(!defer_present&&impl_->windows_visible.load()&&!e.host_minimized){
-   if(impl_->use_wayland())impl_->wl_present_locked(e);
-   else impl_->draw_locked(e,e.last_dirty_y,e.last_dirty_h);
+ if(!defer_present){
+   bool want_count=(count_frame||e.pend_present_count)&&
+       impl_->windows_visible.load()&&!e.host_minimized;
+   e.pend_present_count=false;
+   if(impl_->windows_visible.load()&&!e.host_minimized){
+     bool committed=impl_->use_wayland()?impl_->wl_present_locked(e)
+         :impl_->draw_locked(e,e.last_dirty_y,e.last_dirty_h);
+     if(committed&&want_count){++e.frames;++impl_->presented_total_v;}
+   }
  }
  return true;
 }

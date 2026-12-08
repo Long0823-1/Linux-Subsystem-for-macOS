@@ -138,8 +138,16 @@ public:
     bool shift_retained_frame(uint64_t window_id, uint32_t width,
                               uint32_t height, int32_t dy,
                               uint32_t region_y, uint32_t region_h);
-    uint64_t presented_total() const;  // frames presented, all windows
+    // Frames actually committed to the host surface (Wayland
+    // wl_surface.commit / X11 put), all windows. Counted on
+    // commit success since 0.3.22; before that it incremented
+    // before presenting, so buffer-held drops were invisible.
+    uint64_t presented_total() const;
     uint64_t present_rejected_total() const; // stale-geometry drops
+    // Wayland presents dropped because all 3 shm buffers were
+    // still compositor-held (retained frame advanced, screen did
+    // not). Always 0 on the X11 backend.
+    uint64_t wl_buffer_busy_drops_total() const;
     bool ime_active() const;           // host text-input-v3 bound+enabled
 
     // Benchmarks real DirectComposition hardware frame submission latency (microseconds)

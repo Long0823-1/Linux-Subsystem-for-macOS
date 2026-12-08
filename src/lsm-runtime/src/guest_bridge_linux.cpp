@@ -415,6 +415,19 @@ void GuestBridge::io_loop(){
      else if(msg.find("accessibility=denied")!=std::string::npos)accessibility_=0;
      if(msg.find("post_event=granted")!=std::string::npos)post_event_=1;
      else if(msg.find("post_event=denied")!=std::string::npos)post_event_=0;
+     auto counter=[&](const char* key,std::atomic<uint64_t>& dst){
+       auto p=msg.find(key);if(p==std::string::npos)return;
+       try{dst=std::stoull(msg.substr(p+std::strlen(key)));}catch(...){}
+     };
+     counter("stream_complete=",guest_stream_complete_);
+     counter("win_complete=",guest_win_complete_);
+     counter("coalesced=",guest_coalesced_);
+     counter("sent=",guest_frames_sent_);
+     counter("dirty_rect_seen=",guest_dirty_rect_seen_);
+     counter("dirty_rect_full=",guest_dirty_rect_full_);
+     counter("dirty_rect_used=",guest_dirty_rect_used_);
+     counter("dirty_rect_rows=",guest_dirty_rect_rows_);
+     counter("dirty_rect_frame_rows=",guest_dirty_rect_frame_rows_);
    }else if(type==proto::MsgType::ClipboardData){
      if(!payload.empty())clipboard_.set_host_text(std::string(reinterpret_cast<const char*>(payload.data()),payload.size()));
    }else if(type==proto::MsgType::AudioPcmOut){

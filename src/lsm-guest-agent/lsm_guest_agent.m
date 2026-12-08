@@ -27,12 +27,28 @@
 #include <stdint.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <zlib.h>
 #include <compression.h>
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.21"
+#define LSM_AGENT_VERSION "0.3.22"
+
+// Self-pipe waking the sync loop the moment an SCK complete frame
+// lands. The pacing select() only watched the host socket, so a
+// frame arriving during the 1 ms flowing wait (or the 8 ms idle
+// wait) sat until the wait expired -- mean ~0.5 ms added to every
+// frame period at ~50 fps. The callback writes one byte
+// (non-blocking; a full pipe already means "wake up").
+static int g_wake_pipe[2] = {-1, -1};
+static void lsm_wake_sync_loop(void) {
+    if (g_wake_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t r = write(g_wake_pipe[1], &b, 1);
+        (void)r;
+    }
+}
 
 #pragma pack(push, 1)
 typedef struct {
@@ -267,6 +283,15 @@ static double g_stat_proc_ms = 0;
 static uint64_t g_stat_band_rle = 0, g_stat_band_zlib = 0, g_stat_band_raw = 0;
 static uint64_t g_stat_band_lz4 = 0;
 static uint64_t g_stat_identical = 0;
+// Cumulative SCK dirty-rect diff limiting (see LsmWindowStream):
+// frames where the row diff was restricted, and the rows it had
+// to scan vs the full frame rows, so the host API can show
+// whether dirty rects actually narrow the diff on this guest.
+static uint64_t g_dirty_rect_seen_total = 0;
+static uint64_t g_dirty_rect_full_total = 0;
+static uint64_t g_dirty_rect_used_total = 0;
+static uint64_t g_dirty_rect_rows_total = 0;
+static uint64_t g_dirty_rect_frame_rows_total = 0;
 static uint64_t g_stat_dirty_rows = 0, g_stat_frame_rows = 0;
 static uint64_t g_stat_shifts = 0;
 static double g_last_shift_at = 0; // mach seconds
@@ -344,10 +369,15 @@ static uint8_t *pooled_buffer(uint8_t **bufs, size_t *caps,
     return bufs[idx];
 }
 
+// dirtyY1 > dirtyY0 restricts the row diff to [dirtyY0, dirtyY1)
+// (SCK dirty rects, already unioned across coalesced frames and
+// expanded by the caller). Rows outside are known unchanged, so
+// prev/host retained rows there stay valid. dirtyY1 == 0 = full.
 static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                                       uint32_t h, const uint8_t *pixels,
                                       size_t srcStride,
-                                      uint64_t capturedUs) {
+                                      uint64_t capturedUs,
+                                      uint32_t dirtyY0, uint32_t dirtyY1) {
     if (!w || !h || !pixels) return YES;
     NSDate *procStart = [NSDate date];
     uint32_t stride = w * 4;
@@ -367,6 +397,21 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     }
     uint8_t *prev = prevBuf.mutableBytes;
     size_t totalBytes = (size_t)stride * h;
+    BOOL dirtyRestricted = havePrev && dirtyY1 > dirtyY0 && dirtyY0 < h;
+    if (dirtyRestricted) {
+        if (dirtyY1 > h) dirtyY1 = h;
+        // A range covering (nearly) the whole frame buys nothing;
+        // keep the shift search and full diff for scroll frames.
+        if (dirtyY1 - dirtyY0 >= h - 16) {
+            dirtyRestricted = NO;
+            g_dirty_rect_full_total++;
+        }
+        else {
+            g_dirty_rect_used_total++;
+            g_dirty_rect_rows_total += dirtyY1 - dirtyY0;
+            g_dirty_rect_frame_rows_total += h;
+        }
+    }
     // Scroll-shift encoding: during a scroll most rows are the
     // previous frame shifted vertically. Re-encoding them as RLE
     // cost ~25 MB/s on the link plus guest encode and host decode/
@@ -382,7 +427,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     // up-to-378-candidate search burned encode time every frame
     // that WindowServer needed for the next complete frame.
     double nowMedia = CACurrentMediaTime();
-    if (havePrev && totalBytes >= 256 * 1024 && h >= 200 &&
+    if (havePrev && !dirtyRestricted && totalBytes >= 256 * 1024 && h >= 200 &&
         (nowMedia - g_last_input_at < 1.0 ||
          nowMedia - g_last_shift_at < 1.0)) {
         uint32_t probe = h / 2;
@@ -507,6 +552,8 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         int32_t firstChanged = -1, lastChangedAll = -1;
         BOOL overflow = NO;
         for (uint32_t y = yStart; y < yEnd; y++) {
+            if (dirtyRestricted && (y < dirtyY0 || y >= dirtyY1))
+                continue; // SCK says unchanged; prev already matches
             BOOL changedRow;
             if (shiftDy && y >= shiftY && y < shiftY + shiftH)
                 changedRow = !rows_similar(
@@ -806,12 +853,12 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
 static BOOL send_window_frame_strided(int fd, uint64_t wid, uint32_t w,
                                       uint32_t h, const uint8_t *pixels,
                                       size_t srcStride) {
-    return send_window_frame_strided_ts(fd, wid, w, h, pixels, srcStride, 0);
+    return send_window_frame_strided_ts(fd, wid, w, h, pixels, srcStride, 0, 0, 0);
 }
 static BOOL send_window_frame_ts(int fd, uint64_t wid, uint32_t w, uint32_t h,
                               const uint8_t *pixels, uint64_t capturedUs) {
     return send_window_frame_strided_ts(fd, wid, w, h, pixels,
-                                        (size_t)w * 4, capturedUs);
+                                        (size_t)w * 4, capturedUs, 0, 0);
 }
 static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
                               const uint8_t *pixels) {
@@ -1377,6 +1424,8 @@ static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
 @property (nonatomic) double lastProcessAt; // mach seconds, unfocused gate
 @property (nonatomic) int identicalStreak;  // processed frames dropped identical
 @property (nonatomic) int rateHz;           // configured minimumFrameInterval rate
+@property (nonatomic) CGRect dirtyUnion;     // union of SCK dirty rects since last process
+@property (nonatomic) BOOL dirtyUnionValid;  // NO = diff the whole frame
 @end
 @implementation LsmWindowStream
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb
@@ -1400,21 +1449,77 @@ static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
     }
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
+    // SCK dirty rects for this frame. They describe change vs the
+    // previously *delivered* frame, while our diff base is the
+    // last *processed* frame; when frames coalesce, the union
+    // across every skipped frame is what bounds the diff, so
+    // merge into the stored union instead of replacing it. Any
+    // parse failure invalidates the union (full diff, safe).
+    CGRect frameDirty = CGRectNull;
+    BOOL frameDirtyOk = NO;
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        NSDictionary *att = (__bridge NSDictionary *)
+            CFArrayGetValueAtIndex(attachments, 0);
+        id rects = att[SCStreamFrameInfoDirtyRects];
+        if ([rects isKindOfClass:[NSArray class]] &&
+            [rects count] > 0) {
+            frameDirtyOk = YES;
+            for (id item in rects) {
+                CGRect r = CGRectNull;
+                if ([item isKindOfClass:[NSDictionary class]]) {
+                    if (!CGRectMakeWithDictionaryRepresentation(
+                            (__bridge CFDictionaryRef)item, &r))
+                        frameDirtyOk = NO;
+                } else if ([item isKindOfClass:[NSValue class]]) {
+                    r = [item rectValue];
+                } else frameDirtyOk = NO;
+                if (frameDirtyOk && !CGRectIsEmpty(r))
+                    frameDirty = CGRectIsNull(frameDirty)
+                        ? r : CGRectUnion(frameDirty, r);
+            }
+            if (CGRectIsNull(frameDirty)) frameDirtyOk = NO;
+        }
+    }
     // Retain the pixel buffer instead of copying the whole display
     // frame (22 MB at 4K backing) on every callback; the sync loop
     // crops windows straight out of it under the lock.
     size_t w = CVPixelBufferGetWidth(pb);
     size_t h = CVPixelBufferGetHeight(pb);
     if (w == 0 || h == 0) return;
+    if (frameDirtyOk) {
+        g_dirty_rect_seen_total++;
+        static int dirtyLogCount = 0;
+        if (dirtyLogCount < 5) {
+            dirtyLogCount++;
+            NSLog(@"[lsm-guest-agent] dirty rect sample wid=%llu frame=%zux%zu size=%.0fx%.0f density=%.2f union=%@",
+                  self.wid, w, h, self.size.width, self.size.height,
+                  self.density,
+                  NSStringFromRect(NSRectFromCGRect(frameDirty)));
+        }
+    }
     CVPixelBufferRetain(pb);
     @synchronized (self) {
-        if (self.dirty) self.coalescedCount++;
+        BOOL wasDirty = self.dirty;
+        if (wasDirty) self.coalescedCount++;
         if (self.latestBuffer) CVPixelBufferRelease(self.latestBuffer);
         self.latestBuffer = pb;
         self.frameW = (uint32_t)w;
         self.frameH = (uint32_t)h; self.dirty = YES; self.frameCount++;
         self.lastCompleteAt = [NSDate date];
+        if (!frameDirtyOk) {
+            self.dirtyUnionValid = NO;
+        } else if (self.dirtyUnionValid) {
+            self.dirtyUnion = CGRectUnion(self.dirtyUnion, frameDirty);
+        } else if (!wasDirty) {
+            // First frame after a process: union starts fresh.
+            // dirtyUnionValid==NO with a frame already pending
+            // means an earlier frame in this batch had no rects,
+            // so stay invalid (full diff) for this batch.
+            self.dirtyUnion = frameDirty;
+            self.dirtyUnionValid = YES;
+        }
     }
+    lsm_wake_sync_loop();
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     NSLog(@"[lsm-guest-agent] display stream stopped error=%@", error);
@@ -1639,9 +1744,21 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
             nws.highRate = key.unsignedLongLongValue == focusedWid;
+            // Unfocused streams at 2 Hz by default: every
+            // unfocused complete frame costs WindowServer a
+            // composite that directly subtracts from the focused
+            // window's supply. Measured 2026-12-08 (673x439 rAF,
+            // Wayland density 1.0, one unfocused window):
+            // unfocused 10 Hz -> presented 50.1, 5 Hz -> 54.5,
+            // 2 Hz -> 56.7, focused-only -> 58.0. 2 Hz keeps
+            // unfocused windows visibly alive (and the identical
+            // process gate already coalesced them to 2 Hz)
+            // without giving back the focused rate. Diagnostic
+            // triggers fps-unfocused5 / fps-unfocused10 restore
+            // the higher rates.
             nws.rateHz = nws.highRate ? 240
-                : (lsm_trigger(@"fps-unfocused2") ? 2
-                   : lsm_trigger(@"fps-unfocused5") ? 5 : 10);
+                : (lsm_trigger(@"fps-unfocused10") ? 10
+                   : lsm_trigger(@"fps-unfocused5") ? 5 : 2);
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
             SCContentFilter *filter = [[SCContentFilter alloc]
                 initWithDesktopIndependentWindow:target];
@@ -1796,6 +1913,26 @@ static void maybe_run_per_window_probe(void) {
 #endif
 }
 
+// Time-based cadence gate replacing tick-count throttles. The
+// tick-count versions assumed a ~16.7 ms tick (menu 1/6 = 100 ms,
+// other transient 1/30 = 500 ms, descriptor heartbeat 1/120 =
+// 2 s), but the 1 ms pacing wait made ticks ~3-5 ms, so every
+// throttle fired 3-4.5x more often than intended and the extra
+// enumeration/capture work jittered the frame path. Keyed by
+// window id + cadence class; returns YES (and stamps) when due.
+static BOOL lsm_cadence_due(uint64_t wid, int cls, double interval) {
+    static NSMutableDictionary<NSNumber *, NSNumber *> *last = nil;
+    if (!last) last = [NSMutableDictionary dictionary];
+    NSNumber *key = @(wid * 8 + (uint64_t)cls);
+    double now = CACurrentMediaTime();
+    NSNumber *prev = last[key];
+    if (prev && now - prev.doubleValue < interval) return NO;
+    // Stamp with a wid-derived phase so windows sharing a cadence
+    // do not all come due on the same tick.
+    last[key] = @(now + (wid % 10) * interval * 0.02);
+    return YES;
+}
+
 static void sync_visible_windows(int fd) {
     if (!g_rootless_visible) {
 #if LSM_HAVE_SCK
@@ -1880,17 +2017,24 @@ static void sync_visible_windows(int fd) {
         g_stat_dirty_rows = 0; g_stat_frame_rows = 0;
     }
     // Window enumeration (CGWindowList + descriptor diffing) costs
-    // several ms; at 60 Hz pacing it caps the frame rate. Reuse the
-    // last enumeration for 50 ms: descriptors/destroy detection lag
-    // by at most that, frames keep flowing from the stream.
+    // several ms and runs on the frame thread; at 50 ms reuse it
+    // still landed inside ~1 frame in 3 and jittered presented
+    // intervals. Reuse for 200 ms instead. Focus/new-window
+    // detection lag is bounded by input: a click/key since the
+    // last enumeration re-enumerates after 50 ms, so the focused
+    // stream promotion after a click is not delayed by the full
+    // 200 ms. Frames keep flowing from the streams meanwhile.
     static NSMutableArray<NSDictionary *> *cachedQueue = nil;
     static NSMutableArray<NSDictionary *> *cachedOverlays = nil;
     static NSMutableSet<NSNumber *> *cachedCurrent = nil;
     static NSDate *lastEnumAt = nil;
+    static double lastEnumMedia = 0;
     static uint64_t cachedFocusedWid = 0;
     static CGRect cachedFocusedRect;
-    BOOL freshEnum = !cachedQueue || !lastEnumAt ||
-        [syncStart timeIntervalSinceDate:lastEnumAt] >= 0.05;
+    double enumAge = lastEnumAt
+        ? [syncStart timeIntervalSinceDate:lastEnumAt] : 1e9;
+    BOOL freshEnum = !cachedQueue || !lastEnumAt || enumAge >= 0.2 ||
+        (enumAge >= 0.05 && g_last_input_at > lastEnumMedia);
     if (!g_known_windows) g_known_windows = [NSMutableSet set];
     NSMutableSet<NSNumber *> *current = [NSMutableSet set];
     // CGWindowList is front-to-back; its first normal window is the
@@ -1901,8 +2045,12 @@ static void sync_visible_windows(int fd) {
     // in parallel (serial SCK capture of 3 windows ran at ~2 fps).
     NSMutableArray<NSDictionary *> *captureQueue = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *overlayRects = [NSMutableArray array];
-    static uint64_t syncTick = 0;
-    syncTick++;
+    // Descriptor heartbeat every 2 s (time-based; the old
+    // tick % 120 assumed 16.7 ms ticks and fired ~0.5 s).
+    static double lastDescHeartbeat = 0;
+    BOOL descHeartbeat = freshEnum &&
+        CACurrentMediaTime() - lastDescHeartbeat >= 2.0;
+    if (descHeartbeat) lastDescHeartbeat = CACurrentMediaTime();
     uint64_t focusedWid = 0;
     CGRect focusedRect = CGRectZero;
     CFArrayRef list = NULL;
@@ -2095,7 +2243,7 @@ static void sync_visible_windows(int fd) {
         if (isNewWindow)
             NSLog(@"[lsm-guest-agent] window appeared wid=%llu owner=%@ title=%@ layer=%d rect=%@",
                   wid, owner, name, layerValue, NSStringFromRect(NSRectFromCGRect(rect)));
-        if (isNewWindow || ![descCache[@(wid)] isEqualToString:sig] || (syncTick % 120) == 0) {
+        if (isNewWindow || ![descCache[@(wid)] isEqualToString:sig] || descHeartbeat) {
             descCache[@(wid)] = sig;
             NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
             [buf appendBytes:&desc length:sizeof(desc)];
@@ -2124,6 +2272,7 @@ static void sync_visible_windows(int fd) {
     cachedFocusedWid = focusedWid;
     cachedFocusedRect = focusedRect;
     lastEnumAt = syncStart;
+    lastEnumMedia = CACurrentMediaTime();
     } else {
         captureQueue = [cachedQueue mutableCopy];
         overlayRects = [cachedOverlays mutableCopy] ?: [NSMutableArray array];
@@ -2189,29 +2338,30 @@ static void sync_visible_windows(int fd) {
         if (!idleThrottled) {
             for (NSDictionary *job in captureQueue) {
                 if ([job[@"layer"] intValue] != 0) continue;
-                // Stagger unfocused windows across ticks by wid:
-                // processing every unfocused window on the same
-                // 10th tick stretched that tick and coalesced away
-                // the focused frame.
-                if (![job[@"urgent"] boolValue] &&
-                    ((syncTick + [job[@"wid"] unsignedLongLongValue] % 10) % 10) != 0)
-                    continue;
                 NSNumber *key = job[@"wid"];
                 LsmWindowStream *ws = g_window_streams[key];
                 if (!ws || ws.failed) continue;
                 // Unfocused: process at most every 100 ms (matches
-                // the 10 Hz stream). The 1/10-tick stagger alone
+                // the unfocused stream rate). The tick stagger alone
                 // still diffed a static window ~18x/s.
                 if (![job[@"urgent"] boolValue] &&
                     CACurrentMediaTime() - ws.lastProcessAt <
                         (ws.identicalStreak >= 3 ? 0.5 : 0.1))
                     continue;
-                ws.lastProcessAt = CACurrentMediaTime();
+                // Wid-derived phase: unfocused windows do not all
+                // come due on the same tick and stretch it.
+                ws.lastProcessAt = CACurrentMediaTime() +
+                    ([job[@"wid"] unsignedLongLongValue] % 10) * 0.002;
                 CVPixelBufferRef pb = NULL;
                 uint32_t fw = 0, fh = 0;
                 uint64_t capturedUs = 0;
+                CGRect dirtyUnion = CGRectNull;
+                BOOL dirtyUnionValid = NO;
                 @synchronized (ws) {
                     if (ws.dirty && ws.latestBuffer) {
+                        dirtyUnion = ws.dirtyUnion;
+                        dirtyUnionValid = ws.dirtyUnionValid;
+                        ws.dirtyUnionValid = NO;
                         // Take ownership instead of retaining: the
                         // stream pool (queueDepth 3) is not held
                         // hostage while we encode under lock.
@@ -2226,12 +2376,37 @@ static void sync_visible_windows(int fd) {
                     }
                 }
                 if (!pb) continue;
+                // Dirty-rect row range. Rect coordinates: SCK
+                // reports them in content points; at density > 1
+                // a union that fits the point size is scaled up
+                // (over-covering is safe, under-covering leaves
+                // stale rows). A union exceeding the point size
+                // but fitting the frame is already in pixels.
+                // Anything else (or a union starting above the
+                // window) falls back to the full diff.
+                uint32_t dirtyY0 = 0, dirtyY1 = 0;
+                if (dirtyUnionValid && !CGRectIsNull(dirtyUnion) &&
+                    dirtyUnion.origin.y >= -1.0) {
+                    double scale = 1.0;
+                    if (ws.density > 1.05f &&
+                        CGRectGetMaxX(dirtyUnion) <= ws.size.width + 2.0 &&
+                        CGRectGetMaxY(dirtyUnion) <= ws.size.height + 2.0)
+                        scale = ws.density;
+                    double y0 = dirtyUnion.origin.y * scale - 8.0;
+                    double y1 = CGRectGetMaxY(dirtyUnion) * scale + 8.0;
+                    if (y1 > 0 && y0 < fh) {
+                        dirtyY0 = y0 <= 0 ? 0 : (uint32_t)y0;
+                        dirtyY1 = y1 >= fh ? fh : (uint32_t)ceil(y1);
+                        if (dirtyY1 <= dirtyY0) { dirtyY0 = 0; dirtyY1 = 0; }
+                    }
+                }
                 CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                 uint64_t sentBefore = g_frames_sent_total;
                 send_window_frame_strided_ts(
                     fd, key.unsignedLongLongValue, fw, fh,
                     CVPixelBufferGetBaseAddress(pb),
-                    CVPixelBufferGetBytesPerRow(pb), capturedUs);
+                    CVPixelBufferGetBytesPerRow(pb), capturedUs,
+                    dirtyY0, dirtyY1);
                 if (g_frames_sent_total > sentBefore)
                     ws.identicalStreak = 0;
                 else
@@ -2354,13 +2529,13 @@ static void sync_visible_windows(int fd) {
         for (NSDictionary *job in captureQueue)
             if ([job[@"layer"] intValue] == 0 &&
                 !window_stream_live([job[@"wid"] unsignedLongLongValue]) &&
-                ([job[@"urgent"] boolValue] || (syncTick % 10) == 0))
+                ([job[@"urgent"] boolValue] ||
+                 lsm_cadence_due([job[@"wid"] unsignedLongLongValue], 4, 0.1)))
                 [transientJobs addObject:job];
             else if ([job[@"layer"] intValue] != 0 &&
                 ([job[@"new"] boolValue] ||
-                 ([job[@"layer"] intValue] >= 100 &&
-                  (syncTick % 6) == 0) ||
-                 (syncTick % 30) == 0))
+                 lsm_cadence_due([job[@"wid"] unsignedLongLongValue], 2,
+                     [job[@"layer"] intValue] >= 100 ? 0.1 : 0.5)))
                 [transientJobs addObject:job];
         if (pb) {
             // Crop every window from the streamed region. Crop math
@@ -2400,16 +2575,20 @@ static void sync_visible_windows(int fd) {
                         // every overlapped window every tick filled
                         // the pipeline and capped scroll at ~8 fps.
                         if (![job[@"urgent"] boolValue] &&
-                            (syncTick % 30) != 0) continue;
+                            !lsm_cadence_due(
+                                [job[@"wid"] unsignedLongLongValue], 3, 0.5))
+                            continue;
                         NSMutableDictionary *forced = [job mutableCopy];
                         forced[@"layer"] = @1; // per-window capture, do not drop as stale stream frame
                         [transientJobs addObject:forced];
                         continue;
                     }
                 }
-                // Unfocused windows every 10th tick: cropping/diffing
+                // Unfocused windows at 10 Hz: cropping/diffing
                 // every window every tick starves the focused one.
-                if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
+                if (![job[@"urgent"] boolValue] &&
+                    !lsm_cadence_due(
+                        [job[@"wid"] unsignedLongLongValue], 1, 0.1))
                     continue;
                 CGRect r = [job[@"rect"] rectValue];
                 float d = streamDensity;
@@ -2428,7 +2607,7 @@ static void sync_visible_windows(int fd) {
                 send_window_frame_strided_ts(
                     fd, [job[@"wid"] unsignedLongLongValue], w, h,
                     src + (size_t)y * srcStride + (size_t)x * 4, srcStride,
-                    streamCapturedUs);
+                    streamCapturedUs, 0, 0);
             }
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             CVPixelBufferRelease(pb);
@@ -2459,13 +2638,12 @@ static void sync_visible_windows(int fd) {
             // branch: new immediately, menus 1/6, others 1/30.
             if ([job[@"layer"] intValue] != 0) {
                 if ([job[@"new"] boolValue] ||
-                    ([job[@"layer"] intValue] >= 100 &&
-                     (syncTick % 6) == 0) ||
-                    (syncTick % 30) == 0)
+                    lsm_cadence_due([job[@"wid"] unsignedLongLongValue], 2,
+                        [job[@"layer"] intValue] >= 100 ? 0.1 : 0.5))
                     [rest addObject:job];
             } else if ([job[@"urgent"] boolValue] ||
-                       ((syncTick +
-                         [job[@"wid"] unsignedLongLongValue] % 10) % 10) == 0)
+                       lsm_cadence_due(
+                           [job[@"wid"] unsignedLongLongValue], 1, 0.1))
                 [rest addObject:job];
         }
         captureQueue = rest;
@@ -2801,6 +2979,14 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         NSLog(@"[lsm-guest-agent] Listening on port %d for Windows LSM host...", port);
+        if (pipe(g_wake_pipe) == 0) {
+            fcntl(g_wake_pipe[0], F_SETFL, O_NONBLOCK);
+            fcntl(g_wake_pipe[1], F_SETFL, O_NONBLOCK);
+            fcntl(g_wake_pipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(g_wake_pipe[1], F_SETFD, FD_CLOEXEC);
+        } else {
+            g_wake_pipe[0] = g_wake_pipe[1] = -1;
+        }
 
         while (1) {
             int client = accept(listen_fd, NULL, NULL);
@@ -2826,30 +3012,61 @@ int main(int argc, const char *argv[]) {
             [g_prev_dims removeAllObjects];
 
             NSInteger lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
-            int lastPerm = -1; int permTick = 0;
+            int lastPerm = -1;
+            double lastPermCheckAt = 0, lastStatsSentAt = 0;
             while (1) {
                 @autoreleasepool {
                     // Report Screen Recording permission state; the user
                     // grants it in macOS Settings. Never request or bypass.
-                    if ((permTick++ % 300) == 0) {
+                    // Time-based: re-check every 5 s (the old tick % 300
+                    // assumed 16.7 ms ticks and checked ~3x more often),
+                    // and send GuestStats every 1 s carrying cumulative
+                    // complete/coalesced/sent counters so the host API
+                    // can measure each pipeline stage's rate by delta.
+                    double nowMedia0 = CACurrentMediaTime();
+                    if (nowMedia0 - lastPermCheckAt >= 5.0) {
+                        lastPermCheckAt = nowMedia0;
                         int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
                         int ax = AXIsProcessTrusted() ? 1 : 0;
                         int post = CGPreflightPostEventAccess() ? 1 : 0;
-                        int state = granted | (ax << 1) | (post << 2);
-                        if (state != lastPerm || (permTick % 300) == 1) {
-                            lastPerm = state;
-                            char msg[192];
-                            snprintf(msg, sizeof(msg),
-                                "agent_version=%s screen_recording=%s accessibility=%s post_event=%s rootless_visible=%d",
-                                LSM_AGENT_VERSION,
-                                granted ? "granted" : "denied",
-                                ax ? "granted" : "denied",
-                                post ? "granted" : "denied",
-                                g_rootless_visible ? 1 : 0);
-                            NSLog(@"[lsm-guest-agent] %s", msg);
-                            send_frame(client, 1 /* Control */, 0x0017 /* GuestStats */,
-                                       msg, (uint32_t)strlen(msg));
+                        lastPerm = granted | (ax << 1) | (post << 2);
+                    }
+                    if (lastPerm >= 0 && nowMedia0 - lastStatsSentAt >= 1.0) {
+                        lastStatsSentAt = nowMedia0;
+                        uint64_t streamComplete = 0, winComplete = 0;
+                        uint64_t coalesced = 0;
+#if LSM_HAVE_SCK
+                        if (g_focus_stream) {
+                            streamComplete = g_focus_stream.frameCount;
+                            coalesced += g_focus_stream.coalescedCount;
                         }
+                        for (NSNumber *k in g_window_streams) {
+                            LsmWindowStream *ws = g_window_streams[k];
+                            winComplete += ws.frameCount;
+                            coalesced += ws.coalescedCount;
+                        }
+#endif
+                        char msg[640];
+                        snprintf(msg, sizeof(msg),
+                            "agent_version=%s screen_recording=%s accessibility=%s post_event=%s rootless_visible=%d"
+                            " stream_complete=%llu win_complete=%llu coalesced=%llu sent=%llu"
+                            " dirty_rect_seen=%llu dirty_rect_full=%llu dirty_rect_used=%llu dirty_rect_rows=%llu dirty_rect_frame_rows=%llu",
+                            LSM_AGENT_VERSION,
+                            (lastPerm & 1) ? "granted" : "denied",
+                            (lastPerm & 2) ? "granted" : "denied",
+                            (lastPerm & 4) ? "granted" : "denied",
+                            g_rootless_visible ? 1 : 0,
+                            (unsigned long long)streamComplete,
+                            (unsigned long long)winComplete,
+                            (unsigned long long)coalesced,
+                            (unsigned long long)g_frames_sent_total,
+                            (unsigned long long)g_dirty_rect_seen_total,
+                            (unsigned long long)g_dirty_rect_full_total,
+                            (unsigned long long)g_dirty_rect_used_total,
+                            (unsigned long long)g_dirty_rect_rows_total,
+                            (unsigned long long)g_dirty_rect_frame_rows_total);
+                        send_frame(client, 1 /* Control */, 0x0017 /* GuestStats */,
+                                   msg, (uint32_t)strlen(msg));
                     }
                     if (!drain_input(client, &lastPasteboardCount)) break;
                     g_send_failed = NO;
@@ -2880,6 +3097,11 @@ int main(int argc, const char *argv[]) {
                     // queue behind mouse moves), then pace ~60 Hz.
                     if (!drain_input(client, &lastPasteboardCount)) break;
                     fd_set rfds; FD_ZERO(&rfds); FD_SET(client, &rfds);
+                    int maxFd = client;
+                    if (g_wake_pipe[0] >= 0) {
+                        FD_SET(g_wake_pipe[0], &rfds);
+                        if (g_wake_pipe[0] > maxFd) maxFd = g_wake_pipe[0];
+                    }
                     // Pace the sync loop: at idle it spun at ~400 Hz
                     // burning ~3 vCPUs that WindowServer needs. Input
                     // wakes select immediately, so a longer idle wait
@@ -2923,7 +3145,16 @@ int main(int argc, const char *argv[]) {
 #endif
                     struct timeval tv = {0, frameWaiting ? 0
                                                   : (flowing ? 1000 : 8000)};
-                    select(client + 1, &rfds, NULL, NULL, &tv);
+                    // SCK complete callbacks write to the wake
+                    // pipe, so this returns the moment a frame
+                    // lands instead of after the pacing wait.
+                    select(maxFd + 1, &rfds, NULL, NULL, &tv);
+                    if (g_wake_pipe[0] >= 0 &&
+                        FD_ISSET(g_wake_pipe[0], &rfds)) {
+                        char drain[256];
+                        while (read(g_wake_pipe[0], drain,
+                                    sizeof(drain)) > 0) {}
+                    }
                 }
             }
             close(client);
