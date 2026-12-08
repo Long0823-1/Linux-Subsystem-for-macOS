@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.27"
+#define LSM_AGENT_VERSION "0.3.28"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -918,8 +918,8 @@ static void inject_key_event(const LsmInputKeyEvent *ev) {
 }
 
 static void inject_mouse_button(const LsmInputMouseButtonEvent *ev) {
-    NSLog(@"[lsm-guest-agent] mouse button=%u pressed=%u at %d,%d",
-          ev->button, ev->pressed, ev->x, ev->y);
+    NSLog(@"[lsm-guest-agent] mouse button=%u pressed=%u clicks=%u at %d,%d",
+          ev->button, ev->pressed, ev->clicks, ev->x, ev->y);
     CGPoint pt = CGPointMake(ev->x, ev->y);
     CGEventType type = kCGEventLeftMouseDown;
     CGMouseButton btn = kCGMouseButtonLeft;

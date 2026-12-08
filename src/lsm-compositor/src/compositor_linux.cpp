@@ -483,7 +483,7 @@ struct RootlessCompositor::Impl{
    // at ~125 Hz and before any button/key/scroll so clicks never queue
    // behind a move flood in the guest).
    std::chrono::steady_clock::time_point last_press{};int last_press_x=0,last_press_y=0;
-   uint32_t last_press_button=99;
+   uint32_t last_press_button=99;uint16_t last_click_count=1;
    bool move_pending=false;proto::InputMouseMoveEvent pending_move{};
    std::chrono::steady_clock::time_point move_flushed{};
  };
@@ -743,11 +743,22 @@ struct RootlessCompositor::Impl{
  }
  uint16_t click_count_locked(Entry& e,uint32_t button,int lx,int ly){
    auto now=std::chrono::steady_clock::now();
-   bool dbl=e.last_press_button==button&&
-     now-e.last_press<std::chrono::milliseconds(400)&&
-     std::abs(lx-e.last_press_x)<6&&std::abs(ly-e.last_press_y)<6;
+   // macOS double-click threshold defaults to ~500 ms. The distance
+   // tolerance is in host logical pixels; at fractional scale a
+   // 6 px box is only ~4 guest points and rejected real double
+   // clicks with slight hand movement.
+   bool again=e.last_press_button==button&&
+     now-e.last_press<std::chrono::milliseconds(500)&&
+     std::abs(lx-e.last_press_x)<12&&std::abs(ly-e.last_press_y)<12;
+   e.last_click_count=again?static_cast<uint16_t>(e.last_click_count+1):1;
    e.last_press=now;e.last_press_x=lx;e.last_press_y=ly;e.last_press_button=button;
-   return dbl?2:1;
+   return e.last_click_count;
+ }
+ // The release must carry the same click count as its press:
+ // Finder/AppKit decide the double click on the mouse-up event's
+ // clickState, so down(clicks=2)/up(clicks=1) never opened folders.
+ uint16_t release_click_count_locked(Entry& e,uint32_t button){
+   return e.last_press_button==button?e.last_click_count:1;
  }
  void note_detected_scale_locked(){
    // Detected scale follows the focused window's monitor, else the
@@ -1235,7 +1246,8 @@ struct RootlessCompositor::Impl{
    be.y=e.desc.bounds.y+static_cast<int>(ly/self->entry_zoom_y(e));
    be.button=button==0x110?0:(button==0x111?1:(button==0x112?2:0));
    be.pressed=state==1;be.modifiers=self->wl_mods;
-   if(be.pressed)be.clicks=self->click_count_locked(e,be.button,lx,ly);
+   be.clicks=be.pressed?self->click_count_locked(e,be.button,lx,ly)
+                       :self->release_click_count_locked(e,be.button);
    self->cb.on_mouse_button(be);
  }
  static void wl_pointer_axis(void* data,WlProxy*,uint32_t,uint32_t axis,int32_t value){
@@ -2063,7 +2075,7 @@ struct RootlessCompositor::Impl{
          unsigned b=ev.xbutton.button;
          if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;se.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));se.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
          else if(b==1&&ev.type==ButtonPress&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&send_traffic_light(wi->second,id,ev.xbutton.x,ev.xbutton.y);}()){}
-         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);be.clicks=ev.type==ButtonPress?click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y):release_click_count_locked(wi->second,b==1?0:(b==3?1:2));}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
        } else if(ev.type==PropertyNotify){
          // _NET_WM_STATE changes: host maximize/fullscreen (KWin
          // shortcut, taskbar, green button) drives the guest-aspect
@@ -2799,7 +2811,13 @@ bool RootlessCompositor::inject_input_for_test(uint64_t id,const std::string& ac
    if(impl_->send_traffic_light(e,id,lx,ly))return true;
    return click(0,1);
  }
- if(action=="double-click")return click(0,2);
+ if(action=="double-click"){
+   // Physical sequence: down/up with click count 1, then down/up
+   // with click count 2. A single down/up pair carrying clicks=2
+   // opened Finder folders even while real double clicks (whose
+   // release carried clicks=1) did not, masking the bug.
+   return click(0,1)&&click(0,2);
+ }
  if(action=="right-click")return click(1,1);
  if(action=="right-down")return button_event(1,1,1);
  if(action=="right-up")return button_event(1,1,0);
