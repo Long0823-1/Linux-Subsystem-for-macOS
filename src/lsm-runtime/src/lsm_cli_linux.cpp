@@ -147,7 +147,8 @@ void usage(){
   <<"  lsm vm-cmd              Print the configured QEMU/KVM command\n"
   <<"  lsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
   <<"  lsm apps                List registered macOS applications\n"
-  <<"  lsm apps-sync           Discover guest macOS apps over SSH and create Linux .desktop shortcuts\n"
+  <<"  lsm apps-sync           Discover guest macOS apps over SSH (no shortcuts are created)\n"
+  <<"  lsm app-shortcut <bundle-id>  Create that one app's shortcut on the Linux desktop\n"
   <<"  lsm import <path>       Import a macOS .app/.dmg/.pkg and create a .desktop entry\n"
   <<"  lsm open <path>         Handle a .dmg/.pkg/.app from the file manager\n"
   <<"  lsm launch <bundle_id>  Start LSM runtime and launch a registered macOS app\n"
@@ -194,7 +195,8 @@ void usage(){
   <<"  lsm guest-session enable [--user USER] [--replace-existing]  Interactive in macOS; password never leaves the guest prompt\n"
   <<"  lsm guest-session disable [--user USER]  Restore settings captured before enable\n"
   <<"  lsm guest-session verify [--user USER]  Check a logged-in Finder session over SSH\n"
-  <<"  lsm guest-agent install  Copy + register the macOS guest agent over SSH and auto-grant Screen Recording (interactive sudo in guest)\n";
+  <<"  lsm guest-agent install  Copy + register the macOS guest agent over SSH and auto-grant Screen Recording (interactive sudo in guest)\n"
+  <<"  lsm guest-agent btm-profile [path]  Write a notifications-only profile that suppresses BTM advisories (manual install in macOS, admin password; never staged automatically)\n";
 }
 int manager(bool setup){
  // Single desktop app: never open an external browser.
@@ -340,7 +342,7 @@ int main(int argc,char** argv){
    lsm::runtime::AppRegistry reg;int synced=0;std::string err;
    if(!lsm::runtime::sync_guest_apps(reg,lsm::core::resolve_ssh_port(),synced,err)){
      std::cerr<<"Error: "<<err<<"\n";return 1;}
-   std::cout<<"Synced "<<synced<<" macOS apps; Linux .desktop shortcuts created.\n";
+   std::cout<<"Synced "<<synced<<" macOS apps. No shortcuts created; use 'lsm app-shortcut <bundle-id>' or the Manager context menu for one app.\n";
    std::cout<<reg.to_json();return 0;
  }
  if((cmd=="import"||cmd=="open")&&argc>=3){
@@ -348,8 +350,20 @@ int main(int argc,char** argv){
    if(!reg.register_app(argv[2],info,err)){std::cerr<<"Import failed: "<<err<<"\n";return 1;}
    std::string icon=lsm::core::resolve_lsm_root()+"/runtime/apps/icons/"+info.id+".png";
    if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
-   std::string desktop;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,icon,desktop);
-   std::cout<<"Imported: "<<info.name<<" ("<<info.id<<") ["<<lsm::runtime::arch_to_string(info.arch)<<"]\nDesktop entry: "<<desktop<<"\n";return 0;
+   (void)icon;
+   std::cout<<"Imported: "<<info.name<<" ("<<info.id<<") ["<<lsm::runtime::arch_to_string(info.arch)<<"]\nNo shortcut created; use 'lsm app-shortcut "<<info.id<<"' to place one on the desktop.\n";return 0;
+ }
+ if(cmd=="app-shortcut"&&argc>=3){
+   lsm::runtime::AppRegistry reg;reg.load();lsm::runtime::AppBundleInfo info;
+   if(!reg.find(argv[2],info)){std::cerr<<"Error: app is not registered yet; run 'lsm apps-sync' first.\n";return 1;}
+   std::string icon=info.icon_path;
+   if(icon.empty()||!fs::exists(icon)){
+     fs::path cached=fs::path(reg.icon_cache_dir())/(info.id+".png");
+     icon=fs::exists(cached)?cached.string():"";}
+   std::string out;
+   if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out)){
+     std::cerr<<"Error: could not create desktop shortcut.\n";return 1;}
+   std::cout<<"Desktop shortcut: "<<out<<"\n";return 0;
  }
  if(cmd=="launch"&&argc>=3){
    if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
@@ -966,8 +980,79 @@ int main(int argc,char** argv){
      std::cout<<"Repair running; progress: lsm setup-progress --watch\n";
      return 0;
    }
+   if(sub=="btm-profile"){
+     // Notifications-only profile: com.apple.notificationsettings
+     // allows manual install, unlike com.apple.servicemanagement
+     // which macOS Tahoe rejects without a user-approved MDM
+     // server (measured 2026-12-08). LSM never stages this file
+     // into the guest; the user installs it explicitly in macOS
+     // (admin password) or not at all. Side effect: BTM advisories
+     // for every app are suppressed, not only LSM's.
+     fs::path out=argc>=4?fs::path(argv[3])
+                          :fs::path("com.lsm.btm-notifications.mobileconfig");
+     if(argc>4){std::cerr<<"usage: lsm guest-agent btm-profile [path]\n";return 2;}
+     if(fs::exists(out)){
+       std::cerr<<"Error: "<<out<<" already exists; not overwriting.\n";return 1;}
+     std::ofstream f(out,std::ios::trunc);
+     if(!f){std::cerr<<"Error: cannot write "<<out<<"\n";return 1;}
+     f<<R"PROFILE(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>NotificationSettings</key>
+			<array>
+				<dict>
+					<key>AlertType</key><integer>0</integer>
+					<key>BadgesEnabled</key><false/>
+					<key>BundleIdentifier</key>
+					<string>com.apple.btmnotificationagent</string>
+					<key>CriticalAlertEnabled</key><false/>
+					<key>NotificationsEnabled</key><false/>
+					<key>ShowInLockScreen</key><false/>
+					<key>ShowInNotificationCenter</key><false/>
+					<key>SoundsEnabled</key><false/>
+				</dict>
+			</array>
+			<key>PayloadDisplayName</key><string>Notifications</string>
+			<key>PayloadIdentifier</key>
+			<string>com.lsm.btm-notifications.notifications</string>
+			<key>PayloadType</key>
+			<string>com.apple.notificationsettings</string>
+			<key>PayloadUUID</key>
+			<string>4D6AD8A3-D87F-4A0A-97C1-792760217A7F</string>
+			<key>PayloadVersion</key><integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Suppresses background-item advisory notifications. This affects advisories for every app, not only LSM.</string>
+	<key>PayloadDisplayName</key>
+	<string>Linux Subsystem for macOS Background Item Notifications</string>
+	<key>PayloadIdentifier</key>
+	<string>com.lsm.btm-notifications</string>
+	<key>PayloadOrganization</key>
+	<string>Linux Subsystem for macOS</string>
+	<key>PayloadRemovalDisallowed</key><false/>
+	<key>PayloadScope</key><string>System</string>
+	<key>PayloadType</key><string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>2CB05D74-E4FD-440E-8A61-AF1C49E30E2B</string>
+	<key>PayloadVersion</key><integer>1</integer>
+</dict>
+</plist>
+)PROFILE";
+     f.close();
+     if(!f){std::cerr<<"Error: cannot write "<<out<<"\n";return 1;}
+     std::cout<<"Wrote "<<out<<"\n"
+       <<"Copy it into macOS and double-click it to install "
+         "(macOS asks for the admin password). LSM does not stage "
+         "or install it automatically.\n";
+     return 0;
+   }
    if(sub!="install"){
-     std::cerr<<"usage: lsm guest-agent install|offline-repair\n";return 2;}
+     std::cerr<<"usage: lsm guest-agent install|offline-repair|btm-profile\n";return 2;}
    const char* target=(std::getenv("LSM_GUEST_SSH_TARGET")?std::getenv("LSM_GUEST_SSH_TARGET"):std::getenv("WSM_GUEST_SSH_TARGET"));
    if(!target||!*target){
      std::cerr<<"Error: LSM_GUEST_SSH_TARGET is not set. Fresh installs install the guest agent automatically; for an imported disk, enable Remote Login, "

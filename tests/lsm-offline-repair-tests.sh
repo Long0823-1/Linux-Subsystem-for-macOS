@@ -224,6 +224,9 @@ sqlite3 "$TCC" "CREATE TABLE access (service TEXT, client TEXT, client_type INTE
   INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
   VALUES ('kTCCServiceScreenCapture','com.lsm.guestagent',0,2,4,1,X'01020304',0,1);"
 
+# A BTM profile staged by an earlier version must be removed.
+mkdir -p "$DATA/private/var/db/ConfigurationProfiles/Setup"
+echo stale > "$DATA/private/var/db/ConfigurationProfiles/Setup/com.lsm.btm-suppression.mobileconfig"
 run_repair() {
   PATH="$BIN:$PATH" LSM_OFFLINE_DATA_VOLUME="$DATA" sh "$SCRIPT" "$PAYLOAD"
 }
@@ -250,19 +253,12 @@ grep -q 'NotificationsEnabled = 0' "$MOCK_LOG" \
   && fail "NotificationsEnabled written as integer 0"
 grep -q '<string>com.lsm.guestagent</string>' "$MOCK_LOG" \
   || fail "servicemanagement rule for agent missing"
-# Direct Managed Preferences are removed on boot without a backing
-# profile, so a real configuration profile must be staged in
-# ConfigurationProfiles/Setup for next-boot install.
+# No configuration profile may be staged: on Tahoe a profile with
+# com.apple.servicemanagement is rejected without a user-approved
+# MDM server and only leaves a "downloaded, not installed" entry.
+# A profile staged by an earlier version must be removed.
 PROFILE="$DATA/private/var/db/ConfigurationProfiles/Setup/com.lsm.btm-suppression.mobileconfig"
-[ -f "$PROFILE" ] || fail "BTM suppression profile not staged"
-grep -q '<string>com.lsm.btm-suppression</string>' "$PROFILE" \
-  || fail "profile identifier missing"
-grep -q '<string>com.apple.notificationsettings</string>' "$PROFILE" \
-  || fail "profile notifications payload missing"
-grep -q '<string>com.apple.servicemanagement</string>' "$PROFILE" \
-  || fail "profile servicemanagement payload missing"
-grep -q '<key>RuleValue</string>' "$PROFILE" \
-  && fail "profile has mismatched RuleValue tag"
+[ ! -e "$PROFILE" ] || fail "rejected BTM profile still staged"
 # Local MCX layer: dscl -mcxset into the offline computer record,
 # both domains, with the BTM bundle disabled and the agent approved.
 grep -q 'dscl -f .* localonly -mcxset /Local/Target/Computers/localhost com.apple.notificationsettings NotificationSettings always' "$MOCK_LOG" \

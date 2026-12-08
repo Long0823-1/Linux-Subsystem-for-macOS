@@ -241,6 +241,12 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
     return ok;
 }
 
+bool create_app_desktop_shortcut(const std::string& app_name,
+                                 const std::string& bundle_id,
+                                 const std::string& icon_path,
+                                 std::string& out_path) {
+    return create_app_start_menu_shortcut(app_name, bundle_id, icon_path, out_path);
+}
 void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id) {
     on_sta([&] {
         const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);

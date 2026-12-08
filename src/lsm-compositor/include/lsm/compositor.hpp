@@ -105,6 +105,13 @@ public:
     bool inject_input_for_test(uint64_t window_id, const std::string& action,
                                int x, int y, int arg);
     void refresh_windows();          // re-apply size/scale to host windows
+    // Desktop mode must not show rootless windows: hiding destroys /
+    // unmaps only the host surfaces, tracked guest windows and their
+    // retained frames survive, and no new host window is created
+    // while hidden. Showing again recreates host windows from the
+    // tracked descriptors (Window mode return).
+    void set_windows_visible(bool visible);
+    bool windows_visible() const;
 
     // Guest -> Host window lifecycle & frame submission
     // identity: guest bundle ID (e.g. com.apple.finder) for taskbar

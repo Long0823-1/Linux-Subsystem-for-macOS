@@ -16,6 +16,14 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
 
 // Registers HKCU\Software\Classes file associations for .dmg, .pkg, and .app
 // so double-clicking them in Windows Explorer invokes `lsm.exe open "%1"` (no admin required).
+// Explicit per-app desktop shortcut (Manager context menu / CLI).
+// Apps-sync and app launch never create shortcuts; this is only
+// called on the user's individual request for one app.
+bool create_app_desktop_shortcut(const std::string& app_name,
+                                 const std::string& bundle_id,
+                                 const std::string& icon_path,
+                                 std::string& out_path);
+
 // Removes the Start menu and Desktop shortcuts of an app.
 void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id);
 

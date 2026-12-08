@@ -128,6 +128,7 @@ uint32_t vk_to_mac_keycode(uint32_t vk) noexcept {
 struct RootlessCompositor::Impl {
     InputCallbacks callbacks;
     std::atomic<bool> running{false};
+    std::atomic<bool> windows_visible{true};
     std::thread pump_thread;
     DWORD pump_thread_id = 0;
     HWND control_hwnd = nullptr;
@@ -917,6 +918,14 @@ void RootlessCompositor::stop() {
     }
 }
 
+void RootlessCompositor::set_windows_visible(bool visible) {
+    if (impl_->windows_visible.exchange(visible) == visible) return;
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    for (auto& [id, entry] : impl_->windows)
+        if (entry->hwnd) ShowWindow(entry->hwnd, visible && entry->visible ? SW_SHOWNA : SW_HIDE);
+}
+bool RootlessCompositor::windows_visible() const { return impl_->windows_visible.load(); }
+void RootlessCompositor::refresh_windows() {}
 bool RootlessCompositor::is_running() const noexcept {
     return impl_->running.load();
 }

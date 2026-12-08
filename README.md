@@ -43,7 +43,7 @@ Verified on real hardware:
   Finder, with name, bundle ID, version, and path. Icons are rendered
   in macOS (so `CFBundleIconFile`, `CFBundleIconName`, and `Assets.car`
   all work), cached as PNGs on Linux, shown in Mac Apps with search and
-  last-fetched time, and written to Linux shortcuts as `Icon=`.
+  last-fetched time, and used for the per-app desktop shortcut (`Icon=`) when you create one from the launcher.
   Cached apps/icons remain visible while the guest is disconnected.
 - Auto-login, Dock visibility and powernap suppression after guest
   reboot; headless-to-desktop restart from Mac Apps.

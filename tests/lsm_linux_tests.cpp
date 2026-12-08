@@ -71,7 +71,17 @@ int main(){
                                         std::istreambuf_iterator<char>());
   CHECK(body.find("LSM_VM_NAME=\"lsm-verify\"")!=std::string::npos);
   CHECK(body.find("LSM_SSH_PORT=\"12222\"")!=std::string::npos);
-  CHECK(body.find("LSM_AGENT_PORT=\"14445\"")!=std::string::npos);}
+  CHECK(body.find("LSM_AGENT_PORT=\"14445\"")!=std::string::npos);
+  // Explicit per-app desktop shortcut: desktop folder only, and
+  // only when requested (apps-sync creates none).
+  auto desk=root/"explicit-desktop";fs::create_directories(desk);
+  setenv("XDG_DESKTOP_DIR",desk.string().c_str(),1);
+  std::string dpath;
+  CHECK(lsm::runtime::create_app_desktop_shortcut(
+      "Verify App","com.example.Verify","",dpath));
+  CHECK(fs::exists(dpath));
+  CHECK(dpath.find("explicit-desktop")!=std::string::npos);
+  CHECK((fs::status(dpath).permissions()&fs::perms::owner_exec)!=fs::perms::none);}
  { // Manager desktop shortcut: real desktop via user-dirs even when the
    // isolated XDG_DESKTOP_DIR points inside the LSM root; isolated env is
    // embedded; idempotent; a foreign same-name file is never overwritten.
@@ -316,6 +326,32 @@ int main(){
    CHECK(comp.list_windows().size()==1);
    comp.clear_windows();
    CHECK(comp.list_windows().empty());
+   // Desktop mode hides rootless windows without dropping them:
+   // tracked while hidden, no host window, visible again on return.
+   CHECK(comp.create_or_update_window(d,"DesktopHidden"));
+   std::vector<uint8_t> px(200*100*4,0x40);
+   CHECK(comp.present_bgra_frame(42,200,100,200*4,px.data()));
+   uint64_t presented_before=comp.presented_total();
+   comp.set_windows_visible(false);
+   CHECK(!comp.windows_visible());
+   CHECK(comp.list_windows().size()==1);
+   CHECK(!comp.list_windows()[0].visible);
+   // New guest windows are tracked, not shown, while hidden.
+   lsm::proto::WindowDescriptor d2=d;d2.window_id=43;
+   CHECK(comp.create_or_update_window(d2,"NewWhileHidden"));
+   CHECK(comp.list_windows().size()==2);
+   CHECK(!comp.list_windows()[0].visible&&!comp.list_windows()[1].visible);
+   // Frames update the retained image but present nothing.
+   CHECK(comp.present_bgra_frame(42,200,100,200*4,px.data()));
+   CHECK(comp.presented_total()==presented_before);
+   CHECK(!comp.inject_input_for_test(42,"click",10,10,0));
+   comp.refresh_windows(); // must not resurrect host windows
+   CHECK(!comp.list_windows()[0].visible);
+   comp.set_windows_visible(true);
+   CHECK(comp.windows_visible());
+   CHECK(comp.list_windows().size()==2);
+   CHECK(comp.list_windows()[0].visible&&comp.list_windows()[1].visible);
+   comp.clear_windows();
    // Host IME toggle keys (private VKs from evdev/keysym mapping) must
    // reach the guest as eisu/kana, not the invalid 0xFF keycode.
    CHECK(lsm::compositor::vk_to_mac_keycode(0xf0)==0x66); // eisu

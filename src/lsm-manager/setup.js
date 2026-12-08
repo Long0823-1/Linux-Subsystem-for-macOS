@@ -511,7 +511,7 @@ const VIEWS = {
       <p class="lede">Linux Subsystem for macOS quietly adds a macOS runtime to this Linux PC. Enter your account settings once; installation finishes on your macOS desktop.</p>
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
-        <div class="feature"><div class="fi">${ICON.start}</div><b>Linux shortcuts</b><span>Linux .desktop shortcuts for macOS apps.</span></div>
+        <div class="feature"><div class="fi">${ICON.start}</div><b>Linux shortcuts</b><span>Per-app desktop shortcuts, only when you ask.</span></div>
         <div class="feature"><div class="fi">${ICON.moon}</div><b>Rests when idle</b><span>Sleeps when you're done, wakes in seconds.</span></div>
       </div>`;
     foot(["Get started", () => go("runtime"), true]);
@@ -1130,7 +1130,7 @@ const PHASES = [
   { id: "offline-provisioning", name: "Setting up your account" },
   { id: "first-boot", name: "First start (auto-login)" },
   { id: "desktop-check", name: "Checking your desktop" },
-  { id: "guest-sync", name: "Guest integration & app shortcuts" },
+  { id: "guest-sync", name: "Guest integration & apps" },
   { id: "done", name: "Done" },
 ];
 const IMPORT_PHASES = [

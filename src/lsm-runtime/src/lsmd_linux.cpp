@@ -280,6 +280,13 @@ struct Daemon{
    }
  }
  bool ensure_compositor(){
+   if(settings.display_mode!="window"){
+     // Desktop mode: rootless windows must not be shown, and the
+     // compositor must not be (re)started behind the desktop.
+     compositor.set_windows_visible(false);
+     return false;
+   }
+   compositor.set_windows_visible(true);
    // The daemon tick and HTTP handlers both call this; concurrent
    // stop/start raced on the compositor pump thread assignment and
    // terminated the daemon on backend switch.
@@ -329,6 +336,7 @@ struct Daemon{
    std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
    apps.load();
    std::string err;
+   compositor.set_windows_visible(settings.display_mode=="window");
    ensure_compositor();
    clipboard.start([this](const std::string& text){bridge.send_frame(lsm::proto::Channel::Clipboard,lsm::proto::MsgType::ClipboardData,text.data(),static_cast<uint32_t>(text.size()));});
    audio.initialize(48000,2);
@@ -471,8 +479,9 @@ struct Daemon{
      std::string ignored;
      provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
      std::string out;
+     // Always with the desktop window so Desktop/Window switching
+     // never needs a VM restart; Window mode minimizes it.
      std::string args="start "+cfg.name;
-     if(settings.display_mode=="window")args+=" --headless";
      int rc=provisioner.reims(args,&out);
      if(rc!=0){
        err="Could not start macOS to open "+info.name+": "+failure_detail(out,rc,"reims-ctl start");
@@ -486,7 +495,7 @@ struct Daemon{
    std::thread([this,info]{
      auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(4);
      while(std::chrono::steady_clock::now()<deadline){
-       ensure_compositor();
+       if(settings.display_mode=="window")ensure_compositor();
        add_hostfwds();
        if(bridge.is_connected()&&bridge.frames_received()>0&&send_launch_app(info)){
          daemon_log("launch_app: sent "+info.id+" after guest agent connected");
@@ -520,15 +529,8 @@ struct Daemon{
      if(ok){
        std::string icon=(fs::path(apps.icon_cache_dir())/(info.id+".png")).string();
        if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
-       std::string shortcut_icon=fs::exists(icon)?icon:"";
-       if(shortcut_icon.empty()){
-         for(auto& cand:{fs::path(root)/"manager"/"lsm.png",
-                         fs::path(lsm::core::linux_home_dir())/".local/share/lsm/manager/lsm.png",
-                         fs::path(lsm::core::linux_home_dir())/".local/share/lsm/guest-agent/lsm.png",
-                         fs::path(lsm::core::linux_home_dir())/".local/share/icons/hicolor/256x256/apps/lsm.png"})
-           if(fs::exists(cand)){shortcut_icon=cand.string();break;}
-       }
-       std::string out;lsm::runtime::create_app_start_menu_shortcut(info.name,info.id,shortcut_icon,out);
+       // No desktop shortcut on install/launch either: only the
+       // Manager's per-app "Create desktop shortcut" creates one.
      }
      std::lock_guard<std::mutex> lk(install.mu);
      if(install.job==job){install.running=false;install.done=true;install.ok=ok;install.percent=100;install.stage=ok?"Done":"Failed";install.error=err;if(ok)install.apps={info};}
@@ -620,11 +622,76 @@ struct Daemon{
    f<<"display_mode="<<mode<<"\n";
    return static_cast<bool>(f);
  }
+ // Seamless Desktop/Window switching: the VM always starts with
+ // its reims desktop window (never headless outside fresh
+ // install), and mode switches only hide/show host windows --
+ // Desktop mode unminimizes+activates the "Reims vGPU" window and
+ // hides rootless windows; Window mode minimizes the desktop
+ // window and shows rootless windows. No VM restart, so guest
+ // windows, focus, input and clipboard are preserved.
+ bool desktop_window_set_visible(bool visible){
+   // KWin (Wayland) via a one-shot script; X11 tools as fallback.
+   const char* qdbus=has_cmd("qdbus6")?"qdbus6":(has_cmd("qdbus")?"qdbus":nullptr);
+   if(qdbus){
+     std::error_code ec;
+     fs::path dir=fs::path(root)/"runtime"/"config";
+     fs::create_directories(dir,ec);
+     fs::path script=dir/"lsm-kwin-desktop.js";
+     {std::ofstream f(script,std::ios::trunc);
+      f<<"for (const w of workspace.windowList()) {\n"
+       <<"  if (w.resourceClass === 'reims-vgpu' || w.caption === 'Reims vGPU') {\n"
+       <<"    w.minimized = "<<(visible?"false":"true")<<";\n";
+      if(visible)f<<"    workspace.activeWindow = w;\n";
+      f<<"  }\n}\n";}
+     if(!std::getenv("DBUS_SESSION_BUS_ADDRESS")){
+       std::string bus="unix:path=/run/user/"+
+         std::to_string(static_cast<long long>(::getuid()))+"/bus";
+       ::setenv("DBUS_SESSION_BUS_ADDRESS",bus.c_str(),0);
+     }
+     std::string name="lsm-desktop-"+std::to_string(
+       static_cast<long long>(::getpid()))+"-"+
+       std::to_string(static_cast<long long>(std::time(nullptr)));
+     std::string out;
+     if(run_argv({qdbus,"org.kde.KWin","/Scripting",
+                  "org.kde.kwin.Scripting.loadScript",
+                  script.string(),name},&out)!=0)return false;
+     while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'||out.back()==' '))
+       out.pop_back();
+     bool ok=run_argv({qdbus,"org.kde.KWin","/Scripting/Script"+out,
+                       "org.kde.kwin.Script.run"})==0;
+     run_argv({qdbus,"org.kde.KWin","/Scripting",
+               "org.kde.kwin.Scripting.unloadScript",name});
+     if(ok)return true;
+   }
+   if(has_cmd("kdotool")){
+     return run_argv({"kdotool","search","--name","Reims vGPU",
+                      visible?"windowactivate":"windowminimize"})==0;
+   }
+   if(has_cmd("wmctrl")&&visible)
+     return run_argv({"wmctrl","-a","Reims vGPU"})==0;
+   if(has_cmd("xdotool"))
+     return run_argv({"xdotool","search","--name","Reims vGPU",
+                      visible?"windowactivate":"windowminimize"})==0;
+   return false;
+ }
  void set_display_mode(const std::string& mode){
    // Global settings and the per-VM file must never disagree.
    build_cfg();
    settings.display_mode=mode;save_settings();
    save_vm_display_mode(cfg.name,mode);
+   // Applies to rootless visibility immediately, even while the VM
+   // keeps running: Desktop mode hides every rootless window and
+   // blocks new ones; Window mode re-shows the tracked windows.
+   // (The QEMU display itself still switches at next start /
+   // desktop-open, as before.)
+   if(mode=="desktop"){
+     compositor.set_windows_visible(false);
+     desktop_window_set_visible(true);
+   }else{
+     desktop_window_set_visible(false);
+     ensure_compositor();
+   }
+   send_rootless_visible();
  }
  bool wait_vm_stopped(const std::string& name,int seconds=100){
    for(int i=0;i<seconds;++i){
@@ -869,6 +936,7 @@ struct Daemon{
      if(!current.empty())
        settings.display_mode=vm_display_mode(current,false,false);
      save_settings();
+     if(settings.display_mode!="window")compositor.set_windows_visible(false);
      update_env_file("LSM_VM_NAME",current);
      std::error_code ec;
      fs::remove(config_dir()/"fresh-install.state",ec);
@@ -1067,6 +1135,7 @@ struct Daemon{
      settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
      settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
      save_settings();build_cfg();update_env_file("LSM_VM_NAME",name);
+     if(display=="desktop")compositor.set_windows_visible(false);
      import_set(5,"macos-install","Applying OpenCore options",
                 csr.temporary?"csr/boot-args apply temporarily and are restored after first boot"
                               :"csr/boot-args kept by explicit choice");
@@ -1216,6 +1285,7 @@ struct Daemon{
      settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
      save_settings();save_vm_display_mode(name,display);build_cfg();
      update_env_file("LSM_VM_NAME",name);
+     if(display=="desktop")compositor.set_windows_visible(false);
      import_set(5,"macos-install","Applying OpenCore options",
                 csr.temporary?"csr/boot-args apply temporarily and are restored after first boot"
                               :"csr/boot-args kept by explicit choice");
@@ -1485,8 +1555,8 @@ struct Daemon{
      std::string show=vm_show(name);bool running=show_running(show);
      if(kv.count("display_mode")){
        if(kv["display_mode"]!="window"&&kv["display_mode"]!="desktop"){code=400;return err_json("display mode must be window or desktop");}
-       if(name==cfg.name){settings.display_mode=kv["display_mode"];save_settings();}
-       if(!save_vm_display_mode(name,kv["display_mode"])){code=500;return err_json("could not save VM display mode");}
+       if(name==cfg.name)set_display_mode(kv["display_mode"]);
+       else if(!save_vm_display_mode(name,kv["display_mode"])){code=500;return err_json("could not save VM display mode");}
      }
      if(kv.count("rootless_backend")){
        std::string backend=kv["rootless_backend"];
@@ -1679,7 +1749,7 @@ struct Daemon{
      }
      if(action=="start"){
        if(running)return ok_json(true,",\"action\":\"already_running\"");
-       rc=provisioner.reims("start --headless "+name,&out);
+       rc=provisioner.reims("start "+name,&out);
      }else if(action=="desktop"){
        if(name==cfg.name){
          // Reuse the Mac Apps desktop-open semantics for the current VM.
@@ -1703,12 +1773,21 @@ struct Daemon{
      }else if(action=="restart"){
        if(running){rc=provisioner.reims("stop "+name,&out);}
        if(rc==0&&running&&!wait_vm_stopped(name)){code=409;return err_json("VM did not stop in time; restart was not completed.");}
-       if(rc==0)rc=provisioner.reims(std::string("start ")+(headless?"--headless ":"")+name,&out);
+       if(rc==0)rc=provisioner.reims("start "+name,&out);
      }else{code=400;return err_json("action must be start, stop, restart, or desktop");}
      if(rc!=0){code=409;return err_json("VM "+action+" failed for "+name+": "+failure_detail(out,rc,"reims-ctl "+action));}
      if(name==cfg.name){
        if(action=="stop")compositor.clear_windows();
-       else {compositor.clear_windows();ensure_hostfwds(20);}
+       else {
+         compositor.clear_windows();ensure_hostfwds(20);
+         if(settings.display_mode=="window"){
+           desktop_window_set_visible(false);ensure_compositor();
+         }else{
+           compositor.set_windows_visible(false);
+           desktop_window_set_visible(true);
+         }
+         send_rootless_visible();
+       }
      }
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
    }
@@ -1927,6 +2006,7 @@ struct Daemon{
      build_cfg();
      settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
      if(settings.display_mode=="window")ensure_compositor();
+     else compositor.set_windows_visible(false);
      {lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
       if(qmp.execute("{\"execute\":\"cont\"}",resp,1500)){
         add_hostfwds();
@@ -1941,7 +2021,6 @@ struct Daemon{
           code=409;return err_json("Queued SIP settings could not be applied before starting "+cfg.name+": "+sip_err);}}
        std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;std::string args="start "+cfg.name;
-       if(settings.display_mode=="window")args+=" --headless";
        int rc=provisioner.reims(args,&out);
        if(rc==0){
          compositor.clear_windows();
@@ -1996,6 +2075,7 @@ struct Daemon{
      code=409;return err_json(err);
    }
    if(path=="/api/windows"||path=="/api/stream/windows"){
+     if(settings.display_mode!="window"||!compositor.windows_visible())return "[]";
      if(!bridge.is_connected()){compositor.clear_windows();return "[]";}
      std::ostringstream o;o<<"[";bool first=true;
      for(auto&w:compositor.list_windows()){if(!first)o<<',';first=false;
@@ -2032,6 +2112,22 @@ struct Daemon{
      if(!ok){code=409;return err_json(err);}
      return ok_json(true,",\"synced\":"+std::to_string(synced)+",\"status\":"+apps_status_json());
    }
+   if(method=="POST"&&path=="/api/apps/shortcut"){
+     // Explicit per-app request from the launcher: the only route
+     // that places a macOS app shortcut on the Linux desktop.
+     lsm::runtime::AppBundleInfo info;bool found=false;
+     {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(body,info);}
+     if(!found){code=404;return err_json("app is not registered yet; refresh apps first");}
+     std::string icon=info.icon_path;
+     if(icon.empty()||!fs::exists(icon)){
+       fs::path cached=fs::path(apps.icon_cache_dir())/(info.id+".png");
+       icon=fs::exists(cached)?cached.string():"";
+     }
+     std::string out;
+     if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out)){
+       code=500;return err_json("could not create desktop shortcut");}
+     return ok_json(true,",\"path\":\""+esc(out)+"\"");
+   }
    if(method=="POST"&&path=="/api/apps/remove"){
      bool ok=false;{std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.remove_app(body);}
      if(ok)lsm::runtime::remove_app_shortcuts("",body);
@@ -2060,9 +2156,8 @@ struct Daemon{
        while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
        if(mode!="window"&&mode!="desktop"){code=400;return err_json("display mode must be window or desktop");}
        set_display_mode(mode);
-       if(mode=="window")ensure_compositor();
        bool running=vm.status().pid!=0;
-       return ok_json(true,",\"display_mode\":\""+mode+"\",\"applies\":\""+(running?"next-start":"immediately")+"\"");
+       return ok_json(true,",\"display_mode\":\""+mode+"\",\"rootless_visible\":"+(mode=="window"?"true":"false")+",\"applies\":\""+(running?"immediately-seamless":"immediately")+"\"");
      }
      return "{\"display_mode\":\""+settings.display_mode+"\",\"modes\":[\"window\",\"desktop\"]}";
    }
@@ -2365,8 +2460,15 @@ struct Daemon{
         std::chrono::duration<double>(now-prev_at).count()>0.2){
        prev_presented=presented;prev_at=now;
      }
-     return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"present_rejected_total\":"+std::to_string(compositor.present_rejected_total())+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";}
+     return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display_mode\":\""+settings.display_mode+"\",\"rootless_visible\":"+(compositor.windows_visible()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"present_rejected_total\":"+std::to_string(compositor.present_rejected_total())+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"monitors\":"+monitors_json()+"}";}
    code=404;return err_json("unknown route: "+method+" "+path);
+ }
+ void send_rootless_visible(){
+   if(!bridge.is_connected())return;
+   lsm::proto::RootlessVisibleEvent ev{};
+   ev.visible=settings.display_mode=="window"?1u:0u;
+   bridge.send_frame(lsm::proto::Channel::Window,
+     lsm::proto::MsgType::SetRootlessVisible,&ev,sizeof(ev));
  }
  double last_density_sent=0;
  void send_capture_density(bool force=false,bool force_full_frame=false){
@@ -2421,6 +2523,10 @@ struct Daemon{
      if(++tick%5==0)csr_restore_tick();
      if(g_stop)break;
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
+     if(settings.display_mode!="window")compositor.set_windows_visible(false);
+     send_rootless_visible(); // agent restart defaults to visible
+     if(tick%15==14&&bridge.is_connected())
+       desktop_window_set_visible(settings.display_mode=="desktop");
      if(g_stop)break;
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&

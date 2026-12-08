@@ -974,7 +974,7 @@ void Provisioner::run(){
      grant_status="granted";
    }
  }
- set(ProvState::Finishing,98,"Finishing touches","Creating Linux shortcuts for macOS apps");
+ set(ProvState::Finishing,98,"Finishing touches","Syncing macOS apps");
  {
    // Persist the guest SSH target so Refresh apps works after fresh
    // install without environment variables (same file offline repair

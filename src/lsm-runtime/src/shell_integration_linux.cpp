@@ -146,6 +146,15 @@ bool create_app_start_menu_shortcut(const std::string& app_name,const std::strin
  std::error_code ec;if(fs::is_directory(desktop_dir(),ec))write_desktop(desktop_dir()/file,app_name,bundle_id,icon_path);
  out_path=app_file.string();return ok;
 }
+bool create_app_desktop_shortcut(const std::string& app_name,const std::string& bundle_id,const std::string& icon_path,std::string& out_path){
+ // Only on explicit per-app request from the launcher/CLI. Desktop
+ // folder only; existing files are updated preserving user keys.
+ std::error_code ec;fs::create_directories(desktop_dir(),ec);
+ fs::path file=desktop_dir()/shortcut_file(bundle_id);
+ bool ok=write_desktop(file,app_name,bundle_id,icon_path);
+ if(ok)::chmod(file.c_str(),0755);
+ out_path=file.string();return ok;
+}
 void remove_app_shortcuts(const std::string&,const std::string& bundle_id){
  std::string file=shortcut_file(bundle_id);std::error_code ec;
  fs::remove(applications_dir()/file,ec);fs::remove(desktop_dir()/file,ec);

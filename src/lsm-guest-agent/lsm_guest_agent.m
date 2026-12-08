@@ -31,7 +31,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.11"
+#define LSM_AGENT_VERSION "0.3.12"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -108,6 +108,7 @@ typedef struct {
 
 static NSMutableDictionary<NSNumber *, NSValue *> *g_window_bounds = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_window_pids = nil;
+static NSMutableDictionary<NSNumber *, NSValue *> *g_zoom_restore_bounds = nil;
 static NSMutableSet<NSNumber *> *g_known_windows = nil;
 static NSMutableDictionary<NSNumber *, NSString *> *g_desc_cache = nil;
 // Host-requested capture density (frame pixels per macOS point), set from
@@ -117,6 +118,10 @@ static NSMutableDictionary<NSNumber *, NSString *> *g_desc_cache = nil;
 // private-window-picker prompt. True sharpness above 1x also needs a
 // HiDPI guest display mode; on a 1x guest display WindowServer upscales.
 static float g_capture_density = 1.0f;
+// Desktop mode on the host: rootless windows are not shown, so the
+// guest must not capture/share the screen at all. Host sends
+// SetRootlessVisible (0x0127) on mode change and periodically.
+static BOOL g_rootless_visible = YES;
 
 static uint32_t g_seq = 1;
 // Frame-path statistics, logged every ~5 s so smoothness work is driven
@@ -704,6 +709,38 @@ static BOOL ax_press_window_button(uint64_t wid, NSRect r, CFStringRef attr) {
     return done;
 }
 
+// Exit macOS full-screen Space for a window, if it is in one.
+// Returns YES when the window was fullscreen and the exit was
+// requested. AXFullScreen is a private-ish attribute name; use the
+// literal string.
+static BOOL ax_exit_fullscreen(uint64_t wid, NSRect r) {
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    if (!pidNum) return NO;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
+    if (!app) return NO;
+    CFTypeRef winsRef = NULL;
+    BOOL was = NO;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        NSArray *wins = (__bridge NSArray *)winsRef;
+        for (id wObj in wins) {
+            AXUIElementRef win = (__bridge AXUIElementRef)wObj;
+            if (!ax_window_matches(win, wid, r)) continue;
+            CFTypeRef fsRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, CFSTR("AXFullScreen"), &fsRef) == kAXErrorSuccess && fsRef) {
+                was = CFBooleanGetValue((CFBooleanRef)fsRef);
+                CFRelease(fsRef);
+            }
+            if (was) {
+                AXUIElementSetAttributeValue(win, CFSTR("AXFullScreen"), kCFBooleanFalse);
+            }
+            break;
+        }
+        CFRelease(winsRef);
+    }
+    CFRelease(app);
+    return was;
+}
+
 // Set a window's position/size through Accessibility: title-bar drags
 // fail when the window is mostly off-screen (drag start outside the
 // display) and snap back under WindowServer constraints.
@@ -758,10 +795,57 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
         }
     } else if (ev->action == 5 || ev->action == 6) { // maximize/restore
-        if (!ax_press_window_button(ev->window_id, r, kAXZoomButtonAttribute)) {
+        // Pressing the AX zoom button enters macOS full-screen Space
+        // (measured Tahoe 2026-12-08: window moved off-screen to a
+        // separate Space, rootless stream froze), which is not what
+        // the host green button should do. Maximize by setting the
+        // window geometry to the guest display bounds instead, and
+        // remember the previous bounds for restore. The host side
+        // toggles host fullscreen and scales the frame, so together
+        // the window fills a 4K host monitor.
+        if (ax_exit_fullscreen(ev->window_id, r)) {
+            // Leaving the full-screen Space takes a moment; geometry
+            // set during the transition is discarded (measured).
+            NSLog(@"[lsm-guest-agent] maximize wid=%llu exited guest fullscreen", ev->window_id);
+            usleep(1200000);
+        }
+        if (!g_zoom_restore_bounds) g_zoom_restore_bounds = [NSMutableDictionary dictionary];
+        CGRect disp = CGDisplayBounds(CGMainDisplayID());
+        BOOL atMax = fabs(r.origin.x - disp.origin.x) <= 2 &&
+                     fabs(r.origin.y - disp.origin.y) <= 2 &&
+                     fabs(r.size.width - disp.size.width) <= 2 &&
+                     fabs(r.size.height - disp.size.height) <= 2;
+        NSValue *restore = g_zoom_restore_bounds[@(ev->window_id)];
+        BOOL ok = NO;
+        // Toggle on the saved restore bounds, not atMax: macOS clamps
+        // the maximized height to the visible frame (menu bar + Dock),
+        // so the window never equals the full display bounds and an
+        // atMax check would maximize forever (measured 1848x898 at
+        // y=30 on a 1848x1019 display).
+        if (restore) {
+            NSRect t = restore.rectValue;
+            ok = ax_set_window_geometry(ev->window_id, r, t.origin, t.size, YES);
+            if (ok) [g_zoom_restore_bounds removeObjectForKey:@(ev->window_id)];
+        } else {
+            g_zoom_restore_bounds[@(ev->window_id)] = [NSValue valueWithRect:r];
+            ok = ax_set_window_geometry(ev->window_id, r, disp.origin, disp.size, YES);
+            if (!ok) [g_zoom_restore_bounds removeObjectForKey:@(ev->window_id)];
+        }
+        NSLog(@"[lsm-guest-agent] maximize wid=%llu atMax=%d ok=%d",
+              ev->window_id, atMax, ok);
+        if (!ok && !atMax) {
+            // Last resort: Option-click zoom (maximize, not fullscreen).
             CGPoint pt = CGPointMake(r.origin.x + 56, r.origin.y + 16);
-            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+            CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+            if (down && up) {
+                CGEventSetFlags(down, kCGEventFlagMaskAlternate);
+                CGEventSetFlags(up, kCGEventFlagMaskAlternate);
+                CGEventPost(kCGHIDEventTap, down);
+                CGEventPost(kCGHIDEventTap, up);
+            }
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
         }
     } else if (ev->action == 1) { // move to (arg1, arg2)
         CGRect disp = CGDisplayBounds(CGMainDisplayID());
@@ -878,6 +962,7 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 @property (nonatomic, strong) NSDate *startedAt;
 @property (nonatomic, strong) NSDate *lastCallbackAt;
 @property (nonatomic, strong) NSDate *lastCompleteAt;
+@property (nonatomic, strong) NSDate *lastResizeAt;
 @end
 @implementation LsmWindowStream
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb
@@ -1012,7 +1097,251 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
 }
 #endif
 
+// Per-window streams are the primary capture path (measured on
+// Tahoe 2026-12-08: desktop-independent window stream delivered
+// 273 complete frames in 6 s during scroll at density 1.65, no
+// private-window-picker dialog). Each normal window is shared
+// individually; the full-display stream remains only as a fallback
+// for a focused window whose per-window stream failed or never
+// produced a frame. Transient surfaces keep per-window polling.
+static NSMutableDictionary<NSNumber *, LsmWindowStream *> *g_window_streams = nil;
+static NSMutableDictionary<NSNumber *, NSDate *> *g_window_stream_fail = nil;
+static NSMutableDictionary<NSNumber *, NSDate *> *g_window_stream_first_try = nil;
+static void stop_window_stream(NSNumber *key) {
+    LsmWindowStream *ws = g_window_streams[key];
+    if (ws.stream) [ws.stream stopCaptureWithCompletionHandler:nil];
+    [g_window_streams removeObjectForKey:key];
+}
+static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density) {
+    if (@available(macOS 14.0, *)) {
+        if (!g_window_streams) g_window_streams = [NSMutableDictionary dictionary];
+        if (!g_window_stream_fail) g_window_stream_fail = [NSMutableDictionary dictionary];
+        if (!g_window_stream_first_try) g_window_stream_first_try = [NSMutableDictionary dictionary];
+        NSMutableSet<NSNumber *> *wanted = [NSMutableSet set];
+        NSUInteger started = 0;
+        for (NSDictionary *job in queue) {
+            if ([job[@"layer"] intValue] != 0) continue;
+            if (wanted.count >= 8) break;
+            NSNumber *key = job[@"wid"];
+            [wanted addObject:key];
+            CGRect rect = [job[@"rect"] rectValue];
+            LsmWindowStream *ws = g_window_streams[key];
+            if (ws && !ws.failed) {
+                BOOL sizeChanged =
+                    fabs(ws.size.width - rect.size.width) > 2.0 ||
+                    fabs(ws.size.height - rect.size.height) > 2.0;
+                BOOL densityChanged = fabsf(ws.density - density) > 0.01f;
+                if ((sizeChanged || densityChanged) &&
+                    (!ws.lastResizeAt ||
+                     [ws.lastResizeAt timeIntervalSinceNow] < -0.3)) {
+                    ws.lastResizeAt = [NSDate date];
+                    ws.size = rect.size; ws.density = density;
+                    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                    cfg.width = (size_t)MAX(1, lround(rect.size.width * density));
+                    cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
+                    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                    cfg.showsCursor = NO;
+                    cfg.scalesToFit = NO;
+                    cfg.minimumFrameInterval = CMTimeMake(1, 60);
+                    cfg.queueDepth = 3;
+                    if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
+                        [cfg setValue:@NO forKey:@"capturesAudio"];
+                    if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
+                        [cfg setValue:@YES forKey:@"ignoreShadowsDisplay"];
+                    [ws.stream updateConfiguration:cfg
+                                 completionHandler:^(NSError *e) {
+                        if (e) NSLog(@"[lsm-guest-agent] window stream wid=%llu resize error=%@",
+                                     ws.wid, e);
+                    }];
+                    [g_prev_frames removeObjectForKey:key];
+                    [g_prev_dims removeObjectForKey:key];
+                }
+                continue;
+            }
+            if (ws && ws.failed) {
+                stop_window_stream(key);
+                g_window_stream_fail[key] = [NSDate date];
+            }
+            if (!g_window_stream_first_try[key])
+                g_window_stream_first_try[key] = [NSDate date];
+            NSDate *failAt = g_window_stream_fail[key];
+            if (failAt && [failAt timeIntervalSinceNow] > -10.0) continue;
+            if (started >= 2) continue; // stagger stream creation
+            // Resolve the SCWindow. getShareableContent is the only
+            // route; it is called only for a window without a stream.
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block SCShareableContent *content = nil;
+            [SCShareableContent getShareableContentWithCompletionHandler:
+                ^(SCShareableContent *c, NSError *e) {
+                    content = c; dispatch_semaphore_signal(sem); }];
+            if (dispatch_semaphore_wait(sem,
+                    dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC)) != 0 ||
+                !content)
+                continue;
+            id target = nil;
+            for (id win in content.windows)
+                if ([win windowID] == key.unsignedLongLongValue) { target = win; break; }
+            if (!target) continue;
+            LsmWindowStream *nws = [LsmWindowStream new];
+            nws.wid = key.unsignedLongLongValue;
+            nws.density = density; nws.size = rect.size;
+            nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
+            SCContentFilter *filter = [[SCContentFilter alloc]
+                initWithDesktopIndependentWindow:target];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = (size_t)MAX(1, lround(rect.size.width * density));
+            cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = NO;
+            cfg.scalesToFit = NO;
+            cfg.minimumFrameInterval = CMTimeMake(1, 60);
+            cfg.queueDepth = 3;
+            if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
+                [cfg setValue:@NO forKey:@"capturesAudio"];
+            if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
+                [cfg setValue:@YES forKey:@"ignoreShadowsDisplay"];
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                                  configuration:cfg delegate:nws];
+            NSError *err = nil;
+            if (![stream addStreamOutput:nws type:SCStreamOutputTypeScreen
+                      sampleHandlerQueue:dispatch_get_global_queue(
+                          QOS_CLASS_USER_INTERACTIVE, 0) error:&err]) {
+                g_window_stream_fail[key] = [NSDate date];
+                continue;
+            }
+            nws.stream = stream; nws.startedAt = [NSDate date];
+            g_window_streams[key] = nws;
+            started++;
+            NSLog(@"[lsm-guest-agent] window stream start wid=%llu size=%.0fx%.0f density=%.2f",
+                  nws.wid, rect.size.width, rect.size.height, density);
+            [stream startCaptureWithCompletionHandler:^(NSError *e) {
+                if (e) {
+                    NSLog(@"[lsm-guest-agent] window stream wid=%llu start error=%@",
+                          nws.wid, e);
+                    nws.failed = YES;
+                }
+            }];
+        }
+        // Streams for windows no longer wanted (closed/minimized).
+        for (NSNumber *key in [g_window_streams.allKeys copy])
+            if (![wanted containsObject:key]) stop_window_stream(key);
+    }
+}
+static BOOL window_stream_live(uint64_t wid) {
+    LsmWindowStream *ws = g_window_streams[@(wid)];
+    if (!ws || ws.failed || ws.frameCount == 0) return NO;
+    NSDate *last = nil;
+    @synchronized (ws) { last = ws.lastCallbackAt; }
+    return last && [last timeIntervalSinceNow] > -1.2;
+}
+
+// Per-window SCStream probe (user question 2026-12-08: can sharing
+// be per-window instead of full-display crop?). Triggered once by
+// creating ~/.local/share/lsm/sck-per-window-probe; runs desktop-
+// independent window streams for up to 3 on-screen normal windows
+// for 6 s alongside the display stream and logs complete/idle
+// callback counts. Never uses SCScreenshotManager (private window
+// picker dialog). Results decide whether per-window streams can
+// replace the display crop without losing 30 fps.
+static void maybe_run_per_window_probe(void) {
+#if LSM_HAVE_SCK
+    static NSDate *lastProbe = nil;
+    if (lastProbe && [lastProbe timeIntervalSinceNow] > -60.0) return;
+    NSString *trigger = [NSHomeDirectory() stringByAppendingPathComponent:
+        @".local/share/lsm/sck-per-window-probe"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:trigger]) return;
+    [[NSFileManager defaultManager] removeItemAtPath:trigger error:nil];
+    lastProbe = [NSDate date];
+    float density = g_capture_density;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (@available(macOS 14.0, *)) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block SCShareableContent *content = nil;
+            [SCShareableContent getShareableContentWithCompletionHandler:
+                ^(SCShareableContent *c, NSError *e) {
+                    content = c; dispatch_semaphore_signal(sem); }];
+            if (dispatch_semaphore_wait(sem,
+                    dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 ||
+                !content) {
+                NSLog(@"[lsm-guest-agent] per-window probe: no shareable content");
+                return;
+            }
+            NSMutableArray *streams = [NSMutableArray array];
+            for (id win in content.windows) {
+                if (streams.count >= 3) break;
+                if (![win isOnScreen]) continue;
+                if ([win windowLayer] != 0) continue;
+                CGRect f = [win frame];
+                if (f.size.width < 200 || f.size.height < 150) continue;
+                NSString *owner = [[win owningApplication] applicationName] ?: @"?";
+                LsmWindowStream *ws = [LsmWindowStream new];
+                ws.wid = [win windowID]; ws.density = density;
+                ws.size = f.size; ws.sourceRect = CGRectMake(0, 0, f.size.width, f.size.height);
+                SCContentFilter *filter = [[SCContentFilter alloc]
+                    initWithDesktopIndependentWindow:win];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                cfg.width = (size_t)MAX(1, lround(f.size.width * density));
+                cfg.height = (size_t)MAX(1, lround(f.size.height * density));
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                cfg.showsCursor = NO;
+                cfg.scalesToFit = NO;
+                cfg.minimumFrameInterval = CMTimeMake(1, 60);
+                cfg.queueDepth = 3;
+                if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
+                    [cfg setValue:@NO forKey:@"capturesAudio"];
+                if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
+                    [cfg setValue:@YES forKey:@"ignoreShadowsDisplay"];
+                SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                                      configuration:cfg delegate:ws];
+                NSError *err = nil;
+                if (![stream addStreamOutput:ws type:SCStreamOutputTypeScreen
+                          sampleHandlerQueue:dispatch_get_global_queue(
+                              QOS_CLASS_USER_INTERACTIVE, 0) error:&err]) {
+                    NSLog(@"[lsm-guest-agent] per-window probe wid=%llu owner=%@ addOutput error=%@",
+                          ws.wid, owner, err);
+                    continue;
+                }
+                ws.stream = stream; ws.startedAt = [NSDate date];
+                [streams addObject:ws];
+                NSLog(@"[lsm-guest-agent] per-window probe start wid=%llu owner=%@ frame=%.0fx%.0f cfg=%zux%zu density=%.2f",
+                      ws.wid, owner, f.size.width, f.size.height,
+                      cfg.width, cfg.height, density);
+                [stream startCaptureWithCompletionHandler:^(NSError *e) {
+                    NSLog(@"[lsm-guest-agent] per-window probe wid=%llu start error=%@",
+                          ws.wid, e);
+                    if (e) ws.failed = YES;
+                }];
+            }
+            if (!streams.count) {
+                NSLog(@"[lsm-guest-agent] per-window probe: no suitable windows");
+                return;
+            }
+            [NSThread sleepForTimeInterval:6.0];
+            for (LsmWindowStream *ws in streams) {
+                NSLog(@"[lsm-guest-agent] per-window probe result wid=%llu complete=%llu idle=%llu frame=%ux%u failed=%d",
+                      ws.wid, ws.frameCount, ws.idleCount,
+                      ws.frameW, ws.frameH, ws.failed);
+                [ws.stream stopCaptureWithCompletionHandler:nil];
+            }
+        }
+    });
+#endif
+}
+
 static void sync_visible_windows(int fd) {
+    if (!g_rootless_visible) {
+#if LSM_HAVE_SCK
+        if (g_focus_stream.stream) {
+            [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
+            g_focus_stream = nil;
+        }
+        for (NSNumber *key in [g_window_streams.allKeys copy])
+            stop_window_stream(key);
+        NSLog(@"[lsm-guest-agent] rootless hidden (Desktop mode); capture stopped");
+#endif
+        return; // no descriptors, no frames, no screen sharing
+    }
+    maybe_run_per_window_probe();
     static NSDate *lastSync = nil;
     static double tickMsAccum = 0; static int tickCount = 0;
     NSDate *syncStart = [NSDate date];
@@ -1039,7 +1368,7 @@ static void sync_visible_windows(int fd) {
         double secs = [syncStart timeIntervalSinceDate:g_stat_since];
         NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
               "proc=%.1fms send=%.1fms "
-              "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu",
+              "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu win_complete=%llu ticks=%d input_age=%.2f",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
               g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
@@ -1049,7 +1378,10 @@ static void sync_visible_windows(int fd) {
               g_stat_shifts,
 #if LSM_HAVE_SCK
               g_focus_stream ? g_focus_stream.frameCount : 0,
-              g_focus_stream ? g_focus_stream.idleCount : 0);
+              g_focus_stream ? g_focus_stream.idleCount : 0,
+              (uint64_t)[[g_window_streams.allValues valueForKeyPath:@"@sum.frameCount"] unsignedLongLongValue],
+              tickCount,
+              CACurrentMediaTime() - g_last_input_at);
 #else
               0ULL, 0ULL);
 #endif
@@ -1294,7 +1626,68 @@ static void sync_visible_windows(int fd) {
         CGRect r = [job[@"rect"] rectValue];
         unionRect = CGRectIsEmpty(unionRect) ? r : CGRectUnion(unionRect, r);
     }
-    ensure_focus_stream(focusedWid, unionRect, g_capture_density);
+    ensure_window_streams(captureQueue, g_capture_density);
+    // Full-display sharing is only a fallback now: start it when
+    // the focused window has no live per-window stream (failed, or
+    // no frame within the grace period after creation).
+    BOOL focusedPerWindow = focusedWid && window_stream_live(focusedWid);
+    LsmWindowStream *focusedStream = focusedWid ? g_window_streams[@(focusedWid)] : nil;
+    NSDate *focusedFirstTry = focusedWid
+        ? g_window_stream_first_try[@(focusedWid)] : nil;
+    BOOL focusedGrace = (focusedStream && !focusedStream.failed &&
+        [focusedStream.startedAt timeIntervalSinceNow] > -3.0) ||
+        (focusedFirstTry &&
+         [focusedFirstTry timeIntervalSinceNow] > -3.0 &&
+         !g_window_stream_fail[@(focusedWid)]);
+    if (!focusedPerWindow && !focusedGrace && focusedWid)
+        ensure_focus_stream(focusedWid, unionRect, g_capture_density);
+    else if (focusedPerWindow && g_focus_stream.stream) {
+        [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
+        g_focus_stream = nil;
+        NSLog(@"[lsm-guest-agent] per-window sharing active; display stream stopped");
+    }
+    // Send dirty per-window frames (whole window, no crop).
+    NSMutableSet<NSNumber *> *perWindowSent = [NSMutableSet set];
+    {
+        static double lastPerWindowProcessAt = 0;
+        double nowMedia = CACurrentMediaTime();
+        BOOL idleThrottled = nowMedia - g_last_input_at > 0.5 &&
+            nowMedia - lastPerWindowProcessAt < 0.025;
+        if (!idleThrottled) lastPerWindowProcessAt = nowMedia;
+        if (!idleThrottled) {
+            for (NSDictionary *job in captureQueue) {
+                if ([job[@"layer"] intValue] != 0) continue;
+                if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
+                    continue;
+                NSNumber *key = job[@"wid"];
+                LsmWindowStream *ws = g_window_streams[key];
+                if (!ws || ws.failed) continue;
+                CVPixelBufferRef pb = NULL;
+                uint32_t fw = 0, fh = 0;
+                uint64_t capturedUs = 0;
+                @synchronized (ws) {
+                    if (ws.dirty && ws.latestBuffer) {
+                        pb = CVPixelBufferRetain(ws.latestBuffer);
+                        fw = ws.frameW; fh = ws.frameH;
+                        ws.dirty = NO;
+                        if (ws.lastCompleteAt)
+                            capturedUs = (uint64_t)(
+                                ws.lastCompleteAt.timeIntervalSince1970 *
+                                1000000.0);
+                    }
+                }
+                if (!pb) continue;
+                CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                send_window_frame_strided_ts(
+                    fd, key.unsignedLongLongValue, fw, fh,
+                    CVPixelBufferGetBaseAddress(pb),
+                    CVPixelBufferGetBytesPerRow(pb), capturedUs);
+                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                CVPixelBufferRelease(pb);
+                [perWindowSent addObject:key];
+            }
+        }
+    }
     // A stream is usable only while it keeps calling back. The old
     // check (frameCount > 0 once) froze rootless windows on the last
     // streamed frame when the stream went silent after login.
@@ -1412,7 +1805,11 @@ static void sync_visible_windows(int fd) {
         }
         NSMutableArray *transientJobs = [NSMutableArray array];
         for (NSDictionary *job in captureQueue)
-            if ([job[@"layer"] intValue] != 0 &&
+            if ([job[@"layer"] intValue] == 0 &&
+                !window_stream_live([job[@"wid"] unsignedLongLongValue]) &&
+                ([job[@"urgent"] boolValue] || (syncTick % 10) == 0))
+                [transientJobs addObject:job];
+            else if ([job[@"layer"] intValue] != 0 &&
                 ([job[@"new"] boolValue] ||
                  ([job[@"layer"] intValue] >= 100 &&
                   (syncTick % 6) == 0) ||
@@ -1433,6 +1830,9 @@ static void sync_visible_windows(int fd) {
                 // transparent margins showed the black/desktop behind
                 // them as a huge reflected background.
                 if ([job[@"layer"] intValue] != 0) continue;
+                if ([perWindowSent containsObject:job[@"wid"]] ||
+                    window_stream_live([job[@"wid"] unsignedLongLongValue]))
+                    continue; // shared per-window, not cropped
                 // A system overlay (private-window-picker dialog,
                 // notification) lying over this window would be baked
                 // into every cropped window beneath it, duplicating
@@ -1496,10 +1896,17 @@ static void sync_visible_windows(int fd) {
             g_stream_last_fail = [NSDate date];
         }
         // Polling fallback: urgent windows every tick, others 1/10.
+        // Windows with a live per-window stream are excluded: they
+        // were already sent above and polling them only saturates
+        // WindowServer.
         NSMutableArray *rest = [NSMutableArray array];
-        for (NSDictionary *job in captureQueue)
+        for (NSDictionary *job in captureQueue) {
+            if ([job[@"layer"] intValue] == 0 &&
+                window_stream_live([job[@"wid"] unsignedLongLongValue]))
+                continue;
             if ([job[@"urgent"] boolValue] || (syncTick % 10) == 0)
                 [rest addObject:job];
+        }
         captureQueue = rest;
     }
 #endif
@@ -1525,7 +1932,10 @@ static void sync_visible_windows(int fd) {
                 // A polling capture of a normal window that finished
                 // after the display stream took over is stale by
                 // construction; sending it reverted streamed rows.
-                if (streamLive && [f[@"layer"] intValue] == 0) continue;
+                if ([f[@"layer"] intValue] == 0 &&
+                    (streamLive ||
+                     window_stream_live([f[@"wid"] unsignedLongLongValue])))
+                    continue;
 #endif
                 send_window_frame_ts(fd, [f[@"wid"] unsignedLongLongValue],
                                   [f[@"w"] unsignedIntValue],
@@ -1620,6 +2030,9 @@ static void sync_visible_windows(int fd) {
             [g_prev_frames removeObjectForKey:known];
             [g_prev_dims removeObjectForKey:known];
             [g_desc_cache removeObjectForKey:known];
+#if LSM_HAVE_SCK
+            stop_window_stream(known);
+#endif
             NSLog(@"[lsm-guest-agent] window destroyed wid=%llu", wid);
         }
     }
@@ -1687,6 +2100,19 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                     // diff base every ~30 s, costing a full-frame
                     // encode/send/decode hitch each time.
                     if (changed || (flags & 1u)) {
+                        [g_prev_frames removeAllObjects];
+                        [g_prev_dims removeAllObjects];
+                    }
+                }
+            } else if (hdr.type == 0x0127 && hdr.payload_size >= sizeof(uint32_t)) {
+                BOOL visible = ((const uint32_t *)payload)[0] != 0;
+                if (visible != g_rootless_visible) {
+                    g_rootless_visible = visible;
+                    NSLog(@"[lsm-guest-agent] rootless visible -> %d", visible);
+                    if (visible) {
+                        // Re-announce every window with a full frame:
+                        // host surfaces were destroyed while hidden.
+                        [g_desc_cache removeAllObjects];
                         [g_prev_frames removeAllObjects];
                         [g_prev_dims removeAllObjects];
                     }
@@ -1801,13 +2227,14 @@ int main(int argc, const char *argv[]) {
                         int state = granted | (ax << 1) | (post << 2);
                         if (state != lastPerm || (permTick % 300) == 1) {
                             lastPerm = state;
-                            char msg[160];
+                            char msg[192];
                             snprintf(msg, sizeof(msg),
-                                "agent_version=%s screen_recording=%s accessibility=%s post_event=%s",
+                                "agent_version=%s screen_recording=%s accessibility=%s post_event=%s rootless_visible=%d",
                                 LSM_AGENT_VERSION,
                                 granted ? "granted" : "denied",
                                 ax ? "granted" : "denied",
-                                post ? "granted" : "denied");
+                                post ? "granted" : "denied",
+                                g_rootless_visible ? 1 : 0);
                             NSLog(@"[lsm-guest-agent] %s", msg);
                             send_frame(client, 1 /* Control */, 0x0017 /* GuestStats */,
                                        msg, (uint32_t)strlen(msg));
@@ -1860,10 +2287,20 @@ int main(int argc, const char *argv[]) {
                     // idle-throttles stream processing to 25 ms and
                     // dirty stays set, so skipping the wait would
                     // spin the loop at idle.
-                    if (g_focus_stream &&
-                        CACurrentMediaTime() - g_last_input_at < 0.5) {
-                        @synchronized (g_focus_stream) {
-                            frameWaiting = g_focus_stream.dirty;
+                    if (CACurrentMediaTime() - g_last_input_at < 0.5) {
+                        if (g_focus_stream) {
+                            @synchronized (g_focus_stream) {
+                                frameWaiting = g_focus_stream.dirty;
+                            }
+                        }
+                        if (!frameWaiting) {
+                            for (NSNumber *key in g_window_streams) {
+                                LsmWindowStream *ws = g_window_streams[key];
+                                @synchronized (ws) {
+                                    if (ws.dirty) frameWaiting = YES;
+                                }
+                                if (frameWaiting) break;
+                            }
                         }
                     }
 #endif

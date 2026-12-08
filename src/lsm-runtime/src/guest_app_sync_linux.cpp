@@ -384,13 +384,12 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
       app.icon_source = previous.icon_source;
     }
     registry.upsert(app);
-    std::string shortcut_icon =
-        !app.icon_path.empty() && fs::exists(app.icon_path) &&
-                fs::path(app.icon_path).extension() == ".png"
-            ? app.icon_path
-            : generic;
-    std::string desktop;
-    create_app_start_menu_shortcut(app.name, app.id, shortcut_icon, desktop);
+    // No shortcuts here: apps-sync must not place macOS app
+    // shortcuts on the Linux desktop (or applications menu) every
+    // time. A shortcut is created only when the user asks for that
+    // one app in the launcher (Manager context menu / CLI).
+    // Existing shortcuts are left untouched.
+    (void)generic;
     ++synced;
   }
   // Apps uninstalled in the guest leave the library and shortcuts.

@@ -255,14 +255,30 @@ password, and neither is bypassed.
 Like Parallels' Coherence vs full-screen desktop:
 
 - `window` mode: macOS apps appear as individual rootless windows on the
-  Linux desktop (guest bridge + rootless compositor); the VM starts
-  headless (`reims-ctl start --headless`). Live frames verified. The
+  Linux desktop (guest bridge + rootless compositor). Each macOS
+  window is shared individually with its own ScreenCaptureKit
+  desktop-independent window stream; the full-display stream is
+  only a fallback for a focused window whose per-window stream
+  failed. Live frames verified. The
   window backend (`auto`/`x11`/`wayland`) is chosen in VM Settings or
   `lsm display-backend`, saved as `rootless_backend=` in
   `runtime/config/linux-settings.txt`, preserved across reinstall, and
-  applied immediately by recreating host windows on the new backend. Display scale (`rootless_scale=`, Auto/manual) follows the host monitor DPI per window (wp_fractional_scale + wp_viewport on Wayland, wl_output scale fallback, Xft.dpi on X11), converts input/resize coordinates by the resulting zoom, and is shown with host/effective/guest-density values in VM Settings.
+  applied immediately by recreating host windows on the new backend.
+  The macOS traffic-light buttons are drawn by the host (per-window
+  capture renders them as a blank pill) and are clickable: red
+  closes, yellow minimizes, green maximizes the guest window and
+  toggles host fullscreen, scaling the frame aspect-preservingly
+  to fill the host monitor even when its logical size exceeds the
+  guest display point size (verified on a 3840x2160 monitor at
+  scale 1.65, logical 2327x1309, guest display 1848x1019 pt).
+  Display scale (`rootless_scale=`, Auto/manual) follows the host monitor DPI per window (wp_fractional_scale + wp_viewport on Wayland, wl_output scale fallback, Xft.dpi on X11), converts input/resize coordinates by the resulting zoom, and is shown with host/effective/guest-density values in VM Settings.
 - `desktop` mode: the whole macOS desktop in one window
-  (`reims-ctl start` with its display window).
+  (`reims-ctl start` with its display window). Rootless windows are
+  never shown in this mode: switching to `desktop` hides existing
+  rootless windows immediately (host surfaces destroyed/unmapped,
+  tracked guest windows kept), blocks new ones, and tells the guest
+  agent to stop screen capture entirely. Switching back to
+  `window` re-shows the tracked windows and resumes capture.
 
 ```sh
 lsm display-mode            # show current mode
@@ -271,8 +287,14 @@ lsm display-mode desktop    # or: window
 
 The mode is saved in `runtime/config/linux-settings.txt`
 (`display_mode=`) and exposed at `GET/POST /api/settings/display-mode`.
-Switching while the VM runs applies at the next VM start (reported as
-`"applies":"next-start"`); otherwise it applies immediately.
+Switching while the VM runs is seamless and needs no VM restart:
+the VM always starts with its reims desktop window, Desktop mode
+unminimizes/activates that window and hides rootless windows
+(guest capture stops), Window mode minimizes the desktop window
+and re-shows rootless windows. Guest windows, focus, input and
+clipboard are preserved across the switch. Only a VM started
+headless by an older version (or fresh install) still needs one
+restart to gain the desktop window.
 
 ## Variable disk size and memory
 - Memory/CPUs: Manager settings or `POST /api/settings/resources`
@@ -323,7 +345,7 @@ Invalid values are rejected before installation starts. LSM then drives
 the offline installer, creates the account with your settings, skips
 Setup Assistant, enables auto-login, disables sleep/display-off/screen
 lock (plus a caffeinate LaunchAgent), enables SSH with an LSM-generated
-key, stages the guest agent, syncs Linux app shortcuts, and verifies a
+key, stages the guest agent, syncs the macOS app list/icons (no shortcuts), and verifies a
 logged-in Finder desktop over SSH. No Remote Login toggle or SSH
 post-setup is needed for a fresh install.
 
@@ -357,7 +379,8 @@ export LSM_GUEST_SSH_TARGET=<macos-user>@127.0.0.1
 export LSM_GUEST_USER=<macos-user>
 lsm guest-agent install     # builds/registers lsm-guest-agent (sudo prompt in guest)
 lsm guest-session enable    # auto-login + no sleep/display-off/screen-lock
-lsm apps-sync               # discover installed apps + icons, create Linux .desktop shortcuts
+lsm apps-sync               # discover installed apps + icons (creates no shortcuts)
+lsm app-shortcut <bundle-id> # place that one app on the Linux desktop
 lsm guest-session verify    # logged-in Finder session check
 ```
 
@@ -408,16 +431,32 @@ the OpenCore picker with a 30 s timeout (original ShowPicker/Timeout
 restored afterwards, whole-image backup kept) so the Cmd+R hotkey
 window cannot be missed, and in Recovery it mounts the sealed System
 volume read-only to reach sqlite3/codesign/csreq. The repair also
-writes Managed Preferences that suppress the BTM "background activity"
-advisory for the guest agent (notificationsettings with bool-false
-values plus servicemanagement label rules, system-wide and per-user;
-pre-existing files are backed up). It never resets a password or adds a sudoers
+writes Managed Preferences aimed at the BTM "background activity"
+advisory (notificationsettings with bool-false values plus
+servicemanagement label rules, system-wide and per-user;
+pre-existing files are backed up) and removes the configuration
+profile earlier versions staged in
+`ConfigurationProfiles/Setup`: on Tahoe a profile containing
+`com.apple.servicemanagement` is rejected unless it comes from a
+user-approved MDM server, and staging it only left a "downloaded,
+not installed" entry in Device Management. LSM therefore never
+stages a profile. The remaining suppression route is explicit and
+manual: `lsm guest-agent btm-profile [path]` writes a
+notifications-only profile (manual install is allowed for that
+payload type; macOS asks for the admin password when the user
+double-clicks it inside macOS). Note it suppresses BTM advisories
+for every app, not only LSM. It never resets a password or adds a sudoers
 entry. If FileVault locks the Data volume in Recovery, the repair reports
 that and the one manual action left is running `install.command` on the
 LSM_AGENT volume (or allowing lsm-guest-agent in Privacy & Security >
 Accessibility) after logging in.
 
-Linux shortcuts run `lsmlaunch <bundle-id>`: the daemon wakes the VM
+Apps-sync, install and launch never create Linux shortcuts. A
+macOS app shortcut reaches the Linux desktop only when the user
+asks for that one app: Manager right-click → "Create desktop
+shortcut", or `lsm app-shortcut <bundle-id>`. Existing shortcuts
+are left untouched. Such shortcuts run `lsmlaunch <bundle-id>`:
+the daemon wakes the VM
 (QMP `cont`/`system_wakeup`, loopback SSH/agent host forwards), verifies a
 logged-in Finder session, and only then launches the app.
 

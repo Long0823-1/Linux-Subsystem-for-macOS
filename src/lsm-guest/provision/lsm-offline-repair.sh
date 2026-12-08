@@ -193,138 +193,17 @@ for mpdir in "$MP" "$MP/$U"; do
 done
 log "BTM advisory suppression written (managed preferences)"
 
-# Layer 2, configuration profile: stage a real profile in
-# ConfigurationProfiles/Setup and clear .profileSetupDone so the
-# Setup folder is processed again. Measured on Tahoe (2026-12-07):
-# macOS did NOT install it (profiles list: none, BTM banner
-# remained), so this layer alone does not hold either; kept in case
-# another macOS version honours the Setup folder.
-CPSETUP="$D/private/var/db/ConfigurationProfiles/Setup"
-mkdir -p "$CPSETUP"
-cat >"$CPSETUP/com.lsm.btm-suppression.mobileconfig" <<'LSM_PROFILE'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>PayloadContent</key>
-	<array>
-		<dict>
-			<key>NotificationSettings</key>
-			<array>
-				<dict>
-					<key>AlertType</key>
-					<integer>0</integer>
-					<key>BadgesEnabled</key>
-					<false/>
-					<key>BundleIdentifier</key>
-					<string>com.apple.btmnotificationagent</string>
-					<key>CriticalAlertEnabled</key>
-					<false/>
-					<key>NotificationsEnabled</key>
-					<false/>
-					<key>ShowInLockScreen</key>
-					<false/>
-					<key>ShowInNotificationCenter</key>
-					<false/>
-					<key>SoundsEnabled</key>
-					<false/>
-				</dict>
-				<dict>
-					<key>AlertType</key>
-					<integer>0</integer>
-					<key>BadgesEnabled</key>
-					<false/>
-					<key>BundleIdentifier</key>
-					<string>com.apple.BTMNotificationAgent</string>
-					<key>CriticalAlertEnabled</key>
-					<false/>
-					<key>NotificationsEnabled</key>
-					<false/>
-					<key>ShowInLockScreen</key>
-					<false/>
-					<key>ShowInNotificationCenter</key>
-					<false/>
-					<key>SoundsEnabled</key>
-					<false/>
-				</dict>
-			</array>
-			<key>PayloadDisplayName</key>
-			<string>Notifications</string>
-			<key>PayloadIdentifier</key>
-			<string>com.lsm.btm-suppression.notifications</string>
-			<key>PayloadType</key>
-			<string>com.apple.notificationsettings</string>
-			<key>PayloadUUID</key>
-			<string>4D6AD8A3-D87F-4A0A-97C1-792760217A7F</string>
-			<key>PayloadVersion</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>PayloadDisplayName</key>
-			<string>Service Management - Managed Login Items</string>
-			<key>PayloadIdentifier</key>
-			<string>com.lsm.btm-suppression.servicemanagement</string>
-			<key>PayloadType</key>
-			<string>com.apple.servicemanagement</string>
-			<key>PayloadUUID</key>
-			<string>3B4D9E37-7AF2-4CF3-9EC2-21FA249F2B03</string>
-			<key>PayloadVersion</key>
-			<integer>1</integer>
-			<key>Rules</key>
-			<array>
-				<dict>
-					<key>RuleType</key>
-					<string>Label</string>
-					<key>RuleValue</key>
-					<string>com.lsm.guestagent</string>
-				</dict>
-				<dict>
-					<key>RuleType</key>
-					<string>Label</string>
-					<key>RuleValue</key>
-					<string>com.lsm.keepawake</string>
-				</dict>
-				<dict>
-					<key>RuleType</key>
-					<string>Label</string>
-					<key>RuleValue</key>
-					<string>com.lsm.powerpolicy</string>
-				</dict>
-				<dict>
-					<key>RuleType</key>
-					<string>BundleIdentifier</string>
-					<key>RuleValue</key>
-					<string>com.lsm.guestagent</string>
-				</dict>
-			</array>
-		</dict>
-	</array>
-	<key>PayloadDescription</key>
-	<string>Suppresses the background-item advisory for the LSM guest agent and approves its login item.</string>
-	<key>PayloadDisplayName</key>
-	<string>Linux Subsystem for macOS Background Items</string>
-	<key>PayloadIdentifier</key>
-	<string>com.lsm.btm-suppression</string>
-	<key>PayloadOrganization</key>
-	<string>Linux Subsystem for macOS</string>
-	<key>PayloadRemovalDisallowed</key>
-	<false/>
-	<key>PayloadScope</key>
-	<string>System</string>
-	<key>PayloadType</key>
-	<string>Configuration</string>
-	<key>PayloadUUID</key>
-	<string>2CB05D74-E4FD-440E-8A61-AF1C49E30E2B</string>
-	<key>PayloadVersion</key>
-	<integer>1</integer>
-</dict>
-</plist>
-LSM_PROFILE
-chmod 644 "$CPSETUP/com.lsm.btm-suppression.mobileconfig"
-rm -f "$D/private/var/db/ConfigurationProfiles/.profileSetupDone" \
-      "$CPSETUP/.profileSetupDone"
-log "BTM suppression profile staged (not installed on measured Tahoe; kept as a layer)"
-
+# No configuration profile is staged any more. Measured on Tahoe
+# (2026-12-08): a profile containing com.apple.servicemanagement
+# is rejected unless it comes from a user-approved MDM server, and
+# staging it in ConfigurationProfiles/Setup only left a
+# "downloaded, not installed" entry in Device Management plus an
+# install error when opened. Remove the profile earlier versions
+# staged so that entry disappears; BTM suppression relies on the
+# layers that do not need MDM (below), and the notifications-only
+# profile remains a manual, admin-password option documented in
+# docs/LINUX.md -- never staged silently.
+rm -f "$D/private/var/db/ConfigurationProfiles/Setup/com.lsm.btm-suppression.mobileconfig" 2>/dev/null || true
 # Layer 3, local MCX: write the same two domains into the local
 # directory's computer record with dscl -mcxset, the pre-MDM way of
 # delivering managed preferences. This is directory data, not a file

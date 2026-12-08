@@ -46,6 +46,7 @@ struct XApi{
  int (*default_depth)(Display*,int)=nullptr; Visual* (*default_visual)(Display*,int)=nullptr;
  Window (*create_simple_window)(Display*,Window,int,int,unsigned,unsigned,unsigned,unsigned long,unsigned long)=nullptr;
  int (*select_input)(Display*,Window,long)=nullptr; int (*map_window)(Display*,Window)=nullptr;
+ int (*unmap_window)(Display*,Window)=nullptr;
  int (*destroy_window)(Display*,Window)=nullptr; int (*store_name)(Display*,Window,const char*)=nullptr;
  int (*move_resize_window)(Display*,Window,int,int,unsigned,unsigned)=nullptr;
  int (*move_window)(Display*,Window,int,int)=nullptr;
@@ -57,6 +58,7 @@ struct XApi{
  int (*next_event)(Display*,XEvent*)=nullptr; Atom (*intern_atom)(Display*,const char*,int)=nullptr;
  int (*set_wm_protocols)(Display*,Window,Atom*,int)=nullptr; KeySym (*lookup_keysym)(XKeyEvent*,int)=nullptr;
  int (*connection_number)(Display*)=nullptr;
+ int (*send_event)(Display*,Window,int,long,XEvent*)=nullptr;
  int (*change_property)(Display*,Window,Atom,Atom,int,int,const unsigned char*,int)=nullptr;
  int (*get_window_property)(Display*,Window,Atom,long,long,int,Atom,Atom*,int*,unsigned long*,unsigned long*,unsigned char**)=nullptr;
  int (*free_mem)(void*)=nullptr;
@@ -81,7 +83,7 @@ struct XApi{
    lib=dlopen("libX11.so.6",RTLD_NOW|RTLD_LOCAL); if(!lib){err=dlerror()?dlerror():"libX11.so.6 not found";return false;}
    bool ok=sym(open_display,"XOpenDisplay")&&sym(close_display,"XCloseDisplay")&&sym(default_screen,"XDefaultScreen")
      &&sym(root_window,"XRootWindow")&&sym(default_depth,"XDefaultDepth")&&sym(default_visual,"XDefaultVisual")
-     &&sym(create_simple_window,"XCreateSimpleWindow")&&sym(select_input,"XSelectInput")&&sym(map_window,"XMapWindow")
+     &&sym(create_simple_window,"XCreateSimpleWindow")&&sym(select_input,"XSelectInput")&&sym(map_window,"XMapWindow")&&sym(unmap_window,"XUnmapWindow")
      &&sym(destroy_window,"XDestroyWindow")&&sym(store_name,"XStoreName")&&sym(move_resize_window,"XMoveResizeWindow")&&sym(move_window,"XMoveWindow")
      &&sym(create_gc,"XCreateGC")&&sym(free_gc,"XFreeGC")&&sym(create_image,"XCreateImage")&&sym(put_image,"XPutImage")
      &&sym(destroy_image,"XDestroyImage")&&sym(flush,"XFlush")&&sym(pending,"XPending")&&sym(next_event,"XNextEvent")
@@ -89,6 +91,7 @@ struct XApi{
      &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
    sym(get_window_property,"XGetWindowProperty");sym(free_mem,"XFree");sym(raise_window,"XRaiseWindow");
    sym(get_default,"XGetDefault");  // optional: Xft.dpi scale detection
+   sym(send_event,"XSendEvent");
    sym(match_visual_info,"XMatchVisualInfo");sym(create_window,"XCreateWindow");
    sym(create_colormap,"XCreateColormap");
    sym(open_im,"XOpenIM");sym(close_im,"XCloseIM");sym(create_ic,"XCreateIC");
@@ -443,6 +446,7 @@ struct RootlessCompositor::Impl{
    WlProxy *wl_fractional=nullptr,*wl_viewport=nullptr;
    double host_scale=0,zoom=1;
    bool wl_configured=false,wl_activated=false,frac_received=false;
+   bool wl_maximized=false,wl_fullscreen=false,host_sized=false;
    std::string monitor;
    std::string identity; // guest bundle ID
    std::string app_id;   // lsm-<bundle> matching the desktop entry
@@ -478,6 +482,7 @@ struct RootlessCompositor::Impl{
  unsigned int x_held_keycode=0;
  std::unordered_set<unsigned int> x_suppressed_releases; // IM-consumed presses
  std::atomic<bool> running{false}; std::thread pump; mutable std::recursive_mutex mu;
+ std::atomic<bool> windows_visible{true}; // false in Desktop mode
  std::unordered_map<uint64_t,Entry> wins; std::unordered_map<Window,uint64_t> by_win;
  std::atomic<float> scale{1.0f},density{1.0f};
  // dirty_y/dirty_h are in guest-frame pixels; dirty_h==0 means the
@@ -490,6 +495,11 @@ struct RootlessCompositor::Impl{
    // density mismatch); nearest-neighbour keeps text edges crisp.
    int tw=e.client_w>0?e.client_w:static_cast<int>(e.pw);
    int th=e.client_h>0?e.client_h:static_cast<int>(e.ph);
+   if(host_scaled(e)&&e.desc.bounds.width>0&&e.desc.bounds.height>0){
+     double fit=host_fit_scale(e);
+     tw=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*fit)));
+     th=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*fit)));
+   }
    if(dirty_h==0||dirty_y>=e.ph||e.drawn_w!=tw||e.drawn_h!=th){
      dirty_y=0;dirty_h=e.ph;
    }
@@ -552,7 +562,7 @@ struct RootlessCompositor::Impl{
    XImage* img=x.create_image(dpy,x_argb_visual?x_argb_visual:x.default_visual(dpy,screen),
        static_cast<unsigned>(x_argb_visual?x_argb_depth:x.default_depth(dpy,screen)),ZPixmap,0,copy,iw,ih,32,istride);
    if(!img)return;
-   x.put_image(dpy,e.win,e.gc,img,0,0,0,dy0,iw,ih);
+   x.put_image(dpy,e.win,e.gc,img,0,0,host_offset_x(e),dy0+host_offset_y(e),iw,ih);
    img->data=nullptr; // buffer owned by the entry, never by XImage
    x.destroy_image(img); x.flush(dpy);
    e.drawn_w=tw;e.drawn_h=th;
@@ -591,6 +601,48 @@ struct RootlessCompositor::Impl{
      e.zoom=manual>0?manual:host;
    }
    return e.zoom;
+ }
+ // When the host window is maximized/fullscreen (or otherwise sized
+ // by the host WM beyond what the guest display can provide), the
+ // guest frame is scaled to the host client size instead of forcing
+ // the host window back to the guest point size. This is what lets a
+ // rootless window fill a 4K monitor whose logical size (2327x1309
+ // at scale 1.65) exceeds the guest display's point size
+ // (1848x1019 for a 3696x2038 HiDPI framebuffer): guest zoom alone
+ // capped the window at ~79% of the monitor. Input coordinates use
+ // the same effective zoom so clicks stay aligned when scaled.
+ bool host_scaled(Entry& e){
+   if(e.wl_maximized||e.wl_fullscreen)return true;
+   if(!e.host_sized||e.client_w<=0||e.client_h<=0||
+      e.desc.bounds.width<=0||e.desc.bounds.height<=0)return false;
+   double base=entry_zoom(e);
+   return std::abs(e.client_w-e.desc.bounds.width*base)>2||
+          std::abs(e.client_h-e.desc.bounds.height*base)>2;
+ }
+ // Uniform aspect-preserving fit scale for host-scaled windows.
+ // Stretching x/y independently distorted fixed-size windows badly
+ // (Calculator fullscreen: traffic lights became wide ellipses,
+ // measured 2026-12-08). Fit inside the host client size instead;
+ // a guest-maximized 1848x1019 window on a 2327x1309 logical 4K
+ // monitor fills the width and leaves only a small letterbox.
+ double host_fit_scale(Entry& e){
+   if(!host_scaled(e)||e.client_w<=0||e.client_h<=0||
+      e.desc.bounds.width<=0||e.desc.bounds.height<=0)
+     return entry_zoom(e);
+   return std::min(static_cast<double>(e.client_w)/e.desc.bounds.width,
+                   static_cast<double>(e.client_h)/e.desc.bounds.height);
+ }
+ double entry_zoom_x(Entry& e){return host_fit_scale(e);}
+ double entry_zoom_y(Entry& e){return host_fit_scale(e);}
+ int host_offset_x(Entry& e){
+   if(!host_scaled(e))return 0;
+   int w=static_cast<int>(std::lround(e.desc.bounds.width*host_fit_scale(e)));
+   return std::max(0,(e.client_w-w)/2);
+ }
+ int host_offset_y(Entry& e){
+   if(!host_scaled(e))return 0;
+   int h=static_cast<int>(std::lround(e.desc.bounds.height*host_fit_scale(e)));
+   return std::max(0,(e.client_h-h)/2);
  }
  void flush_move_locked(Entry& e){
    if(e.move_pending&&cb.on_mouse_move){cb.on_mouse_move(e.pending_move);}
@@ -889,6 +941,11 @@ struct RootlessCompositor::Impl{
    self->entry_zoom(wi->second);self->note_detected_scale_locked();
    int w=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.width*wi->second.zoom)));
    int h=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.height*wi->second.zoom)));
+   if(self->host_scaled(wi->second)&&wi->second.client_w>0){
+     double fit=self->host_fit_scale(wi->second);
+     w=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.width*fit)));
+     h=std::max(1,static_cast<int>(std::lround(wi->second.desc.bounds.height*fit)));
+   }
    if(wi->second.xdg_surface)
      self->wl.proxy_marshal_flags(wi->second.xdg_surface,3,nullptr,self->wl_wm_version,0,0,0,w,h);
    self->wl_present_locked(wi->second);
@@ -959,6 +1016,62 @@ struct RootlessCompositor::Impl{
  static void wl_noop_ui(void*,WlProxy*,uint32_t,int32_t){}
  static void wl_noop_ii(void*,WlProxy*,int32_t,int32_t){}
  static void wl_noop_uui(void*,WlProxy*,uint32_t,uint32_t,int32_t){}
+ // Traffic lights (close/minimize/maximize): per-window streams
+ // render the title bar without the buttons (measured Tahoe
+ // 2026-12-08: blank pill), so the host draws them into the
+ // retained frame and intercepts clicks. Centers in guest points.
+ static uint32_t traffic_light_action(Entry& e,int lx,int ly,double zoom_x,double zoom_y=0){
+   if(e.desc.style_flags&0x20)return 0;
+   if(e.desc.bounds.width<120||e.desc.bounds.height<60)return 0;
+   if(zoom_y<=0)zoom_y=zoom_x;
+   double gx=lx/zoom_x,gy=ly/zoom_y;
+   const double centers[3]={20.0,40.0,60.0};
+   const uint32_t actions[3]={
+     static_cast<uint32_t>(proto::WindowActionKind::Close),
+     static_cast<uint32_t>(proto::WindowActionKind::Minimize),
+     static_cast<uint32_t>(proto::WindowActionKind::Maximize)};
+   for(int i=0;i<3;++i){
+     double dx=gx-centers[i],dy=gy-17.0;
+     if(dx*dx+dy*dy<=81.0)return actions[i];
+   }
+   return 0;
+ }
+ bool send_traffic_light(Entry& e,uint64_t id,int lx,int ly){
+   if(!use_wayland()){lx-=host_offset_x(e);ly-=host_offset_y(e);}
+   uint32_t action=traffic_light_action(e,lx,ly,entry_zoom_x(e),entry_zoom_y(e));
+   if(!action||!cb.on_window_action)return false;
+   proto::WindowActionEvent ae{};ae.window_id=id;ae.action=action;
+   cb.on_window_action(ae);
+   // Green button: guest zoom alone cannot fill a host monitor whose
+   // logical size exceeds the guest display point size, so also
+   // toggle host fullscreen; the frame scales to the client size
+   // (see host_scaled). Guest action above still zooms the macOS
+   // window to the guest display maximum.
+   if(action==static_cast<uint32_t>(proto::WindowActionKind::Maximize)){
+     if(use_wayland()&&e.xdg_toplevel){
+       if(e.wl_fullscreen)
+         wl.proxy_marshal_flags(e.xdg_toplevel,12,nullptr,wl_wm_version,0);
+       else
+         wl.proxy_marshal_flags(e.xdg_toplevel,11,nullptr,wl_wm_version,0,nullptr);
+       wl.display_flush(wl_dpy);
+     }else if(!use_wayland()&&dpy&&e.win&&x.send_event){
+       Atom state=x.intern_atom(dpy,"_NET_WM_STATE",0);
+       Atom full=x.intern_atom(dpy,"_NET_WM_STATE_FULLSCREEN",0);
+       XEvent ev{};ev.type=33; // ClientMessage
+       ev.xclient.window=e.win;ev.xclient.message_type=state;
+       ev.xclient.format=32;
+       // Explicit add/remove: KWin/Xwayland ignored a second toggle.
+       ev.xclient.data.l[0]=(e.host_sized&&
+         e.client_w>e.desc.bounds.width*entry_zoom(e)*1.05)?0:1;
+       ev.xclient.data.l[1]=static_cast<long>(full);
+       ev.xclient.data.l[2]=0;ev.xclient.data.l[3]=1; // source: application
+       x.send_event(dpy,x.root_window(dpy,screen),0,
+                    (1L<<19)|(1L<<20),&ev); // SubstructureRedirect|Notify
+       x.flush(dpy);
+     }
+   }
+   return true;
+ }
  static void wl_pointer_enter(void* data,WlProxy*,uint32_t serial,WlProxy* surface,
                               int32_t x,int32_t y){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
@@ -978,9 +1091,10 @@ struct RootlessCompositor::Impl{
    auto wi=self->wins.find(me.window_id);
    int ox=wi==self->wins.end()?0:wi->second.desc.bounds.x;
    int oy=wi==self->wins.end()?0:wi->second.desc.bounds.y;
-   double zoom=wi==self->wins.end()?1.0:self->entry_zoom(wi->second);
-   me.x=ox+static_cast<int>(self->wl_pointer_x/zoom);
-   me.y=oy+static_cast<int>(self->wl_pointer_y/zoom);
+   double zoom_x=wi==self->wins.end()?1.0:self->entry_zoom_x(wi->second);
+   double zoom_y=wi==self->wins.end()?1.0:self->entry_zoom_y(wi->second);
+   me.x=ox+static_cast<int>(self->wl_pointer_x/zoom_x);
+   me.y=oy+static_cast<int>(self->wl_pointer_y/zoom_y);
    me.modifiers=self->wl_mods;
    if(wi!=self->wins.end())self->queue_move_locked(wi->second,me);
    else self->cb.on_mouse_move(me);
@@ -994,6 +1108,7 @@ struct RootlessCompositor::Impl{
    int lx=static_cast<int>(self->wl_pointer_x),ly=static_cast<int>(self->wl_pointer_y);
    int w=e.client_w>0?e.client_w:e.desc.bounds.width;
    int h=e.client_h>0?e.client_h:e.desc.bounds.height;
+   if(state==1&&button==0x110&&self->send_traffic_light(e,id,lx,ly))return;
    if(state==1&&button==0x110&&e.xdg_toplevel&&self->wl_seat&&!(e.desc.style_flags&0x20)){
      // Host move/resize through xdg-shell: title-bar drag (past the macOS
      // traffic lights) moves; a 6px border resizes. Other presses go to
@@ -1005,8 +1120,8 @@ struct RootlessCompositor::Impl{
                                     self->wl_seat,serial,edge);
        self->wl.display_flush(self->wl_dpy);return;
      }
-     double zoom=self->entry_zoom(e);
-     if(ly<34*zoom&&lx>84*zoom&&lx<w-10){
+     double zoom_x=self->entry_zoom_x(e),zoom_y=self->entry_zoom_y(e);
+     if(ly<34*zoom_y&&lx>84*zoom_x&&lx<w-10){
        self->wl.proxy_marshal_flags(e.xdg_toplevel,5,nullptr,self->wl_wm_version,0,
                                     self->wl_seat,serial);
        self->wl.display_flush(self->wl_dpy);return;
@@ -1016,8 +1131,8 @@ struct RootlessCompositor::Impl{
    if(!self->cb.on_mouse_button)return;
    self->flush_move_locked(e);
    proto::InputMouseButtonEvent be{};be.window_id=id;
-   double zoom=self->entry_zoom(e);
-   be.x=e.desc.bounds.x+static_cast<int>(lx/zoom);be.y=e.desc.bounds.y+static_cast<int>(ly/zoom);
+   be.x=e.desc.bounds.x+static_cast<int>(lx/self->entry_zoom_x(e));
+   be.y=e.desc.bounds.y+static_cast<int>(ly/self->entry_zoom_y(e));
    be.button=button==0x110?0:(button==0x111?1:(button==0x112?2:0));
    be.pressed=state==1;be.modifiers=self->wl_mods;
    if(be.pressed)be.clicks=self->click_count_locked(e,be.button,lx,ly);
@@ -1030,9 +1145,10 @@ struct RootlessCompositor::Impl{
    auto wi=self->wins.find(se.window_id);
    int ox=wi==self->wins.end()?0:wi->second.desc.bounds.x;
    int oy=wi==self->wins.end()?0:wi->second.desc.bounds.y;
-   double zoom=wi==self->wins.end()?1.0:self->entry_zoom(wi->second);
-   se.x=ox+static_cast<int>(self->wl_pointer_x/zoom);
-   se.y=oy+static_cast<int>(self->wl_pointer_y/zoom);
+   double zoom_x=wi==self->wins.end()?1.0:self->entry_zoom_x(wi->second);
+   double zoom_y=wi==self->wins.end()?1.0:self->entry_zoom_y(wi->second);
+   se.x=ox+static_cast<int>(self->wl_pointer_x/zoom_x);
+   se.y=oy+static_cast<int>(self->wl_pointer_y/zoom_y);
    double delta=-(value/256.0)/10.0;
    if(axis==0)se.delta_y=static_cast<float>(delta);
    else se.delta_x=static_cast<float>(delta);
@@ -1112,12 +1228,19 @@ struct RootlessCompositor::Impl{
    Entry& e=wi->second;
    if(w>0&&h>0){e.client_w=w;e.client_h=h;
      if(!e.host_placed){e.host_placed=true;e.requested_w=w;e.requested_h=h;}}
-   bool activated=false;
+   bool activated=false,maximized=false,fullscreen=false;
    if(states&&states->data){
      auto* arr=static_cast<uint32_t*>(states->data);
-     for(size_t i=0;i<states->size/sizeof(uint32_t);++i)
-       if(arr[i]==4)activated=true;  // xdg_toplevel.state.activated
+     for(size_t i=0;i<states->size/sizeof(uint32_t);++i){
+       if(arr[i]==1)maximized=true;   // xdg_toplevel.state.maximized
+       if(arr[i]==2)fullscreen=true;  // xdg_toplevel.state.fullscreen
+       if(arr[i]==4)activated=true;   // xdg_toplevel.state.activated
+     }
    }
+   if((e.wl_maximized||e.wl_fullscreen)&&!maximized&&!fullscreen)
+     e.host_sized=false; // back to normal: guest size drives again
+   e.wl_maximized=maximized;e.wl_fullscreen=fullscreen;
+   if(maximized||fullscreen)e.host_sized=true;
    if(activated&&!e.wl_activated&&self->cb.on_window_action&&
       !(e.desc.style_flags&0x20)){
      proto::WindowActionEvent ae{};ae.window_id=it->second;
@@ -1396,6 +1519,13 @@ struct RootlessCompositor::Impl{
    entry_zoom(e);
    int logical_w=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*e.zoom)));
    int logical_h=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*e.zoom)));
+   if(host_scaled(e)&&e.client_w>0&&e.client_h>0){
+     double fit=host_fit_scale(e);
+     logical_w=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*fit)));
+     logical_h=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*fit)));
+   }
+   if(e.xdg_surface)
+     wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,wl_wm_version,0,0,0,logical_w,logical_h);
    if(e.wl_viewport){
      // Fractional-scale path: buffer stays at guest density, viewport
      // maps it to the exact logical size for this monitor's scale.
@@ -1532,8 +1662,10 @@ struct RootlessCompositor::Impl{
      {std::lock_guard<std::recursive_mutex> lk(mu);
       if(cb.on_window_action){auto now=std::chrono::steady_clock::now();
        for(auto&kv:wins){auto&e=kv.second;
-        if(e.client_w>0&&e.client_h>0&&(e.client_w!=e.requested_w||e.client_h!=e.requested_h)&&
-           (std::abs(e.client_w-e.desc.bounds.width)>2||std::abs(e.client_h-e.desc.bounds.height)>2)&&
+        double base_zoom=entry_zoom(e);
+        if(host_scaled(e)){e.requested_w=e.client_w;e.requested_h=e.client_h;}
+        else if(e.client_w>0&&e.client_h>0&&(e.client_w!=e.requested_w||e.client_h!=e.requested_h)&&
+           (std::abs(e.client_w-e.desc.bounds.width*base_zoom)>2||std::abs(e.client_h-e.desc.bounds.height*base_zoom)>2)&&
            now-e.resize_sent>std::chrono::milliseconds(250)){
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;
@@ -1658,6 +1790,8 @@ struct RootlessCompositor::Impl{
       if(cb.on_window_action){auto now=std::chrono::steady_clock::now();
        for(auto&kv:wins){auto&e=kv.second;
         double zoom0=entry_zoom(e);
+        if(host_scaled(e)){e.requested_x=e.client_x;e.requested_y=e.client_y;e.requested_w=e.client_w;e.requested_h=e.client_h;}
+        else{
         if(e.client_w>0&&(std::abs(e.client_x-e.desc.bounds.x*zoom0)>2||std::abs(e.client_y-e.desc.bounds.y*zoom0)>2)&&
            (e.client_x!=e.requested_x||e.client_y!=e.requested_y)&&
            now-e.move_sent>std::chrono::milliseconds(250)){
@@ -1669,7 +1803,7 @@ struct RootlessCompositor::Impl{
            now-e.resize_sent>std::chrono::milliseconds(250)){
          e.requested_w=e.client_w;e.requested_h=e.client_h;e.resize_sent=now;
          proto::WindowActionEvent ae{};ae.window_id=kv.first;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Resize);
-         double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_w/zoom);ae.arg2=static_cast<int>(e.client_h/zoom);cb.on_window_action(ae);}}}
+         double zoom=entry_zoom(e);ae.arg1=static_cast<int>(e.client_w/zoom);ae.arg2=static_cast<int>(e.client_h/zoom);cb.on_window_action(ae);}}}}
       // Cap events per pass: our own move/resize generates ConfigureNotify
       // events, and draining unboundedly under mu starved every HTTP
       // caller (backend switch appeared to hang the daemon at ~40% CPU).
@@ -1690,7 +1824,10 @@ struct RootlessCompositor::Impl{
          // or the move sync sends the guest window to host coords
          // (x=1820+, mostly off the guest display).
          if(!e.host_placed){e.host_placed=true;e.requested_x=e.client_x;e.requested_y=e.client_y;e.requested_w=e.client_w;e.requested_h=e.client_h;}
-         x_assign_monitors_locked(true);}}
+         else if(std::abs(e.client_w-e.requested_w)>2||std::abs(e.client_h-e.requested_h)>2)e.host_sized=true;
+         if(e.host_sized&&std::abs(e.client_w-e.desc.bounds.width*entry_zoom(e))<=2&&
+            std::abs(e.client_h-e.desc.bounds.height*entry_zoom(e))<=2)e.host_sized=false;
+         x_assign_monitors_locked(true);draw_locked(e);}}
        else if(ev.type==KeyPress&&cb.on_input_text&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&wi->second.xic!=nullptr;}()){
          auto wi=wins.find(id);char buf[256];KeySym ks=0;int status=0;
          int n=x.utf8_lookup_string(wi->second.xic,&ev.xkey,buf,sizeof(buf)-1,&ks,&status);
@@ -1721,12 +1858,13 @@ struct RootlessCompositor::Impl{
          {auto wi=wins.find(id);if(wi!=wins.end())flush_move_locked(wi->second);}
          cb.on_key(ke);
        } else if(ev.type==MotionNotify&&cb.on_mouse_move){
-         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);me.x=ox+static_cast<int>(ev.xmotion.x/zoom);me.y=oy+static_cast<int>(ev.xmotion.y/zoom);}me.modifiers=mods(ev.xmotion.state);
+         proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;me.x=ox+static_cast<int>((ev.xmotion.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));me.y=oy+static_cast<int>((ev.xmotion.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}me.modifiers=mods(ev.xmotion.state);
          {auto wi=wins.find(id);if(wi!=wins.end())queue_move_locked(wi->second,me);else cb.on_mouse_move(me);}
        } else if((ev.type==ButtonPress||ev.type==ButtonRelease)){
          unsigned b=ev.xbutton.button;
-         if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);se.x=ox+static_cast<int>(ev.xbutton.x/zoom);se.y=oy+static_cast<int>(ev.xbutton.y/zoom);}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
-         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;double zoom=wi==wins.end()?1.0:entry_zoom(wi->second);be.x=ox+static_cast<int>(ev.xbutton.x/zoom);be.y=oy+static_cast<int>(ev.xbutton.y/zoom);if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+         if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;se.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));se.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
+         else if(b==1&&ev.type==ButtonPress&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&send_traffic_light(wi->second,id,ev.xbutton.x,ev.xbutton.y);}()){}
+         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
        } else if(ev.type==ClientMessage&&static_cast<Atom>(ev.xclient.data.l[0])==wm_delete&&cb.on_window_action){
          proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Close);cb.on_window_action(ae);
        } else if(ev.type==FocusIn){
@@ -1857,6 +1995,7 @@ void RootlessCompositor::stop(){
    e.client_w=e.client_h=e.client_x=e.client_y=0;
    e.requested_w=e.requested_h=e.requested_x=e.requested_y=0;
    e.needs_full_frame=true;e.host_placed=false;
+   e.host_sized=false;e.wl_maximized=false;e.wl_fullscreen=false;
    for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
  }
  // Tracked guest windows survive stop(): clear_windows() is the explicit
@@ -1896,11 +2035,61 @@ uint64_t RootlessCompositor::presented_total() const {return impl_->presented_to
 uint64_t RootlessCompositor::present_rejected_total() const {return impl_->present_rejected_v.load();}
 bool RootlessCompositor::ime_active() const {return impl_->ime_active_v.load();}
 void RootlessCompositor::refresh_windows(){
+ if(!impl_->windows_visible.load())return; // Desktop mode: stay hidden
  struct Existing{proto::WindowDescriptor desc;std::string title,identity;};
  std::vector<Existing> existing;
  {std::lock_guard<std::recursive_mutex> lk(impl_->mu);
   for(auto&kv:impl_->wins)existing.push_back({kv.second.desc,kv.second.title,kv.second.identity});}
  for(auto&item:existing)create_or_update_window(item.desc,item.title,item.identity);
+}
+bool RootlessCompositor::windows_visible() const {
+ return impl_->windows_visible.load();
+}
+void RootlessCompositor::set_windows_visible(bool visible){
+ if(impl_->windows_visible.exchange(visible)==visible)return;
+ if(!visible){
+   // Hide host surfaces only. Tracked guest windows, descriptors and
+   // retained frames survive so returning to Window mode re-shows
+   // them without waiting for the guest to re-announce anything.
+   std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+   if(impl_->use_wayland()){
+     for(auto&kv:impl_->wins)impl_->wl_destroy_window_locked(kv.second);
+     impl_->wl_pointer_window=0;impl_->wl_keyboard_window=0;
+     if(impl_->wl_dpy)impl_->wl.display_flush(impl_->wl_dpy);
+   }else if(impl_->dpy){
+     for(auto&kv:impl_->wins)
+       if(kv.second.win)impl_->x.unmap_window(impl_->dpy,kv.second.win);
+     impl_->x.flush(impl_->dpy);
+   }
+   return;
+ }
+ // Show again: full repaint from retained frames.
+ {
+   std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+   for(auto&kv:impl_->wins){
+     auto&e=kv.second;
+     e.last_dirty_y=0;e.last_dirty_h=e.ph;
+     for(auto&b:e.wl_bufs)if(b.buffer){
+       b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
+   }
+ }
+ refresh_windows();
+ // Wayland surfaces created above are unconfigured until the
+ // compositor answers; their retained frame is presented on the
+ // configure path / next guest frame. X11 windows map in
+ // create_or_update_window; draw retained frames now.
+ if(!impl_->use_wayland()&&impl_->dpy){
+   std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+   for(auto&kv:impl_->wins){
+     auto&e=kv.second;
+     if(e.win&&e.desc.visible){
+       // refresh_windows() may have taken the unchanged-heartbeat
+       // early return, which does not map; map explicitly here.
+       impl_->x.map_window(impl_->dpy,e.win);
+       impl_->draw_locked(e);
+     }
+   }
+ }
 }
 bool RootlessCompositor::is_running() const noexcept {return impl_->running.load();}
 std::string RootlessCompositor::gpu_adapter_name() const {
@@ -1937,7 +2126,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
     desc.bounds.height==e.desc.bounds.height&&
     desc.visible==e.desc.visible&&desc.focused==e.desc.focused&&
     desc.scale_factor==e.desc.scale_factor&&
-    w==e.requested_w&&h==e.requested_h)
+    ((w==e.requested_w&&h==e.requested_h)||impl_->host_scaled(e)))
    return true;
  e.desc=desc;e.title=title;
  if(size_changed&&!is_new){
@@ -1949,6 +2138,10 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    e.pixels.clear();e.pw=0;e.ph=0;e.stride=0;e.needs_full_frame=true;
    for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=0;b.pend_valid=true;}
  }
+ if(!impl_->windows_visible.load()){
+   // Desktop mode: track the guest window, create no host window.
+   return true;
+ }
  if(impl_->use_wayland()){
    if(is_new){
      if(!impl_->wl_create_window_locked(desc.window_id,e,w,h)){
@@ -1957,9 +2150,20 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    }else{
      std::string name=title.empty()?"LSM":title;
      impl_->wl.proxy_marshal_flags(e.xdg_toplevel,2,nullptr,impl_->wl_wm_version,0,name.c_str());
-     impl_->wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,impl_->wl_wm_version,0,0,0,w,h);
-     e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
-     e.resize_sent=std::chrono::steady_clock::now();
+     if(impl_->host_scaled(e)&&e.client_w>0&&e.client_h>0){
+       // Host maximized/fullscreen: keep the host client size; the
+       // guest frame scales to it in wl_present_locked. Resetting
+       // client/requested to the guest size here shrank the window
+       // back below the monitor on every descriptor update.
+       double fit=impl_->host_fit_scale(e);
+       int gw=std::max(1,static_cast<int>(std::lround(e.desc.bounds.width*fit)));
+       int gh=std::max(1,static_cast<int>(std::lround(e.desc.bounds.height*fit)));
+       impl_->wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,impl_->wl_wm_version,0,0,0,gw,gh);
+     }else{
+       impl_->wl.proxy_marshal_flags(e.xdg_surface,3,nullptr,impl_->wl_wm_version,0,0,0,w,h);
+       e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
+       e.resize_sent=std::chrono::steady_clock::now();
+     }
      impl_->wl_present_locked(e);
    }
    impl_->wl.display_flush(impl_->wl_dpy);return true;
@@ -2047,8 +2251,9 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      e.requested_x=host_x;e.requested_y=host_y;
      e.client_x=host_x;e.client_y=host_y;
    }
-   bool resize_pending=(e.requested_w>0&&(std::abs(w-e.requested_w)>2||std::abs(h-e.requested_h)>2)&&
-                        std::chrono::steady_clock::now()-e.resize_sent<std::chrono::seconds(3));
+   bool resize_pending=impl_->host_scaled(e)||
+     (e.requested_w>0&&(std::abs(w-e.requested_w)>2||std::abs(h-e.requested_h)>2)&&
+      std::chrono::steady_clock::now()-e.resize_sent<std::chrono::seconds(3));
    bool move_pending=((std::abs(host_x-e.requested_x)>2||std::abs(host_y-e.requested_y)>2)&&
                       std::chrono::steady_clock::now()-e.move_sent<std::chrono::seconds(3));
    int target_x=move_pending?e.client_x:host_x;
@@ -2057,8 +2262,11 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
      e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
      e.resize_sent=std::chrono::steady_clock::now();
-   }else impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
-   e.client_x=target_x;e.client_y=target_y;
+     e.client_x=target_x;e.client_y=target_y;
+   }else if(!impl_->host_scaled(e)){
+     impl_->x.move_window(impl_->dpy,e.win,target_x,target_y);
+     e.client_x=target_x;e.client_y=target_y;
+   }
    if(!move_pending){e.requested_x=target_x;e.requested_y=target_y;
      e.move_sent=std::chrono::steady_clock::now();}
    if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
@@ -2181,6 +2389,31 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
      }
    }
  }
+ // Traffic-light overlay (see traffic_light_action): drawn into
+ // the retained frame so both backends show the buttons even
+ // though per-window capture omits them.
+ if(!(e.desc.style_flags&0x20)&&e.desc.bounds.width>=120&&
+    e.desc.bounds.height>=60){
+   double dens=e.desc.bounds.width>0?
+     static_cast<double>(w)/e.desc.bounds.width:1.0;
+   const uint8_t cols[3][3]={{0x57,0x5f,0xff},{0x2e,0xbc,0xfe},{0x40,0xc8,0x28}}; // BGRA
+   double radius=6.0*dens;
+   for(int i=0;i<3;++i){
+     double cx=(20.0+20.0*i)*dens,cy=17.0*dens;
+     int x0=static_cast<int>(cx-radius-1),x1=static_cast<int>(cx+radius+1);
+     int y0=static_cast<int>(cy-radius-1),y1=static_cast<int>(cy+radius+1);
+     for(int py=y0;py<=y1;++py)for(int px=x0;px<=x1;++px){
+       if(px<0||py<0||px>=static_cast<int>(w)||py>=static_cast<int>(h))continue;
+       double dx=px+0.5-cx,dy=py+0.5-cy;
+       double dist=std::sqrt(dx*dx+dy*dy);
+       if(dist>radius)continue;
+       uint8_t* dst=&e.pixels[static_cast<size_t>(py)*stride+px*4];
+       if(e.desc.focused){dst[0]=cols[i][0];dst[1]=cols[i][1];dst[2]=cols[i][2];}
+       else{dst[0]=dst[1]=dst[2]=0xc8;}
+       dst[3]=255;
+     }
+   }
+ }
  // Deferred band presents accumulate the dirty union; overwriting
  // with the last band left earlier bands out of the Wayland damage /
  // buffer-pending span and the X11 dirty put.
@@ -2196,12 +2429,12 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
    uint32_t uy1=std::max(e.last_dirty_y+e.last_dirty_h,y0+(ch?ch:h));
    e.last_dirty_y=uy;e.last_dirty_h=uy1-uy;
  }
- if(count_frame){++e.frames;++impl_->presented_total_v;}
+ if(count_frame&&impl_->windows_visible.load()){++e.frames;++impl_->presented_total_v;}
  // Density from normal windows only: a 50px menu pill once skewed
  // guest_density to 0.055 and with it the capture-density request.
  if(e.desc.bounds.width>=200&&!(e.desc.style_flags&0x20))
    impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
- if(!defer_present){
+ if(!defer_present&&impl_->windows_visible.load()){
    if(impl_->use_wayland())impl_->wl_present_locked(e);
    else impl_->draw_locked(e,e.last_dirty_y,e.last_dirty_h);
  }
@@ -2266,9 +2499,9 @@ std::vector<WindowSummary> RootlessCompositor::list_windows() const {
    WindowSummary w{};w.window_id=kv.first;w.pid=e.desc.pid;w.title=e.title;
    w.x=e.desc.bounds.x;w.y=e.desc.bounds.y;
    w.width=e.desc.bounds.width;w.height=e.desc.bounds.height;
-   w.visible=e.desc.visible!=0;w.focused=e.desc.focused!=0;
+   w.visible=e.desc.visible!=0&&impl_->windows_visible.load();w.focused=e.desc.focused!=0;
    w.frames_presented=e.frames;w.monitor=e.monitor;
-   w.host_scale=impl_->entry_host_scale(e);w.zoom=e.zoom;
+   w.host_scale=impl_->entry_host_scale(e);w.zoom=impl_->entry_zoom_x(e);
    out.push_back(w);}
  return out;
 }
@@ -2278,6 +2511,7 @@ std::vector<MonitorInfo> RootlessCompositor::monitors() const {
 }
 bool RootlessCompositor::inject_input_for_test(uint64_t id,const std::string& action,
                                                int x,int y,int arg){
+ if(!impl_->windows_visible.load())return false; // Desktop mode
  std::lock_guard<std::recursive_mutex> lk(impl_->mu);
  auto it=impl_->wins.find(id);if(it==impl_->wins.end())return false;
  auto& e=it->second;auto& cb=impl_->cb;
@@ -2303,7 +2537,15 @@ bool RootlessCompositor::inject_input_for_test(uint64_t id,const std::string& ac
    // tracking can swallow a zero-interval synthetic right-click.
    return button_event(button,clicks,1)&&button_event(button,clicks,0);
  };
- if(action=="click")return click(0,1);
+ if(action=="click"){
+   // Route through send_traffic_light so the green button's host
+   // fullscreen toggle is exercised identically to a physical click.
+   int lx=static_cast<int>(std::lround(x*impl_->entry_zoom_x(e)));
+   int ly=static_cast<int>(std::lround(y*impl_->entry_zoom_y(e)));
+   if(!impl_->use_wayland()){lx+=impl_->host_offset_x(e);ly+=impl_->host_offset_y(e);}
+   if(impl_->send_traffic_light(e,id,lx,ly))return true;
+   return click(0,1);
+ }
  if(action=="double-click")return click(0,2);
  if(action=="right-click")return click(1,1);
  if(action=="right-down")return button_event(1,1,1);

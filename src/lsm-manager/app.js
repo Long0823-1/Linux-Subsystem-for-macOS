@@ -499,6 +499,13 @@ $("menu").addEventListener("click", async (e) => {
   hideMenu();
   if (!app) return;
   if (act === "open") openApp(app);
+  if (act === "shortcut") {
+    // The only place a macOS app shortcut reaches the Linux
+    // desktop: this explicit per-app request.
+    const r = await api("/api/apps/shortcut", { method: "POST", body: app.id });
+    if (r.ok) toast(`Desktop shortcut created for ${app.name}.`, "ok");
+    else toast(r.error || `Couldn't create a shortcut for ${app.name}.`, "bad");
+  }
   if (act === "remove") {
     const tile = document.querySelector(`.tile[data-id="${CSS.escape(app.id)}"]`);
     if (tile && !reduceMotion) {
