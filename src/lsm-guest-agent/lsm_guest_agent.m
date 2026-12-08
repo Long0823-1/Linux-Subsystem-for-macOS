@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.28"
+#define LSM_AGENT_VERSION "0.3.29"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -164,6 +164,20 @@ static NSMutableDictionary<NSNumber *, NSValue *> *g_zoom_restore_bounds = nil;
 static NSMutableSet<NSNumber *> *g_known_windows = nil;
 static NSMutableDictionary<NSNumber *, NSString *> *g_desc_cache = nil;
 static NSMutableDictionary<NSNumber *, NSString *> *g_window_titles = nil;
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_window_layers = nil;
+// Frontmost normal window per the last enumeration (CGWindowList is
+// front-to-back). Input for any other window must raise it first:
+// guest windows overlap each other even when their host windows are
+// apart, so a coordinate click/key/scroll otherwise lands on the
+// last-opened app covering the target (user report 2026-12-09).
+static uint64_t g_frontmost_wid = 0;
+static BOOL ax_raise_window(uint64_t wid);
+static BOOL ensure_window_frontmost(uint64_t wid) {
+    if (!wid || wid == g_frontmost_wid) return NO;
+    NSNumber *layer = g_window_layers[@(wid)];
+    if (layer && layer.intValue != 0) return NO; // menu/popover/dialog
+    return ax_raise_window(wid);
+}
 static NSMutableSet<NSNumber *> *g_minimized_windows = nil;
 static NSMutableDictionary<NSNumber *, NSValue *> *g_normal_bounds = nil;
 static NSMutableDictionary<NSNumber *, NSValue *> *g_last_rect = nil;
@@ -905,6 +919,7 @@ static BOOL send_window_frame(int fd, uint64_t wid, uint32_t w, uint32_t h,
 
 static void inject_key_event(const LsmInputKeyEvent *ev) {
     if (ev->mac_keycode == 0xFF) return;
+    if (ev->pressed) ensure_window_frontmost(ev->window_id);
     CGEventRef keyEv = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)ev->mac_keycode, ev->pressed != 0);
     if (!keyEv) return;
     CGEventFlags flags = 0;
@@ -920,6 +935,13 @@ static void inject_key_event(const LsmInputKeyEvent *ev) {
 static void inject_mouse_button(const LsmInputMouseButtonEvent *ev) {
     NSLog(@"[lsm-guest-agent] mouse button=%u pressed=%u clicks=%u at %d,%d",
           ev->button, ev->pressed, ev->clicks, ev->x, ev->y);
+    // A click posted in the same instant as the raise still hit-tests
+    // against the old stacking order and lands on the covering
+    // window (measured 2026-12-09: covered TextEdit click stayed on
+    // Calculator, the second press of a double-click got through).
+    // Wait for WindowServer to apply the raise before posting.
+    if (ev->pressed && ensure_window_frontmost(ev->window_id))
+        usleep(80000);
     CGPoint pt = CGPointMake(ev->x, ev->y);
     CGEventType type = kCGEventLeftMouseDown;
     CGMouseButton btn = kCGMouseButtonLeft;
@@ -958,6 +980,7 @@ static void inject_mouse_move(const LsmInputMouseMoveEvent *ev) {
 }
 
 static void inject_scroll(const LsmInputScrollEvent *ev) {
+    ensure_window_frontmost(ev->window_id);
     // Pixel units with fractional accumulation: line units truncated
     // touchpad-sized deltas (<1 line) to zero, so scrolling felt dead.
     static float acc_x = 0, acc_y = 0;
@@ -971,6 +994,50 @@ static void inject_scroll(const LsmInputScrollEvent *ev) {
     CGEventSetLocation(scroll, CGPointMake(ev->x, ev->y));
     CGEventPost(kCGHIDEventTap, scroll);
     CFRelease(scroll);
+}
+
+// Bring a window to the front through Accessibility instead of a
+// title-bar coordinate click: when another app's window covers the
+// title bar in the guest (the normal case after opening several
+// apps, which stack at the same guest position), the click lands on
+// the covering window and focus never moves.
+static BOOL ax_raise_window(uint64_t wid) {
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    NSValue *value = g_window_bounds[@(wid)];
+    if (!pidNum || !value) return NO;
+    NSRect r = value.rectValue;
+    BOOL ok = NO;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
+    if (app) {
+        if (AXUIElementSetAttributeValue(app, kAXFrontmostAttribute,
+                                         kCFBooleanTrue) == kAXErrorSuccess)
+            ok = YES;
+        CFTypeRef winsRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+            for (id wObj in (__bridge NSArray *)winsRef) {
+                AXUIElementRef win = (__bridge AXUIElementRef)wObj;
+                if (!ax_window_matches(win, wid, r)) continue;
+                if (AXUIElementPerformAction(win, kAXRaiseAction) == kAXErrorSuccess)
+                    ok = YES;
+                if (AXUIElementSetAttributeValue(win, kAXMainAttribute,
+                                                 kCFBooleanTrue) == kAXErrorSuccess)
+                    ok = YES;
+                if (AXUIElementSetAttributeValue(win, kAXFocusedAttribute,
+                                                 kCFBooleanTrue) == kAXErrorSuccess)
+                    ok = YES;
+                break;
+            }
+            CFRelease(winsRef);
+        }
+        CFRelease(app);
+    }
+    NSRunningApplication *running =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
+    if ([running activateWithOptions:NSApplicationActivateAllWindows])
+        ok = YES;
+    if (ok) g_frontmost_wid = wid;
+    NSLog(@"[lsm-guest-agent] raise wid=%llu pid=%d ok=%d", wid, pidNum.intValue, ok);
+    return ok;
 }
 
 // Press a window's traffic-light button through Accessibility. Clicking
@@ -1162,10 +1229,12 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
           ev->action, ev->window_id, ev->arg1, ev->arg2, ev->arg3, value != nil);
     if (!value) return;
     NSRect r = value.rectValue;
-    if (ev->action == 3) { // focus: click the title bar
-        CGPoint pt = CGPointMake(NSMidX(r), r.origin.y + 12);
-        post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-        post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    if (ev->action == 3) { // focus: AX raise (title click fallback)
+        if (!ax_raise_window(ev->window_id)) {
+            CGPoint pt = CGPointMake(NSMidX(r), r.origin.y + 12);
+            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+        }
     } else if (ev->action == 7) { // close
         if (!ax_press_window_button(ev->window_id, r, kAXCloseButtonAttribute)) {
             CGPoint pt = CGPointMake(r.origin.x + 16, r.origin.y + 16);
@@ -2216,6 +2285,8 @@ static void sync_visible_windows(int fd) {
         if (!g_window_pids) g_window_pids = [NSMutableDictionary dictionary];
         g_window_bounds[@(wid)] = [NSValue valueWithRect:NSRectFromCGRect(rect)];
         g_window_pids[@(wid)] = @(pid);
+        if (!g_window_layers) g_window_layers = [NSMutableDictionary dictionary];
+        g_window_layers[@(wid)] = @(layerValue);
         if (layerValue == 0 && rect.size.width >= 200 && rect.size.height >= 100) {
             // Only a stable rect is the normal bounds: minimize/
             // restore animation frames shrink/grow every tick and
@@ -2325,6 +2396,7 @@ static void sync_visible_windows(int fd) {
     cachedOverlays = [overlayRects copy];
     cachedCurrent = [current copy];
     cachedFocusedWid = focusedWid;
+    if (focusedWid) g_frontmost_wid = focusedWid;
     cachedFocusedRect = focusedRect;
     lastEnumAt = syncStart;
     lastEnumMedia = CACurrentMediaTime();
@@ -2885,6 +2957,8 @@ static void sync_visible_windows(int fd) {
                        &wid, sizeof(wid));
             [g_window_bounds removeObjectForKey:known];
             [g_window_pids removeObjectForKey:known];
+            [g_window_layers removeObjectForKey:known];
+            if (g_frontmost_wid == wid) g_frontmost_wid = 0;
             [g_prev_frames removeObjectForKey:known];
             [g_prev_dims removeObjectForKey:known];
             [g_desc_cache removeObjectForKey:known];
