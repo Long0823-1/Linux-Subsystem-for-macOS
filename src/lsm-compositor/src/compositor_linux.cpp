@@ -36,8 +36,8 @@ struct XConfigureEvent{int type;unsigned long serial;int send_event;Display* dis
 struct XClientMessageEvent{int type;unsigned long serial;int send_event;Display* display;Window window;Atom message_type;int format;union{char b[20];short s[10];long l[5];} data;};
 struct XFocusChangeEvent{int type;unsigned long serial;int send_event;Display* display;Window window;int mode,detail;};
 union XEvent{int type;XAnyEvent xany;XKeyEvent xkey;XButtonEvent xbutton;XMotionEvent xmotion;XConfigureEvent xconfigure;XClientMessageEvent xclient;XFocusChangeEvent xfocus;long pad[24];};
-constexpr long KeyPressMask=1L<<0,KeyReleaseMask=1L<<1,ButtonPressMask=1L<<2,ButtonReleaseMask=1L<<3,PointerMotionMask=1L<<6,ExposureMask=1L<<15,StructureNotifyMask=1L<<17,FocusChangeMask=1L<<21;
-constexpr int KeyPress=2,KeyRelease=3,ButtonPress=4,ButtonRelease=5,MotionNotify=6,FocusIn=9,FocusOut=10,Expose=12,MapNotify=19,ConfigureNotify=22,ClientMessage=33;
+constexpr long KeyPressMask=1L<<0,KeyReleaseMask=1L<<1,ButtonPressMask=1L<<2,ButtonReleaseMask=1L<<3,PointerMotionMask=1L<<6,ExposureMask=1L<<15,StructureNotifyMask=1L<<17,FocusChangeMask=1L<<21,PropertyChangeMask=1L<<22;
+constexpr int KeyPress=2,KeyRelease=3,ButtonPress=4,ButtonRelease=5,MotionNotify=6,FocusIn=9,FocusOut=10,Expose=12,MapNotify=19,ConfigureNotify=22,PropertyNotify=28,ClientMessage=33;
 constexpr int ZPixmap=2;
 struct XApi{
  void* lib=nullptr;
@@ -448,6 +448,10 @@ struct RootlessCompositor::Impl{
    double host_scale=0,zoom=1;
    bool wl_configured=false,wl_activated=false,frac_received=false;
    bool wl_maximized=false,wl_fullscreen=false,host_sized=false;
+   bool x_maximized=false,x_fullscreen=false;
+   // Guest window resized to the host aspect for fullscreen/maximized
+   // (see apply_host_fs_state); fs_aspect_* is the last aspect sent.
+   bool fs_guest_applied=false;int fs_aspect_w=0,fs_aspect_h=0;
    bool host_minimized=false,guest_minimized=false;
    std::string monitor;
    std::string identity; // guest bundle ID
@@ -614,7 +618,7 @@ struct RootlessCompositor::Impl{
  // capped the window at ~79% of the monitor. Input coordinates use
  // the same effective zoom so clicks stay aligned when scaled.
  bool host_scaled(Entry& e){
-   if(e.wl_maximized||e.wl_fullscreen)return true;
+   if(e.wl_maximized||e.wl_fullscreen||e.x_maximized||e.x_fullscreen)return true;
    if(!e.host_sized||e.client_w<=0||e.client_h<=0||
       e.desc.bounds.width<=0||e.desc.bounds.height<=0)return false;
    double base=entry_zoom(e);
@@ -645,6 +649,79 @@ struct RootlessCompositor::Impl{
    if(!host_scaled(e))return 0;
    int h=static_cast<int>(std::lround(e.desc.bounds.height*host_fit_scale(e)));
    return std::max(0,(e.client_h-h)/2);
+ }
+ // Fullscreen/maximized without margins or distortion: aspect-fit
+ // alone letterboxes whenever the guest window aspect differs from
+ // the host client aspect, and it always does -- macOS clamps a
+ // maximized window to the visible frame (menu bar + Dock), so on a
+ // 1848x1019 guest display the window is 1848x898 (aspect 2.06) and
+ // a 16:9 host monitor got a ~14% vertical letterbox (measured
+ // 2026-12-08). Instead the guest window itself is resized to the
+ // largest rectangle of host aspect that fits the guest visible
+ // frame, so the fit scale fills the client exactly. The agent
+ // remembers the pre-fullscreen bounds; mode arg3: 1 = ensure this
+ // aspect (arg1/arg2 = host client size), 2 = restore only.
+ void send_maximize_mode(Entry& e,uint64_t id,int mode,int aw=0,int ah=0){
+   if(!cb.on_window_action)return;
+   proto::WindowActionEvent ae{};ae.window_id=id;
+   ae.action=static_cast<uint32_t>(proto::WindowActionKind::Maximize);
+   ae.arg1=aw;ae.arg2=ah;ae.arg3=mode;
+   cb.on_window_action(ae);
+   (void)e;
+ }
+ void apply_host_fs_state(Entry& e,uint64_t id,bool active,int aw,int ah){
+   if(e.desc.style_flags&0x20)return; // transient/menu surface
+   if(active&&aw>0&&ah>0){
+     double aspect=static_cast<double>(aw)/ah;
+     double sent=e.fs_aspect_h>0?static_cast<double>(e.fs_aspect_w)/e.fs_aspect_h:0;
+     if(!e.fs_guest_applied||sent<=0||std::abs(aspect-sent)>0.005*sent){
+       send_maximize_mode(e,id,1,aw,ah);
+       e.fs_guest_applied=true;e.fs_aspect_w=aw;e.fs_aspect_h=ah;
+     }
+   }else if(!active&&e.fs_guest_applied){
+     send_maximize_mode(e,id,2);
+     e.fs_guest_applied=false;e.fs_aspect_w=e.fs_aspect_h=0;
+   }
+ }
+ // Host monitor size for the green button, before the fullscreen
+ // configure arrives with the exact client size.
+ std::pair<int,int> entry_monitor_size(Entry& e){
+   const MonitorInfo* best=nullptr;
+   for(auto&m:monitor_list)if(m.name==e.monitor&&m.width>0&&m.height>0)best=&m;
+   if(!best)for(auto&m:monitor_list)if(m.primary&&m.width>0&&m.height>0)best=&m;
+   if(!best&&!monitor_list.empty())best=&monitor_list[0];
+   if(best&&best->width>0&&best->height>0)return {best->width,best->height};
+   return {e.client_w,e.client_h};
+ }
+ // Read _NET_WM_STATE into x_maximized/x_fullscreen and drive the
+ // guest-aspect resize. Used on PropertyNotify and once after map
+ // (a window already fullscreen before this backend started would
+ // otherwise never report its state and the green button stuck).
+ void x_read_wm_state_locked(Entry& e,uint64_t id){
+   if(!dpy||!e.win||!x.get_window_property||!x.free_mem)return;
+   Atom state=x.intern_atom(dpy,"_NET_WM_STATE",0);
+   Atom full=x.intern_atom(dpy,"_NET_WM_STATE_FULLSCREEN",0);
+   Atom maxh=x.intern_atom(dpy,"_NET_WM_STATE_MAXIMIZED_HORZ",0);
+   Atom maxv=x.intern_atom(dpy,"_NET_WM_STATE_MAXIMIZED_VERT",0);
+   Atom actual=0;int fmt=0;unsigned long nitems=0,after=0;
+   unsigned char* prop=nullptr;
+   int rc=x.get_window_property(dpy,e.win,state,0,64,0,4 /*XA_ATOM*/,
+     &actual,&fmt,&nitems,&after,&prop);
+   if(rc!=0||!prop)return;
+   bool fs=false,mh=false,mv=false;
+   auto* atoms=reinterpret_cast<Atom*>(prop);
+   for(unsigned long i=0;i<nitems;++i){
+     if(atoms[i]==full)fs=true;
+     else if(atoms[i]==maxh)mh=true;
+     else if(atoms[i]==maxv)mv=true;
+   }
+   x.free_mem(prop);
+   bool was=e.x_maximized||e.x_fullscreen;
+   e.x_fullscreen=fs;e.x_maximized=mh&&mv;
+   bool active=e.x_maximized||e.x_fullscreen;
+   if(active)e.host_sized=true;
+   else if(was)e.host_sized=false;
+   apply_host_fs_state(e,id,active,e.client_w,e.client_h);
  }
  void flush_move_locked(Entry& e){
    if(e.move_pending&&cb.on_mouse_move){cb.on_mouse_move(e.pending_move);}
@@ -1046,19 +1123,22 @@ struct RootlessCompositor::Impl{
      minimize_host_locked(e);return true;
    }
    if(!cb.on_window_action)return false;
-   proto::WindowActionEvent ae{};ae.window_id=id;ae.action=action;
-   cb.on_window_action(ae);
-   // Green button: guest zoom alone cannot fill a host monitor whose
-   // logical size exceeds the guest display point size, so also
-   // toggle host fullscreen; the frame scales to the client size
-   // (see host_scaled). Guest action above still zooms the macOS
-   // window to the guest display maximum.
+   // Green button: toggle host fullscreen and resize the guest
+   // window to the host monitor aspect (apply_host_fs_state), so
+   // the frame fills the monitor with no letterbox and no stretch.
+   // Exiting restores the guest window's previous bounds. If the
+   // window stays maximized after leaving fullscreen, the following
+   // configure re-applies the maximized aspect.
    if(action==static_cast<uint32_t>(proto::WindowActionKind::Maximize)){
      if(use_wayland()&&e.xdg_toplevel){
-       if(e.wl_fullscreen)
+       if(e.wl_fullscreen){
+         apply_host_fs_state(e,id,false,0,0);
          wl.proxy_marshal_flags(e.xdg_toplevel,12,nullptr,wl_wm_version,0);
-       else
+       }else{
+         auto mon=entry_monitor_size(e);
+         apply_host_fs_state(e,id,true,mon.first,mon.second);
          wl.proxy_marshal_flags(e.xdg_toplevel,11,nullptr,wl_wm_version,0,nullptr);
+       }
        wl.display_flush(wl_dpy);
      }else if(!use_wayland()&&dpy&&e.win&&x.send_event){
        Atom state=x.intern_atom(dpy,"_NET_WM_STATE",0);
@@ -1067,15 +1147,20 @@ struct RootlessCompositor::Impl{
        ev.xclient.window=e.win;ev.xclient.message_type=state;
        ev.xclient.format=32;
        // Explicit add/remove: KWin/Xwayland ignored a second toggle.
-       ev.xclient.data.l[0]=(e.host_sized&&
-         e.client_w>e.desc.bounds.width*entry_zoom(e)*1.05)?0:1;
+       ev.xclient.data.l[0]=e.x_fullscreen?0:1;
+       if(e.x_fullscreen)apply_host_fs_state(e,id,false,0,0);
+       else{auto mon=entry_monitor_size(e);
+         apply_host_fs_state(e,id,true,mon.first,mon.second);}
        ev.xclient.data.l[1]=static_cast<long>(full);
        ev.xclient.data.l[2]=0;ev.xclient.data.l[3]=1; // source: application
        x.send_event(dpy,x.root_window(dpy,screen),0,
                     (1L<<19)|(1L<<20),&ev); // SubstructureRedirect|Notify
        x.flush(dpy);
      }
+     return true;
    }
+   proto::WindowActionEvent ae{};ae.window_id=id;ae.action=action;
+   cb.on_window_action(ae);
    return true;
  }
  static void wl_pointer_enter(void* data,WlProxy*,uint32_t serial,WlProxy* surface,
@@ -1247,6 +1332,11 @@ struct RootlessCompositor::Impl{
      e.host_sized=false; // back to normal: guest size drives again
    e.wl_maximized=maximized;e.wl_fullscreen=fullscreen;
    if(maximized||fullscreen)e.host_sized=true;
+   // Host-driven maximize/fullscreen (KWin shortcut, taskbar) gets
+   // the same guest-aspect resize as the green button; leaving both
+   // restores the guest bounds. Client size is the exact aspect.
+   self->apply_host_fs_state(e,it->second,maximized||fullscreen,
+     w>0?w:e.client_w,h>0?h:e.client_h);
    if(activated)self->note_host_restored_locked(e,it->second);
    if(activated&&!e.wl_activated&&self->cb.on_window_action&&
       !(e.desc.style_flags&0x20)){
@@ -1875,6 +1965,10 @@ struct RootlessCompositor::Impl{
          else if(std::abs(e.client_w-e.requested_w)>2||std::abs(e.client_h-e.requested_h)>2)e.host_sized=true;
          if(e.host_sized&&std::abs(e.client_w-e.desc.bounds.width*entry_zoom(e))<=2&&
             std::abs(e.client_h-e.desc.bounds.height*entry_zoom(e))<=2)e.host_sized=false;
+         // PropertyNotify can precede the resize: re-apply with the
+         // exact client aspect once the configure lands.
+         if(e.x_maximized||e.x_fullscreen)
+           apply_host_fs_state(e,id,true,e.client_w,e.client_h);
          x_assign_monitors_locked(true);draw_locked(e);}}
        else if(ev.type==KeyPress&&cb.on_input_text&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&wi->second.xic!=nullptr;}()){
          auto wi=wins.find(id);char buf[256];KeySym ks=0;int status=0;
@@ -1913,6 +2007,17 @@ struct RootlessCompositor::Impl{
          if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;se.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));se.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
          else if(b==1&&ev.type==ButtonPress&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&send_traffic_light(wi->second,id,ev.xbutton.x,ev.xbutton.y);}()){}
          else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+       } else if(ev.type==PropertyNotify){
+         // _NET_WM_STATE changes: host maximize/fullscreen (KWin
+         // shortcut, taskbar, green button) drives the guest-aspect
+         // resize, mirroring the Wayland configure states.
+         // xproperty.atom is at the same offset as
+         // xclient.message_type in the shared XEvent layout here
+         // (both follow window).
+         auto wi=wins.find(id);
+         if(wi!=wins.end()&&
+            ev.xclient.message_type==x.intern_atom(dpy,"_NET_WM_STATE",0))
+           x_read_wm_state_locked(wi->second,id);
        } else if(ev.type==ClientMessage&&static_cast<Atom>(ev.xclient.data.l[0])==wm_delete&&cb.on_window_action){
          proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Close);cb.on_window_action(ae);
        } else if(ev.type==MapNotify){
@@ -2047,6 +2152,8 @@ void RootlessCompositor::stop(){
    e.requested_w=e.requested_h=e.requested_x=e.requested_y=0;
    e.needs_full_frame=true;e.host_placed=false;
    e.host_sized=false;e.wl_maximized=false;e.wl_fullscreen=false;
+   e.x_maximized=false;e.x_fullscreen=false;
+   e.fs_guest_applied=false;e.fs_aspect_w=e.fs_aspect_h=0;
    for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
  }
  // Tracked guest windows survive stop(): clear_windows() is the explicit
@@ -2253,7 +2360,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      e.win=impl_->x.create_simple_window(impl_->dpy,impl_->x.root_window(impl_->dpy,impl_->screen),host_x,host_y,static_cast<unsigned>(w),static_cast<unsigned>(h),0,0,0x202020);
    if(!e.win){impl_->wins.erase(desc.window_id);return false;}
    e.gc=impl_->x.create_gc(impl_->dpy,e.win,0,nullptr);
-   impl_->x.select_input(impl_->dpy,e.win,KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|ExposureMask|StructureNotifyMask|FocusChangeMask);
+   impl_->x.select_input(impl_->dpy,e.win,KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|ExposureMask|StructureNotifyMask|FocusChangeMask|PropertyChangeMask);
    Atom proto_atom=impl_->wm_delete;impl_->x.set_wm_protocols(impl_->dpy,e.win,&proto_atom,1);
    impl_->by_win[e.win]=desc.window_id;e.client_w=w;e.client_h=h;
    e.client_x=host_x;e.client_y=host_y;
@@ -2296,6 +2403,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    // behind the window it was launched from.
    if((desc.focused||(desc.style_flags&0x20))&&impl_->x.raise_window)
      impl_->x.raise_window(impl_->dpy,e.win);
+   impl_->x_read_wm_state_locked(e,desc.window_id);
    if(impl_->xim&&!e.xic){
      // XIMPreeditNothing|XIMStatusNothing = 0x0008|0x0400
      e.xic=impl_->x.create_ic(impl_->xim,"inputStyle",static_cast<unsigned long>(0x0008|0x0400),
@@ -2454,8 +2562,11 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  // Traffic-light overlay (see traffic_light_action): drawn into
  // the retained frame so both backends show the buttons even
  // though per-window capture omits them.
+ // Only when the copied span touches the title-bar rows: sparse
+ // band presents call this per run, and redrawing the buttons for
+ // a mid-window scroll run is wasted sqrt work.
  if(!(e.desc.style_flags&0x20)&&e.desc.bounds.width>=120&&
-    e.desc.bounds.height>=60){
+    e.desc.bounds.height>=60&&y0<static_cast<uint32_t>(32*(e.desc.bounds.width>0?static_cast<double>(w)/e.desc.bounds.width:1.0))){
    double dens=e.desc.bounds.width>0?
      static_cast<double>(w)/e.desc.bounds.width:1.0;
    const uint8_t cols[3][3]={{0x57,0x5f,0xff},{0x2e,0xbc,0xfe},{0x40,0xc8,0x28}}; // BGRA

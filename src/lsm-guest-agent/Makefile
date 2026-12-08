@@ -1,6 +1,6 @@
 CC = clang
 CFLAGS = -O2 -Wall -fobjc-arc
-FRAMEWORKS = -framework Foundation -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework QuartzCore -lz
+FRAMEWORKS = -framework Foundation -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework QuartzCore -lz -lcompression
 
 all: lsm-guest-agent
 

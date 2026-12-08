@@ -164,6 +164,9 @@ struct WindowActionEvent {
     uint32_t action = 0;
     int32_t arg1 = 0;
     int32_t arg2 = 0;
+    // Maximize modes: 0 = legacy toggle to guest display bounds,
+    // 1 = ensure host-aspect size (arg1/arg2 = host client size),
+    // 2 = restore pre-maximize bounds only.
     int32_t arg3 = 0;
     int32_t arg4 = 0;
 };

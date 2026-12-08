@@ -2511,9 +2511,12 @@ struct Daemon{
      for(int i=0;i<20&&!g_stop;++i)
        std::this_thread::sleep_for(std::chrono::milliseconds(100));
      if(g_stop)break;
-     // Force a resend every ~30 s: a restarted guest agent resets its
-     // capture density to 1.0, and a fast restart can slip past the
-     // disconnect check, leaving frames at nominal density forever.
+     // Force a resend every tick (2 s): a restarted guest agent
+     // resets its capture density to 1.0, and a fast restart can
+     // slip past the disconnect check, leaving frames at nominal
+     // density (measured: 30 s of 1.0-density frames after an agent
+     // update). The guest ignores an unchanged density, so the
+     // resend is one tiny frame and never forces a full frame.
      // When presents are being rejected en masse (geometry race left
      // the host needing a full frame the guest will never send on
      // its own), request one within 2 s instead of freezing.
@@ -2526,7 +2529,7 @@ struct Daemon{
      // agent resets to 1.0, so the value itself differs there);
      // only a reject storm asks the guest to clear its diff base
      // and send a full frame.
-     send_capture_density(tick%15==14||reject_storm,reject_storm);
+     send_capture_density(true,reject_storm);
      if(g_stop)break;
      if(++tick%5==0)csr_restore_tick();
      if(g_stop)break;

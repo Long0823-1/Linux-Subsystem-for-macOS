@@ -21,6 +21,46 @@
 namespace lsm::runtime {
 namespace {
 bool recv_exact(int s,void* buf,size_t len){auto*p=static_cast<uint8_t*>(buf);while(len){ssize_t n=::recv(s,p,len,0);if(n<=0)return false;p+=n;len-=static_cast<size_t>(n);}return true;}
+// LZ4 raw-block decode (guest band flags bit2, agent 0.3.16+).
+// The guest encodes with the macOS Compression framework
+// (COMPRESSION_LZ4_RAW); this is the matching block decoder with
+// strict bounds checks: any malformed sequence fails the band and
+// the whole frame is dropped, never partially applied.
+bool lz4_block_decode(const uint8_t* src,size_t src_len,
+                      uint8_t* dst,size_t dst_len){
+ size_t ip=0,op=0;
+ while(ip<src_len){
+  uint32_t token=src[ip++];
+  size_t lit_len=token>>4;
+  if(lit_len==15){
+   uint8_t b;
+   do{
+    if(ip>=src_len)return false;
+    b=src[ip++];lit_len+=b;
+   }while(b==255);
+  }
+  if(lit_len>src_len-ip||lit_len>dst_len-op)return false;
+  std::memcpy(dst+op,src+ip,lit_len);
+  ip+=lit_len;op+=lit_len;
+  if(ip>=src_len)break; // last sequence is literals only
+  if(src_len-ip<2)return false;
+  size_t offset=src[ip]|(static_cast<size_t>(src[ip+1])<<8);ip+=2;
+  if(offset==0||offset>op)return false;
+  size_t match_len=token&0xF;
+  if(match_len==15){
+   uint8_t b;
+   do{
+    if(ip>=src_len)return false;
+    b=src[ip++];match_len+=b;
+   }while(b==255);
+  }
+  match_len+=4;
+  if(match_len>dst_len-op)return false;
+  // Byte copy: matches may overlap (run-length style).
+  for(size_t i=0;i<match_len;++i){dst[op]=dst[op-offset];++op;}
+ }
+ return op==dst_len;
+}
 // One writev for header+payload: input callbacks run under the
 // compositor lock, and two send()s per scroll/key event doubled the
 // syscall + TCP segment count on the input path (TCP_NODELAY).
@@ -174,7 +214,14 @@ void GuestBridge::io_loop(){
          if(it!=last_frame_ts.end()&&fh.timestamp_us<=it->second)stale_frame=true;
          else last_frame_ts[fh.window_id]=fh.timestamp_us;
        }
-       if(stale_frame){}
+       if(stale_frame){
+         static uint64_t stale_drops=0;
+         if(++stale_drops%100==1)
+           std::fprintf(stderr,"[bridge] stale frame drops=%llu wid=%llu ts=%llu\n",
+             (unsigned long long)stale_drops,
+             (unsigned long long)fh.window_id,
+             (unsigned long long)fh.timestamp_us);
+       }
        else
        if(fh.pixel_format==0&&need>0&&need<=avail)compositor_.present_bgra_frame(fh.window_id,fh.width,fh.height,fh.stride,payload.data()+sizeof(fh),fh.dirty_x,fh.dirty_y,fh.dirty_w,fh.dirty_h);
        else if(fh.pixel_format==4&&fh.dirty_h>0&&fh.dirty_y+fh.dirty_h<=fh.height&&
@@ -215,7 +262,7 @@ void GuestBridge::io_loop(){
          }
          uint32_t band_count=0;std::memcpy(&band_count,p,4);
          size_t table_bytes=4+static_cast<size_t>(band_count)*16;
-         if(band_count>0&&band_count<=64&&
+         if(band_count>0&&band_count<=256&&
             shift_bytes+table_bytes<=fh.iosurface_id){
            struct Band{uint32_t y,h,len,flags;const uint8_t* data;};
            std::vector<Band> bands;bands.reserve(band_count);
@@ -231,23 +278,30 @@ void GuestBridge::io_loop(){
             static void* z=dlopen("libz.so.1",RTLD_NOW|RTLD_LOCAL);
             using UncompressFn=int(*)(unsigned char*,unsigned long*,const unsigned char*,unsigned long);
             static auto uncompress_fn=z?reinterpret_cast<UncompressFn>(dlsym(z,"uncompress")):nullptr;
-            // Bands tile the dirty span contiguously (guest extends
-            // each changed band to the next), so decode them in
-            // parallel into one span buffer and present once: serial
-            // decode + zero-initialised per-band vectors + one
-            // present (lock, retained copy, corner mask) per band
-            // kept this io thread busy ~30% of a core during scroll
-            // and delayed receiving the next frame. Every band is
-            // still validated before the retained frame is touched;
-            // a failed band drops the whole frame.
+            // Bands are changed-row runs inside the dirty union
+            // (agent 0.3.16+; older agents tile it contiguously,
+            // which is the gapless special case). Decode them in
+            // parallel into one span buffer, then present each
+            // run into the retained frame: gap rows keep the
+            // retained (shifted/similar) pixels. Every band is
+            // validated before the retained frame is touched; a
+            // failed band drops the whole frame.
             std::sort(bands.begin(),bands.end(),
                       [](const Band&a,const Band&b){return a.y<b.y;});
             bool tiling=true;uint32_t expect_y=fh.dirty_y;
             for(auto&b:bands){
-              if(b.y!=expect_y)tiling=false;
+              if(b.y<expect_y)tiling=false; // overlap / out of span
               expect_y=b.y+b.h;
             }
-            if(expect_y!=fh.dirty_y+fh.dirty_h)tiling=false;
+            if(expect_y>fh.dirty_y+fh.dirty_h)tiling=false;
+            if(!tiling){
+              static uint64_t tiling_drops=0;
+              if(++tiling_drops%20==1)
+                std::fprintf(stderr,"[bridge] tiling drops=%llu wid=%llu bands=%zu dirty_y=%u dirty_h=%u\n",
+                  (unsigned long long)tiling_drops,
+                  (unsigned long long)fh.window_id,bands.size(),
+                  fh.dirty_y,fh.dirty_h);
+            }
             if(tiling){
               size_t span_need=static_cast<size_t>(fh.stride)*fh.dirty_h;
               if(span_buf.size()<span_need)span_buf.resize(span_need);
@@ -259,7 +313,10 @@ void GuestBridge::io_loop(){
                 uint8_t* raw=span+
                     static_cast<size_t>(b.y-fh.dirty_y)*fh.stride;
                 bool ok=true;
-                if(b.flags&2){
+                if(b.flags&4){
+                  // LZ4 raw block band (guest agent 0.3.16+).
+                  ok=lz4_block_decode(b.data,b.len,raw,band_need);
+                }else if(b.flags&2){
                   // RLE band (guest agent 0.3.6+): {uint32 count,
                   // uint32 pixel} records; count==0xFFFFFFFF is a
                   // literal {0xFFFFFFFF, uint32 n, n pixels}.
@@ -299,14 +356,39 @@ void GuestBridge::io_loop(){
               }
               bool all_ok=true;
               for(char ok:band_ok)if(!ok)all_ok=false;
+              if(!all_ok){
+                static uint64_t decode_drops=0;
+                if(++decode_drops%20==1)
+                  std::fprintf(stderr,"[bridge] band decode drops=%llu wid=%llu bands=%zu fmt=%u\n",
+                    (unsigned long long)decode_drops,
+                    (unsigned long long)fh.window_id,bands.size(),
+                    fh.pixel_format);
+              }
               if(all_ok&&shift_dy!=0)
                 all_ok=compositor_.shift_retained_frame(
                     fh.window_id,fh.width,fh.height,shift_dy,
                     shift_y,shift_h);
-              if(all_ok)
-                compositor_.present_bgra_frame(
-                    fh.window_id,fh.width,fh.height,fh.stride,
-                    span,0,fh.dirty_y,fh.width,fh.dirty_h,true);
+              if(all_ok){
+                bool full_frame=fh.dirty_y==0&&fh.dirty_h>=fh.height;
+                for(size_t i=0;i<bands.size();++i){
+                  const Band& b=bands[i];
+                  bool presented=compositor_.present_bgra_frame(
+                      fh.window_id,fh.width,fh.height,fh.stride,
+                      span+static_cast<size_t>(b.y-fh.dirty_y)*fh.stride,
+                      0,b.y,fh.width,b.h,true,
+                      i==0,                 // count once per frame
+                      i+1<bands.size(),     // defer until last run
+                      full_frame);
+                  if(!presented){
+                    static uint64_t present_drops=0;
+                    if(++present_drops%20==1)
+                      std::fprintf(stderr,"[bridge] present drops=%llu wid=%llu band=%zu/%zu y=%u h=%u\n",
+                        (unsigned long long)present_drops,
+                        (unsigned long long)fh.window_id,i,bands.size(),
+                        b.y,b.h);
+                  }
+                }
+              }
             }
           }
         }

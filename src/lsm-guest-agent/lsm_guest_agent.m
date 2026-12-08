@@ -28,10 +28,11 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <zlib.h>
+#include <compression.h>
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.15"
+#define LSM_AGENT_VERSION "0.3.16"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -209,6 +210,8 @@ static NSMutableDictionary<NSNumber *, NSData *> *g_prev_frames = nil;
 static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil;
 static double g_stat_proc_ms = 0;
 static uint64_t g_stat_band_rle = 0, g_stat_band_zlib = 0, g_stat_band_raw = 0;
+static uint64_t g_stat_band_lz4 = 0;
+static uint64_t g_stat_identical = 0;
 static uint64_t g_stat_dirty_rows = 0, g_stat_frame_rows = 0;
 static uint64_t g_stat_shifts = 0;
 static double g_last_shift_at = 0; // mach seconds
@@ -244,12 +247,47 @@ static BOOL rows_similar(const uint8_t *a, const uint8_t *b, uint32_t w) {
 static double g_stat_send_ms = 0;
 static uint64_t g_frames_sent_total = 0;
 static double g_last_frame_sent_at = 0; // mach seconds
+// Consecutive processed frames dropped as identical. The stream
+// idle throttle keys off this (plus recent sends) instead of
+// input age alone: a fixed 25 ms gate whenever input was older
+// than 0.5 s capped input-free animation (Safari rAF, video) at
+// ~26 presented fps even though the stream delivered ~51
+// complete frames/s and every frame changed.
+static int g_identical_streak = 0;
+static double g_last_stream_process_at = 0; // mach seconds
 static double g_last_input_at = 0; // mach seconds, button/key/scroll/text
+static BOOL stream_process_throttled(void) {
+    double now = CACurrentMediaTime();
+    return now - g_last_input_at > 0.5 &&
+        now - g_last_stream_process_at < 0.025 &&
+        g_identical_streak >= 3 &&
+        now - g_last_frame_sent_at > 0.25;
+}
 
 typedef struct {
     uint32_t y, h, len, flags;
-    uint8_t *data; // malloc'd, freed by caller after send
+    uint8_t *data; // pooled per band index, reused next frame
 } LsmBand;
+// Per-band encode buffers reused across frames: malloc/free of
+// several 0.3-2 MB buffers per frame showed up as madvise page
+// return in profiles and churned the allocator against
+// WindowServer. Sends are synchronous (writev) and frame sends
+// never run concurrently, so a buffer is free again by the next
+// frame; band indices are unique within a frame, so parallel
+// band workers never share one.
+static uint8_t *g_band_bufs[256] = {0};
+static size_t g_band_caps[256] = {0};
+static uint8_t *g_pack_bufs[256] = {0};
+static size_t g_pack_caps[256] = {0};
+static uint8_t *pooled_buffer(uint8_t **bufs, size_t *caps,
+                              size_t idx, size_t need) {
+    if (caps[idx] < need) {
+        free(bufs[idx]);
+        bufs[idx] = malloc(need);
+        caps[idx] = need;
+    }
+    return bufs[idx];
+}
 
 static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                                       uint32_t h, const uint8_t *pixels,
@@ -362,59 +400,114 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         }
     }
     uint32_t bandCount = 1;
-    if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 6;
+    // 4 bands, not 6: dispatch wakeups and per-band LZ4
+    // dictionary resets cost more than the extra parallelism
+    // saved on this oversubscribed guest (32 vCPUs).
+    if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 4;
     else if (totalBytes >= 256 * 1024 && h >= 128) bandCount = 4;
-    LsmBand *bands = calloc(bandCount, sizeof(LsmBand));
-    // Phase 1 (parallel): per-band changed row span + prev update.
+    // Encode/diff workers run at USER_INITIATED, not
+    // USER_INTERACTIVE: WindowServer is the saturated thread
+    // (~90% of a core) that decides the stream complete rate,
+    // and interactive-QOS encode workers preempt it on this
+    // oversubscribed guest. Encode has budget to spare.
+    // Phase 1 (parallel): per-band changed row runs + prev update.
+    // Runs, not one span per band: a text scroll's dirty union was
+    // ~55-80% of the frame while only ~65% of those rows actually
+    // changed, and the unchanged rows inside the span still cost
+    // LZ4 encode, link bytes and host decode every frame. Gaps of
+    // <=4 unchanged rows merge into the run (a band header + LZ4
+    // restart costs more than 4 rows); larger gaps are not sent
+    // and the host keeps its retained rows there.
+    enum { kMaxRunsPerBand = 64 };
+    typedef struct { uint32_t y, h; } LsmRun;
+    // Heap state: blocks cannot capture C arrays by reference.
+    typedef struct {
+        LsmRun runs[4][kMaxRunsPerBand];
+        uint32_t counts[4];
+    } LsmRunState;
+    LsmRunState *runState = calloc(1, sizeof(LsmRunState));
     dispatch_apply(bandCount,
-        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
         ^(size_t bi) {
         uint32_t yStart = (uint32_t)((uint64_t)h * bi / bandCount);
         uint32_t yEnd = (uint32_t)((uint64_t)h * (bi + 1) / bandCount);
-        int32_t y0 = -1, y1 = -1;
-        if (havePrev) {
-            for (uint32_t y = yStart; y < yEnd; y++) {
-                BOOL changedRow;
-                if (shiftDy && y >= shiftY && y < shiftY + shiftH)
-                    changedRow = !rows_similar(
-                        pixels + (size_t)y * srcStride,
-                        prev + (size_t)y * stride, w);
-                else
-                    changedRow = memcmp(prev + (size_t)y * stride,
-                        pixels + (size_t)y * srcStride, stride) != 0;
-                if (changedRow) {
-                    if (y0 < 0) y0 = (int32_t)y;
-                    y1 = (int32_t)y + 1;
-                }
-            }
-        } else {
-            y0 = (int32_t)yStart; y1 = (int32_t)yEnd;
+        if (!havePrev) {
+            runState->runs[bi][0].y = yStart;
+            runState->runs[bi][0].h = yEnd - yStart;
+            runState->counts[bi] = 1;
+            for (uint32_t y = yStart; y < yEnd; y++)
+                memcpy(prev + (size_t)y * stride,
+                       pixels + (size_t)y * srcStride, stride);
+            return;
         }
-        if (y0 < 0) return; // band unchanged; prev already matches
-        // Copy only the changed span into prev: unchanged rows are
-        // already identical there, and a full-frame prev copy cost
-        // ~9 MB of memory traffic per frame at density 1.65.
-        for (int32_t y = y0; y < y1; y++)
-            memcpy(prev + (size_t)y * stride,
-                   pixels + (size_t)y * srcStride, stride);
-        bands[bi].y = (uint32_t)y0;
-        bands[bi].h = (uint32_t)(y1 - y0);
+        uint32_t n = 0;
+        int32_t runStart = -1, lastChanged = -1;
+        int32_t firstChanged = -1, lastChangedAll = -1;
+        BOOL overflow = NO;
+        for (uint32_t y = yStart; y < yEnd; y++) {
+            BOOL changedRow;
+            if (shiftDy && y >= shiftY && y < shiftY + shiftH)
+                changedRow = !rows_similar(
+                    pixels + (size_t)y * srcStride,
+                    prev + (size_t)y * stride, w);
+            else
+                changedRow = memcmp(prev + (size_t)y * stride,
+                    pixels + (size_t)y * srcStride, stride) != 0;
+            if (!changedRow) continue;
+            if (firstChanged < 0) firstChanged = (int32_t)y;
+            lastChangedAll = (int32_t)y;
+            if (runStart < 0) {
+                runStart = (int32_t)y;
+            } else if ((int32_t)y - lastChanged > 5) {
+                // Gap of >4 unchanged rows: close the run.
+                if (n < kMaxRunsPerBand) {
+                    runState->runs[bi][n].y = (uint32_t)runStart;
+                    runState->runs[bi][n].h = (uint32_t)(lastChanged + 1 - runStart);
+                    n++;
+                } else overflow = YES;
+                runStart = (int32_t)y;
+            }
+            lastChanged = (int32_t)y;
+        }
+        if (runStart >= 0) {
+            if (n < kMaxRunsPerBand && !overflow) {
+                runState->runs[bi][n].y = (uint32_t)runStart;
+                runState->runs[bi][n].h = (uint32_t)(lastChanged + 1 - runStart);
+                n++;
+            } else overflow = YES;
+        }
+        if (overflow) {
+            // Too fragmented: one span run for the whole band.
+            runState->runs[bi][0].y = (uint32_t)firstChanged;
+            runState->runs[bi][0].h = (uint32_t)(lastChangedAll + 1 - firstChanged);
+            n = 1;
+        }
+        runState->counts[bi] = n;
+        // Copy only run rows into prev: unchanged rows already
+        // match there (and on the host), and a full-frame prev
+        // copy cost ~9 MB of memory traffic per frame.
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t y = runState->runs[bi][i].y;
+                 y < runState->runs[bi][i].y + runState->runs[bi][i].h; y++)
+                memcpy(prev + (size_t)y * stride,
+                       pixels + (size_t)y * srcStride, stride);
     });
-    // Bands must tile the dirty union contiguously: rows between two
-    // changed band spans are unchanged, but if they are not sent the
-    // host span buffer has a zero-filled gap and the window shows a
-    // black band. Extend each changed band to the next changed band.
+    // Flatten runs into the band list (sorted by y, gaps allowed;
+    // the host presents each band into its retained frame).
+    uint32_t totalRuns = 0;
+    for (uint32_t i = 0; i < bandCount; i++) totalRuns += runState->counts[i];
+    LsmBand *bands = calloc(MAX(totalRuns, 1), sizeof(LsmBand));
     {
-        int32_t prevChanged = -1;
-        for (uint32_t i = 0; i < bandCount; i++) {
-            if (!bands[i].h) continue;
-            if (prevChanged >= 0) {
-                uint32_t end = bands[i].y;
-                bands[prevChanged].h = end - bands[prevChanged].y;
+        uint32_t at = 0;
+        for (uint32_t i = 0; i < bandCount; i++)
+            for (uint32_t j = 0; j < runState->counts[i]; j++) {
+                bands[at].y = runState->runs[i][j].y;
+                bands[at].h = runState->runs[i][j].h;
+                at++;
             }
-            prevChanged = (int32_t)i;
-        }
     }
+    bandCount = totalRuns;
+    free(runState);
     // Phase 2: pack + compress each (now contiguous) band. Parallel
     // for large spans; a scroll-shift frame's exposed rows are a
     // small span where dispatch_apply's wakeups cost more than the
@@ -423,6 +516,35 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         if (!bands[bi].h) return;
         uint32_t dy = bands[bi].y, dh = bands[bi].h;
         size_t spanBytes = (size_t)stride * dh;
+        if (spanBytes >= 16 * 1024) {
+            // LZ4 raw block first (flags bit2): for text/UI spans it
+            // measured ~3.5x smaller than the RLE below (112-143 KB
+            // vs ~500 KB on a 2.25 MB span; live RLE frames were
+            // 0.9-1.25 MB, 23-53 MB/s over the slirp link) at a
+            // fraction of the encode cost, and the host decodes it
+            // faster than RLE too. Content LZ4 cannot shrink below
+            // 60% (photo/video) falls through to RLE/zlib/raw.
+            const uint8_t *srcPtr = pixels + (size_t)dy * srcStride;
+            uint8_t *packedSrc = NULL;
+            if (srcStride != stride) {
+                packedSrc = pooled_buffer(g_pack_bufs, g_pack_caps, bi, spanBytes);
+                for (uint32_t y = 0; y < dh; y++)
+                    memcpy(packedSrc + (size_t)y * stride,
+                           pixels + (size_t)(dy + y) * srcStride, stride);
+                srcPtr = packedSrc;
+            }
+            size_t cap = spanBytes + spanBytes / 64 + 1024;
+            uint8_t *comp = pooled_buffer(g_band_bufs, g_band_caps, bi, cap);
+            size_t compLen = compression_encode_buffer(
+                comp, cap, srcPtr, spanBytes, NULL,
+                COMPRESSION_LZ4_RAW);
+            if (compLen > 0 && compLen < spanBytes * 3 / 5) {
+                bands[bi].data = comp;
+                bands[bi].len = (uint32_t)compLen;
+                bands[bi].flags = 4; // LZ4 raw block
+                return;
+            }
+        }
         if (spanBytes >= 64 * 1024) {
             // Fast RLE first: UI frames are mostly flat runs (white
             // backgrounds, solid chrome) and zlib level 1 still cost
@@ -434,7 +556,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
             // {0xFFFFFFFF, uint32 n, n pixels}.
             {
                 size_t cap = spanBytes / 2 + 4096;
-                uint8_t *rle = malloc(cap);
+                uint8_t *rle = pooled_buffer(g_band_bufs, g_band_caps, bi, cap);
                 size_t out = 0;
                 BOOL overflow = NO;
                 const uint32_t *litStart = NULL;
@@ -495,13 +617,12 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                     bands[bi].flags = 2; // RLE
                     return;
                 }
-                free(rle);
             }
             // Feed deflate row by row straight from the strided
             // source: packing a contiguous copy first cost another
             // full-span memcpy per band per frame.
             uLongf bound = compressBound((uLong)spanBytes);
-            uint8_t *comp = malloc(bound);
+            uint8_t *comp = pooled_buffer(g_band_bufs, g_band_caps, bi, bound);
             z_stream zs = {0};
             if (deflateInit(&zs, 1) == Z_OK) {
                 zs.next_out = comp;
@@ -523,9 +644,8 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                     return;
                 }
             }
-            free(comp);
         }
-        uint8_t *packed = malloc(spanBytes);
+        uint8_t *packed = pooled_buffer(g_band_bufs, g_band_caps, bi, spanBytes);
         for (uint32_t y = 0; y < dh; y++)
             memcpy(packed + (size_t)y * stride,
                    pixels + (size_t)(dy + y) * srcStride, stride);
@@ -539,7 +659,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
             dirtyBytes += (size_t)stride * bands[i].h;
         if (dirtyBytes >= 512 * 1024)
             dispatch_apply(bandCount,
-                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                 encodeBand);
         else
             for (uint32_t i = 0; i < bandCount; i++) encodeBand(i);
@@ -550,7 +670,8 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     for (uint32_t i = 0; i < bandCount; i++) {
         if (!bands[i].data) continue;
         changed++;
-        if (bands[i].flags & 2) g_stat_band_rle++;
+        if (bands[i].flags & 4) g_stat_band_lz4++;
+        else if (bands[i].flags & 2) g_stat_band_rle++;
         else if (bands[i].flags & 1) g_stat_band_raw++;
         else g_stat_band_zlib++;
         if (bands[i].y < minY) minY = bands[i].y;
@@ -558,9 +679,14 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         payloadBytes += 16 + bands[i].len;
     }
     g_stat_proc_ms += -[procStart timeIntervalSinceNow] * 1000.0;
-    g_stat_dirty_rows += (maxY > minY) ? (maxY - minY) : 0;
+    {
+        uint32_t sentRows = 0;
+        for (uint32_t i = 0; i < bandCount; i++)
+            if (bands[i].data) sentRows += bands[i].h;
+        g_stat_dirty_rows += sentRows;
+    }
     g_stat_frame_rows += h;
-    if (!changed) { free(bands); return YES; } // identical frame
+    if (!changed) { g_identical_streak++; g_stat_identical++; free(bands); return YES; } // identical frame
     NSDate *sendStart = [NSDate date];
     LsmWindowFrameHeader fh = {0};
     fh.window_id = wid; fh.width = w; fh.height = h; fh.stride = stride;
@@ -605,10 +731,10 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     BOOL ok = writev_all(fd, iov, niov);
     free(tables);
     free(iov);
-    for (uint32_t i = 0; i < bandCount; i++) free(bands[i].data);
-    free(bands);
+    free(bands); // band data buffers are pooled, not freed
     g_stat_frames_sent++;
     g_frames_sent_total++;
+    g_identical_streak = 0;
     g_last_frame_sent_at = CACurrentMediaTime();
     g_stat_bytes_sent += sizeof(fh) + payloadBytes + shiftBytes;
     g_stat_send_ms += -[sendStart timeIntervalSinceNow] * 1000.0;
@@ -775,14 +901,24 @@ static BOOL ax_set_window_geometry(uint64_t wid, NSRect r, CGPoint pos, CGSize s
         for (id wObj in wins) {
             AXUIElementRef win = (__bridge AXUIElementRef)wObj;
             if (!ax_window_matches(win, wid, r)) continue;
+            // Position, size, position again: either single order
+            // gets clamped by the visible frame in one direction.
+            // Restoring a small window from fullscreen, position
+            // first is clamped while still fullscreen-sized (back
+            // at 125,30 instead of 203,73); growing to fullscreen
+            // aspect, size first is clamped by the old position
+            // (height 855 instead of 899 from y=73). Both measured
+            // 2026-12-08. The second position set lands exact once
+            // the size is final.
             AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pos);
             done = AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal) == kAXErrorSuccess;
-            CFRelease(posVal);
-            if (done && setSize) {
+            if (setSize) {
                 AXValueRef sizeVal = AXValueCreate(kAXValueCGSizeType, &size);
                 AXUIElementSetAttributeValue(win, kAXSizeAttribute, sizeVal);
                 CFRelease(sizeVal);
+                AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal);
             }
+            CFRelease(posVal);
             break;
         }
         CFRelease(winsRef);
@@ -875,8 +1011,8 @@ static BOOL ax_unminimize_window(uint64_t wid) {
 
 static void inject_window_action(const LsmWindowActionEvent *ev) {
     NSValue *value = g_window_bounds[@(ev->window_id)];
-    NSLog(@"[lsm-guest-agent] window action %u wid=%llu arg=%d,%d known=%d",
-          ev->action, ev->window_id, ev->arg1, ev->arg2, value != nil);
+    NSLog(@"[lsm-guest-agent] window action %u wid=%llu arg=%d,%d,%d known=%d",
+          ev->action, ev->window_id, ev->arg1, ev->arg2, ev->arg3, value != nil);
     if (!value) return;
     NSRect r = value.rectValue;
     if (ev->action == 3) { // focus: click the title bar
@@ -914,6 +1050,67 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             usleep(1200000);
         }
         if (!g_zoom_restore_bounds) g_zoom_restore_bounds = [NSMutableDictionary dictionary];
+        // Host fullscreen/maximized modes (arg3): 1 = resize to the
+        // largest rectangle of host aspect (arg1/arg2 = host client
+        // size) fitting the guest visible frame, so the host fit
+        // fills its client with no letterbox and no stretch -- a
+        // plain display-bounds maximize is clamped to 1848x898
+        // (aspect 2.06) and letterboxed ~14% on a 16:9 monitor
+        // (measured 2026-12-08). 2 = restore only. The first ensure
+        // saves the pre-fullscreen bounds; later ensures (maximized
+        // -> fullscreen aspect change) keep that original restore.
+        if (ev->arg3 == 1 && ev->arg1 > 0 && ev->arg2 > 0) {
+            CGRect disp0 = CGDisplayBounds(CGMainDisplayID());
+            NSRect vf = NSMakeRect(disp0.origin.x, disp0.origin.y + 30,
+                                   disp0.size.width, disp0.size.height - 30);
+            NSScreen *screen = [NSScreen mainScreen];
+            if (screen) {
+                NSRect sf = screen.frame, sv = screen.visibleFrame;
+                if (sv.size.width > 200 && sv.size.height > 200)
+                    vf = NSMakeRect(disp0.origin.x + (sv.origin.x - sf.origin.x),
+                        disp0.origin.y + (sf.size.height - (sv.origin.y - sf.origin.y) - sv.size.height),
+                        sv.size.width, sv.size.height);
+            }
+            double aspect = (double)ev->arg1 / (double)ev->arg2;
+            double tw = fmin(vf.size.width, vf.size.height * aspect);
+            double th = tw / aspect;
+            NSRect target = NSMakeRect(
+                vf.origin.x + (vf.size.width - tw) / 2.0,
+                vf.origin.y + (vf.size.height - th) / 2.0,
+                floor(tw), floor(th));
+            BOOL already = fabs(r.origin.x - target.origin.x) <= 2 &&
+                           fabs(r.origin.y - target.origin.y) <= 2 &&
+                           fabs(r.size.width - target.size.width) <= 2 &&
+                           fabs(r.size.height - target.size.height) <= 2;
+            BOOL ok = YES;
+            if (!already) {
+                BOOL savedHere = NO;
+                if (!g_zoom_restore_bounds[@(ev->window_id)]) {
+                    g_zoom_restore_bounds[@(ev->window_id)] =
+                        [NSValue valueWithRect:r];
+                    savedHere = YES;
+                }
+                ok = ax_set_window_geometry(ev->window_id, r,
+                                            target.origin, target.size, YES);
+                if (!ok && savedHere)
+                    [g_zoom_restore_bounds removeObjectForKey:@(ev->window_id)];
+            }
+            NSLog(@"[lsm-guest-agent] maximize-aspect wid=%llu host=%dx%d target=%.0fx%.0f at=%.0f,%.0f already=%d ok=%d",
+                  ev->window_id, ev->arg1, ev->arg2, target.size.width,
+                  target.size.height, target.origin.x, target.origin.y,
+                  already, ok);
+        } else if (ev->arg3 == 2) {
+            NSValue *restore = g_zoom_restore_bounds[@(ev->window_id)];
+            BOOL ok = NO;
+            if (restore) {
+                NSRect t = restore.rectValue;
+                ok = ax_set_window_geometry(ev->window_id, r,
+                                            t.origin, t.size, YES);
+                if (ok) [g_zoom_restore_bounds removeObjectForKey:@(ev->window_id)];
+            }
+            NSLog(@"[lsm-guest-agent] maximize-restore wid=%llu had=%d ok=%d",
+                  ev->window_id, restore != nil, ok);
+        } else {
         CGRect disp = CGDisplayBounds(CGMainDisplayID());
         BOOL atMax = fabs(r.origin.x - disp.origin.x) <= 2 &&
                      fabs(r.origin.y - disp.origin.y) <= 2 &&
@@ -950,6 +1147,7 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             }
             if (down) CFRelease(down);
             if (up) CFRelease(up);
+        }
         }
     } else if (ev->action == 1) { // move to (arg1, arg2)
         CGRect disp = CGDisplayBounds(CGMainDisplayID());
@@ -1064,10 +1262,14 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 @property (nonatomic) BOOL highRate;
 @property (nonatomic) uint64_t frameCount;      // complete frames
 @property (nonatomic) uint64_t idleCount;       // idle/blank callbacks
+@property (nonatomic) uint64_t coalescedCount;  // complete frames overwritten before processing
 @property (nonatomic, strong) NSDate *startedAt;
 @property (nonatomic, strong) NSDate *lastCallbackAt;
 @property (nonatomic, strong) NSDate *lastCompleteAt;
 @property (nonatomic, strong) NSDate *lastResizeAt;
+@property (nonatomic) double lastProcessAt; // mach seconds, unfocused gate
+@property (nonatomic) int identicalStreak;  // processed frames dropped identical
+@property (nonatomic) int rateHz;           // configured minimumFrameInterval rate
 @end
 @implementation LsmWindowStream
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb
@@ -1099,6 +1301,7 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
     if (w == 0 || h == 0) return;
     CVPixelBufferRetain(pb);
     @synchronized (self) {
+        if (self.dirty) self.coalescedCount++;
         if (self.latestBuffer) CVPixelBufferRelease(self.latestBuffer);
         self.latestBuffer = pb;
         self.frameW = (uint32_t)w;
@@ -1179,8 +1382,13 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.scalesToFit = NO;
-        cfg.minimumFrameInterval = CMTimeMake(1, 60);
-        cfg.queueDepth = 3; // latest frame wins; deep queues only add stale latency
+        // 120 Hz minimum interval + queueDepth 6: the guest
+        // display is 60 Hz, but a 60 Hz interval quantizes SCK
+        // delivery to the display tick and a 3-deep pool lets
+        // WindowServer stall on the buffer the agent is encoding.
+        // Latest frame still wins in the callback.
+        cfg.minimumFrameInterval = CMTimeMake(1, 120);
+        cfg.queueDepth = 6;
         if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
             [cfg setValue:@NO forKey:@"capturesAudio"];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
@@ -1237,25 +1445,48 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
                     fabs(ws.size.height - rect.size.height) > 2.0;
                 BOOL densityChanged = fabsf(ws.density - density) > 0.01f;
                 BOOL wantHigh = key.unsignedLongLongValue == focusedWid;
-                BOOL rateChanged = ws.highRate != wantHigh;
+                // Adaptive rate: SCK delivers complete frames at
+                // the interval rate even for static windows, each
+                // costing WindowServer a composite+scale and the
+                // agent a full-frame diff (a static maximized
+                // unfocused window diffed 17 MB at ~8/s). Windows
+                // whose frames keep coming back identical drop to
+                // a trickle; a changed frame or fresh input ramps
+                // straight back up in ensure (next tick).
+                int wantRate;
+                if (wantHigh)
+                    wantRate = (ws.identicalStreak >= 10 &&
+                        CACurrentMediaTime() - g_last_input_at > 1.0)
+                        ? 30 : 120;
+                else
+                    wantRate = ws.identicalStreak >= 3 ? 2 : 10;
+                BOOL rateChanged = ws.highRate != wantHigh ||
+                    ws.rateHz != wantRate;
                 if ((sizeChanged || densityChanged || rateChanged) &&
                     (!ws.lastResizeAt ||
                      [ws.lastResizeAt timeIntervalSinceNow] < -0.3)) {
                     ws.lastResizeAt = [NSDate date];
                     ws.size = rect.size; ws.density = density;
-                    ws.highRate = wantHigh;
+                    ws.highRate = wantHigh; ws.rateHz = wantRate;
                     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
                     cfg.width = (size_t)MAX(1, lround(rect.size.width * density));
                     cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
                     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                     cfg.showsCursor = NO;
                     cfg.scalesToFit = NO;
-                    // Unfocused windows are consumed at 1/10 tick;
-                    // compositing them at 60 Hz only starves
-                    // WindowServer. Focused window keeps 60 Hz.
-                    cfg.minimumFrameInterval =
-                        CMTimeMake(1, wantHigh ? 60 : 20);
-                    cfg.queueDepth = 3;
+                    // Unfocused windows at 10 Hz: SCK delivers
+                    // complete frames at the interval rate even
+                    // for a static window (measured 18/s at
+                    // 20 Hz), and each one costs WindowServer a
+                    // composite+scale plus an agent full-frame
+                    // diff; a static unfocused TextEdit cost the
+                    // focused window ~10 presented fps. Focused
+                    // window gets 120 Hz / queueDepth 6 (see the
+                    // display-stream note).
+                    cfg.minimumFrameInterval = CMTimeMake(1, wantRate);
+                    cfg.queueDepth = wantHigh ? 6 : 3;
+                    if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
+                        [cfg setValue:@YES forKey:@"shouldBeOpaque"];
                     if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
                         [cfg setValue:@NO forKey:@"capturesAudio"];
                     if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
@@ -1298,6 +1529,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
             nws.highRate = key.unsignedLongLongValue == focusedWid;
+            nws.rateHz = nws.highRate ? 120 : 10;
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
             SCContentFilter *filter = [[SCContentFilter alloc]
                 initWithDesktopIndependentWindow:target];
@@ -1307,9 +1539,13 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.scalesToFit = NO;
-            cfg.minimumFrameInterval =
-                CMTimeMake(1, nws.highRate ? 60 : 20);
-            cfg.queueDepth = 3;
+            cfg.minimumFrameInterval = CMTimeMake(1, nws.rateHz);
+            cfg.queueDepth = nws.highRate ? 6 : 3;
+            // Normal windows are opaque apart from the rounded
+            // corners, which the host masks itself; opaque capture
+            // lets WindowServer skip alpha blending for the stream.
+            if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
+                [cfg setValue:@YES forKey:@"shouldBeOpaque"];
             if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
                 [cfg setValue:@NO forKey:@"capturesAudio"];
             if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
@@ -1480,10 +1716,20 @@ static void sync_visible_windows(int fd) {
     lastSync = syncStart;
     if ([syncStart timeIntervalSinceDate:g_stat_since] >= 5.0) {
         double secs = [syncStart timeIntervalSinceDate:g_stat_since];
+#if LSM_HAVE_SCK
+        NSMutableString *winStats = [NSMutableString string];
+        for (NSNumber *k in g_window_streams) {
+            LsmWindowStream *ws = g_window_streams[k];
+            [winStats appendFormat:@" wid%llu:c%llu/x%llu",
+                k.unsignedLongLongValue, ws.frameCount, ws.coalescedCount];
+        }
+        NSLog(@"[lsm-guest-agent] winstats identical=%llu%@", g_stat_identical, winStats);
+        g_stat_identical = 0;
+#endif
         NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
               "proc=%.1fms send=%.1fms "
               "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu win_complete=%llu ticks=%d input_age=%.2f "
-              "bands=rle%llu/zlib%llu/raw%llu dirty=%.2f",
+              "bands=lz4%llu/rle%llu/zlib%llu/raw%llu dirty=%.2f",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
               g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
@@ -1497,7 +1743,7 @@ static void sync_visible_windows(int fd) {
               (uint64_t)[[g_window_streams.allValues valueForKeyPath:@"@sum.frameCount"] unsignedLongLongValue],
               tickCount,
               CACurrentMediaTime() - g_last_input_at,
-              g_stat_band_rle, g_stat_band_zlib, g_stat_band_raw,
+              g_stat_band_lz4, g_stat_band_rle, g_stat_band_zlib, g_stat_band_raw,
               g_stat_frame_rows ?
                   (double)g_stat_dirty_rows / g_stat_frame_rows : 0);
 #else
@@ -1507,7 +1753,7 @@ static void sync_visible_windows(int fd) {
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
         g_stat_capture_ms = 0; g_stat_captures = 0;
         g_stat_proc_ms = 0; g_stat_send_ms = 0; g_stat_shifts = 0;
-        g_stat_band_rle = 0; g_stat_band_zlib = 0; g_stat_band_raw = 0;
+        g_stat_band_lz4 = 0; g_stat_band_rle = 0; g_stat_band_zlib = 0; g_stat_band_raw = 0;
         g_stat_dirty_rows = 0; g_stat_frame_rows = 0;
     }
     // Window enumeration (CGWindowList + descriptor diffing) costs
@@ -1791,11 +2037,13 @@ static void sync_visible_windows(int fd) {
     // Send dirty per-window frames (whole window, no crop).
     NSMutableSet<NSNumber *> *perWindowSent = [NSMutableSet set];
     {
-        static double lastPerWindowProcessAt = 0;
-        double nowMedia = CACurrentMediaTime();
-        BOOL idleThrottled = nowMedia - g_last_input_at > 0.5 &&
-            nowMedia - lastPerWindowProcessAt < 0.025;
-        if (!idleThrottled) lastPerWindowProcessAt = nowMedia;
+        // Adaptive idle throttle (see stream_process_throttled):
+        // identical-frame streaks are coalesced to 25 ms, but
+        // input-free animation whose frames keep changing is
+        // processed at stream rate.
+        BOOL idleThrottled = stream_process_throttled();
+        if (!idleThrottled)
+            g_last_stream_process_at = CACurrentMediaTime();
         if (!idleThrottled) {
             for (NSDictionary *job in captureQueue) {
                 if ([job[@"layer"] intValue] != 0) continue;
@@ -1809,6 +2057,14 @@ static void sync_visible_windows(int fd) {
                 NSNumber *key = job[@"wid"];
                 LsmWindowStream *ws = g_window_streams[key];
                 if (!ws || ws.failed) continue;
+                // Unfocused: process at most every 100 ms (matches
+                // the 10 Hz stream). The 1/10-tick stagger alone
+                // still diffed a static window ~18x/s.
+                if (![job[@"urgent"] boolValue] &&
+                    CACurrentMediaTime() - ws.lastProcessAt <
+                        (ws.identicalStreak >= 3 ? 0.5 : 0.1))
+                    continue;
+                ws.lastProcessAt = CACurrentMediaTime();
                 CVPixelBufferRef pb = NULL;
                 uint32_t fw = 0, fh = 0;
                 uint64_t capturedUs = 0;
@@ -1829,10 +2085,15 @@ static void sync_visible_windows(int fd) {
                 }
                 if (!pb) continue;
                 CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                uint64_t sentBefore = g_frames_sent_total;
                 send_window_frame_strided_ts(
                     fd, key.unsignedLongLongValue, fw, fh,
                     CVPixelBufferGetBaseAddress(pb),
                     CVPixelBufferGetBytesPerRow(pb), capturedUs);
+                if (g_frames_sent_total > sentBefore)
+                    ws.identicalStreak = 0;
+                else
+                    ws.identicalStreak++;
                 CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                 CVPixelBufferRelease(pb);
                 [perWindowSent addObject:key];
@@ -1933,11 +2194,9 @@ static void sync_visible_windows(int fd) {
         // during scroll. Without recent input, process stream frames
         // at most every 25 ms; the dirty flag stays set so the
         // latest frame is still sent, just coalesced.
-        static double lastStreamProcessAt = 0;
-        double nowMedia = CACurrentMediaTime();
-        BOOL idleThrottled = nowMedia - g_last_input_at > 0.5 &&
-            nowMedia - lastStreamProcessAt < 0.025;
-        if (!idleThrottled) lastStreamProcessAt = nowMedia;
+        BOOL idleThrottled = stream_process_throttled();
+        if (!idleThrottled)
+            g_last_stream_process_at = CACurrentMediaTime();
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
         float streamDensity = g_focus_stream.density;
         CGRect streamSrc = g_focus_stream.sourceRect;
@@ -2495,11 +2754,12 @@ int main(int argc, const char *argv[]) {
                     // frame waiting to process.
                     BOOL frameWaiting = NO;
 #if LSM_HAVE_SCK
-                    // Recent input only: without it the sync loop
-                    // idle-throttles stream processing to 25 ms and
-                    // dirty stays set, so skipping the wait would
-                    // spin the loop at idle.
-                    if (CACurrentMediaTime() - g_last_input_at < 0.5) {
+                    // Recent input, or input-free animation that is
+                    // not idle-throttled: when throttled, dirty stays
+                    // set by design and skipping the wait would spin
+                    // the loop at idle.
+                    if (CACurrentMediaTime() - g_last_input_at < 0.5 ||
+                        !stream_process_throttled()) {
                         if (g_focus_stream) {
                             @synchronized (g_focus_stream) {
                                 frameWaiting = g_focus_stream.dirty;
@@ -2508,6 +2768,11 @@ int main(int argc, const char *argv[]) {
                         if (!frameWaiting) {
                             for (NSNumber *key in g_window_streams) {
                                 LsmWindowStream *ws = g_window_streams[key];
+                                // Unfocused dirty frames wait out
+                                // their 100 ms process gate by
+                                // design; counting them here spun
+                                // the sync loop at ~4600 ticks/s.
+                                if (!ws.highRate) continue;
                                 @synchronized (ws) {
                                     if (ws.dirty) frameWaiting = YES;
                                 }
