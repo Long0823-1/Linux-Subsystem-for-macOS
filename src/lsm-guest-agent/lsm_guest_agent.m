@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.23"
+#define LSM_AGENT_VERSION "0.3.24"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -48,6 +48,41 @@ static void lsm_wake_sync_loop(void) {
         ssize_t r = write(g_wake_pipe[1], &b, 1);
         (void)r;
     }
+}
+
+// Diagnostic capture switches (60 fps investigation, 2026-12-08):
+// trigger files under ~/.local/share/lsm/ select capture variants
+// at stream creation / frame processing so supply rates can be
+// A/B measured on the live guest without rebuilding. Cached 1 s.
+static BOOL lsm_trigger(NSString *name) {
+    static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
+    static NSDate *cacheAt = nil;
+    if (!cache || [cacheAt timeIntervalSinceNow] < -1.0) {
+        cache = [NSMutableDictionary dictionary];
+        cacheAt = [NSDate date];
+    }
+    NSNumber *v = cache[name];
+    if (!v) {
+        NSString *p = [[NSHomeDirectory()
+            stringByAppendingPathComponent:@".local/share/lsm"]
+            stringByAppendingPathComponent:name];
+        v = @([[NSFileManager defaultManager] fileExistsAtPath:p]);
+        cache[name] = v;
+    }
+    return v.boolValue;
+}
+// Focused-stream minimumFrameInterval rate. 240 Hz is the default
+// (guest display at 240 Hz); the fps-intervalNN triggers probe
+// whether a different capture phase against the app's 60 Hz
+// update grid reduces identical-frame drops.
+static int lsm_focused_rate_hz(void) {
+    if (lsm_trigger(@"fps-interval60")) return 60;
+    if (lsm_trigger(@"fps-interval90")) return 90;
+    if (lsm_trigger(@"fps-interval120")) return 120;
+    if (lsm_trigger(@"fps-interval144")) return 144;
+    if (lsm_trigger(@"fps-interval180")) return 180;
+    if (lsm_trigger(@"fps-interval480")) return 480;
+    return 240;
 }
 
 #pragma pack(push, 1)
@@ -512,6 +547,13 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     // saved on this oversubscribed guest (32 vCPUs).
     if (totalBytes >= 2 * 1024 * 1024 && h >= 192) bandCount = 4;
     else if (totalBytes >= 256 * 1024 && h >= 128) bandCount = 4;
+    // Diagnostic: fewer bands = fewer dispatch wakeups per frame
+    // competing with WindowServer (fps-bands1 / fps-bands2).
+    if (lsm_trigger(@"fps-bands1")) bandCount = 1;
+    else if (lsm_trigger(@"fps-bands2") && bandCount > 2) bandCount = 2;
+    dispatch_queue_t encodeQueue = dispatch_get_global_queue(
+        lsm_trigger(@"fps-qos-utility") ? QOS_CLASS_UTILITY
+                                        : QOS_CLASS_USER_INITIATED, 0);
     // Encode/diff workers run at USER_INITIATED, not
     // USER_INTERACTIVE: WindowServer is the saturated thread
     // (~90% of a core) that decides the stream complete rate,
@@ -533,9 +575,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         uint32_t counts[4];
     } LsmRunState;
     LsmRunState *runState = calloc(1, sizeof(LsmRunState));
-    dispatch_apply(bandCount,
-        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-        ^(size_t bi) {
+    dispatch_apply(bandCount, encodeQueue, ^(size_t bi) {
         uint32_t yStart = (uint32_t)((uint64_t)h * bi / bandCount);
         uint32_t yEnd = (uint32_t)((uint64_t)h * (bi + 1) / bandCount);
         if (!havePrev) {
@@ -767,9 +807,7 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
         for (uint32_t i = 0; i < bandCount; i++)
             dirtyBytes += (size_t)stride * bands[i].h;
         if (dirtyBytes >= 512 * 1024)
-            dispatch_apply(bandCount,
-                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                encodeBand);
+            dispatch_apply(bandCount, encodeQueue, encodeBand);
         else
             for (uint32_t i = 0; i < bandCount; i++) encodeBand(i);
     }
@@ -1353,30 +1391,6 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 #endif
 
 #if LSM_HAVE_SCK
-// Diagnostic capture switches (60 fps investigation, 2026-12-08):
-// trigger files under ~/.local/share/lsm/ select capture variants
-// at stream creation so supply rates can be A/B measured on the
-// live guest without rebuilding: fps-display-primary (display
-// stream instead of per-window), fps-interval60, fps-interval240,
-// fps-queue3, fps-queue10, fps-srgb, fps-capres-best,
-// fps-capres-nominal. Cached 1 s.
-static BOOL lsm_trigger(NSString *name) {
-    static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
-    static NSDate *cacheAt = nil;
-    if (!cache || [cacheAt timeIntervalSinceNow] < -1.0) {
-        cache = [NSMutableDictionary dictionary];
-        cacheAt = [NSDate date];
-    }
-    NSNumber *v = cache[name];
-    if (!v) {
-        NSString *p = [[NSHomeDirectory()
-            stringByAppendingPathComponent:@".local/share/lsm"]
-            stringByAppendingPathComponent:name];
-        v = @([[NSFileManager defaultManager] fileExistsAtPath:p]);
-        cache[name] = v;
-    }
-    return v.boolValue;
-}
 static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
     if (@available(macOS 14.0, *)) {
         if (lsm_trigger(@"fps-srgb") &&
@@ -1389,13 +1403,26 @@ static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
             }
         }
         // SCStreamConfigurationCaptureResolution:
-        // automatic=0, best=1, nominal=2 (macOS 14+).
+        // automatic=0, best=1, nominal=2 (macOS 14+). Nominal is
+        // the default: cfg width/height already carry the exact
+        // capture size (density-scaled), and nominal skips an
+        // extra replayd scaling stage -- measured presented
+        // 57.0-58.0 -> 58.7-59.1 fps at density 1.0 and
+        // 58.2 -> 58.5 at density 1.798, frame size unchanged
+        // (2026-12-08). fps-capres-best / fps-capres-auto restore
+        // the other modes for A/B.
         if ([cfg respondsToSelector:@selector(setCaptureResolution:)]) {
             if (lsm_trigger(@"fps-capres-best"))
                 [cfg setValue:@1 forKey:@"captureResolution"];
-            else if (lsm_trigger(@"fps-capres-nominal"))
+            else if (!lsm_trigger(@"fps-capres-auto"))
                 [cfg setValue:@2 forKey:@"captureResolution"];
         }
+        // Diagnostic: exclude child windows from per-window
+        // capture (fps-no-child); child surfaces are shared as
+        // their own rootless windows anyway.
+        if (lsm_trigger(@"fps-no-child") &&
+            [cfg respondsToSelector:@selector(setIncludeChildWindows:)])
+            [cfg setValue:@NO forKey:@"includeChildWindows"];
     }
 }
 // Continuous SCStream capture for the focused window: screenshot polling
@@ -1601,8 +1628,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         // density 1.0); a 3-deep pool lets WindowServer stall on
         // the buffer the agent is encoding. Latest frame still
         // wins in the callback.
-        cfg.minimumFrameInterval = CMTimeMake(1,
-            lsm_trigger(@"fps-interval60") ? 60 : 240);
+        cfg.minimumFrameInterval = CMTimeMake(1, lsm_focused_rate_hz());
         cfg.queueDepth = lsm_trigger(@"fps-queue3") ? 3
             : lsm_trigger(@"fps-queue10") ? 10 : 6;
         lsm_apply_capture_variants(cfg);
@@ -1755,7 +1781,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             // returning most of the focused rate. Diagnostic
             // triggers fps-unfocused2 / 5 / 10 restore the
             // higher rates.
-            nws.rateHz = nws.highRate ? 240
+            nws.rateHz = nws.highRate ? lsm_focused_rate_hz()
                 : (lsm_trigger(@"fps-unfocused10") ? 10
                    : lsm_trigger(@"fps-unfocused5") ? 5
                    : lsm_trigger(@"fps-unfocused2") ? 2 : 1);
@@ -1768,9 +1794,12 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.scalesToFit = NO;
-            cfg.minimumFrameInterval = CMTimeMake(1,
-                (nws.highRate && lsm_trigger(@"fps-interval60"))
-                    ? 60 : nws.rateHz);
+            // fps-unfocused-half: unfocused composite every 2 s
+            // instead of 1 s, returning WindowServer time to the
+            // focused window while staying visibly alive.
+            cfg.minimumFrameInterval =
+                (!nws.highRate && lsm_trigger(@"fps-unfocused-half"))
+                    ? CMTimeMake(2, 1) : CMTimeMake(1, nws.rateHz);
             cfg.queueDepth = !nws.highRate ? 3
                 : lsm_trigger(@"fps-queue3") ? 3
                 : lsm_trigger(@"fps-queue10") ? 10 : 6;
@@ -1789,7 +1818,10 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             NSError *err = nil;
             if (![stream addStreamOutput:nws type:SCStreamOutputTypeScreen
                       sampleHandlerQueue:dispatch_get_global_queue(
-                          QOS_CLASS_USER_INTERACTIVE, 0) error:&err]) {
+                          lsm_trigger(@"fps-cb-qos-low")
+                              ? QOS_CLASS_USER_INITIATED
+                              : QOS_CLASS_USER_INTERACTIVE, 0)
+                          error:&err]) {
                 g_window_stream_fail[key] = [NSDate date];
                 continue;
             }
@@ -2035,7 +2067,8 @@ static void sync_visible_windows(int fd) {
     static CGRect cachedFocusedRect;
     double enumAge = lastEnumAt
         ? [syncStart timeIntervalSinceDate:lastEnumAt] : 1e9;
-    BOOL freshEnum = !cachedQueue || !lastEnumAt || enumAge >= 0.4 ||
+    BOOL freshEnum = !cachedQueue || !lastEnumAt ||
+        enumAge >= (lsm_trigger(@"fps-enum1s") ? 1.0 : 0.4) ||
         (enumAge >= 0.05 && g_last_input_at > lastEnumMedia);
     if (!g_known_windows) g_known_windows = [NSMutableSet set];
     NSMutableSet<NSNumber *> *current = [NSMutableSet set];
@@ -3081,7 +3114,8 @@ int main(int argc, const char *argv[]) {
                     // for a change the user makes by hand.
                     static double lastClipboardCheck = 0;
                     double nowMedia = CACurrentMediaTime();
-                    if (nowMedia - lastClipboardCheck >= 0.25) {
+                    if (nowMedia - lastClipboardCheck >=
+                        (lsm_trigger(@"fps-enum1s") ? 1.0 : 0.25)) {
                         lastClipboardCheck = nowMedia;
                         NSPasteboard *pb = [NSPasteboard generalPasteboard];
                         if (pb.changeCount != lastPasteboardCount) {
