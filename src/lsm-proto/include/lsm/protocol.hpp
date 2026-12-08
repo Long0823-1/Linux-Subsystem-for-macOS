@@ -51,6 +51,7 @@ enum class MsgType : uint16_t {
     WindowAction     = 0x0125, // move, resize, focus, minimize, maximize, close
     SetCaptureDensity = 0x0126, // host monitor scale -> guest capture pixels per point
     SetRootlessVisible = 0x0127, // uint32 0/1: Desktop mode hides rootless; guest stops capture
+    SetGuestPerformance = 0x0128, // uint32 mode: 0=off, 1=balanced, 2=performance (visual effects)
 
     // Clipboard channel
     ClipboardOffer   = 0x0200,
@@ -181,6 +182,10 @@ struct CaptureDensityEvent {
 
 struct RootlessVisibleEvent {
     uint32_t visible = 1; // 0 = Desktop mode (no rootless capture), 1 = Window mode
+};
+
+struct GuestPerformanceEvent {
+    uint32_t mode = 1; // 0 = off (stock visuals), 1 = balanced, 2 = performance
 };
 
 struct AudioPcmHeader {

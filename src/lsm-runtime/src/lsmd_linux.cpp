@@ -136,6 +136,7 @@ struct Settings{
  std::string display_mode="window"; // window=rootless apps, desktop=full macOS desktop
  std::string rootless_backend="auto"; // auto, x11, wayland (native)
  std::string rootless_scale="auto"; // auto (host monitor DPI) or manual multiplier
+ std::string guest_performance="balanced"; // off, balanced, performance (guest visual effects)
  std::string current_vm; // imported VM chosen in setup; empty = env/default
  std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
@@ -182,6 +183,7 @@ struct Daemon{
      else if(k=="rootless_backend"&&(v=="auto"||v=="x11"||v=="wayland"))settings.rootless_backend=v;
      else if(k=="rootless_scale"&&(v=="auto"||(std::atof(v.c_str())>=0.5&&std::atof(v.c_str())<=3)))settings.rootless_scale=v;
      else if(k=="current_vm")settings.current_vm=v;
+     else if(k=="guest_performance"&&(v=="off"||v=="balanced"||v=="performance"))settings.guest_performance=v;
      else if(k=="settings_version"){}
      else known=false;}catch(...){known=false;}
      // Reinstall/update and format migration must not discard settings
@@ -206,7 +208,8 @@ struct Daemon{
      <<"\ndisplay_mode="<<settings.display_mode
      <<"\nrootless_backend="<<settings.rootless_backend
      <<"\nrootless_scale="<<settings.rootless_scale
-     <<"\ncurrent_vm="<<settings.current_vm<<"\n";
+     <<"\ncurrent_vm="<<settings.current_vm
+     <<"\nguest_performance="<<settings.guest_performance<<"\n";
     for(auto&line:settings.preserved_lines)f<<line<<"\n";
     f.close();if(!f){fs::remove(tmp,ec);return;}}
    fs::rename(tmp,file,ec);
@@ -835,6 +838,7 @@ struct Daemon{
     <<",\"rootless_backend_active\":\""<<compositor.active_backend()<<"\""
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
     <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
+    <<",\"guest_performance\":\""<<settings.guest_performance<<"\""
     <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
     <<",\"guest_refresh_rate\":\""<<esc(toml_value(toml,"refresh_rate"))<<"\""
     <<",\"host_scale\":"<<compositor.host_scale()
@@ -860,7 +864,7 @@ struct Daemon{
     <<",\"running\":"<<(del_ok&&del_info.running?"true":"false")
     <<",\"warnings\":"<<del_warnings
     <<",\"error\":\""<<esc(del_ok?"":del_err)<<"\"}"
-    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\",\"guest_refresh_rate\":\"next-start\"}"
+    <<",\"applies\":{\"display_mode\":\"next-start-or-desktop-open\",\"rootless_backend\":\"immediately\",\"rootless_scale\":\"immediately\",\"cpus\":\"next-start\",\"memory_mib\":\"next-start\",\"hdd\":\"stopped-only\",\"smbios\":\"next-start\",\"sip\":\"next-start\",\"agent_iso\":\"next-start\",\"guest_resolution\":\"next-start\",\"guest_refresh_rate\":\"next-start\",\"guest_performance\":\"immediately\"}"
     <<"}";
    return o.str();
  }
@@ -1574,7 +1578,15 @@ struct Daemon{
        settings.rootless_scale=scale;save_settings();
        compositor.set_scale_pref(scale);compositor.refresh_windows();
      }
-     if(kv.count("guest_resolution")){
+     if(kv.count("guest_performance")){
+      std::string mode=kv["guest_performance"];
+      if(mode!="off"&&mode!="balanced"&&mode!="performance"){
+        code=400;return err_json("guest performance must be off, balanced or performance");
+      }
+      settings.guest_performance=mode;save_settings();
+      send_guest_performance();
+    }
+    if(kv.count("guest_resolution")){
       // Guest framebuffer size in vm.toml [display]. 3840x2160 lets
       // macOS pick a HiDPI "looks like 1920x1080" mode, which is what
       // makes rootless capture truly sharp on a scaled host display;
@@ -2487,6 +2499,14 @@ struct Daemon{
    bridge.send_frame(lsm::proto::Channel::Window,
      lsm::proto::MsgType::SetRootlessVisible,&ev,sizeof(ev));
  }
+ void send_guest_performance(){
+   if(!bridge.is_connected())return;
+   lsm::proto::GuestPerformanceEvent ev{};
+   ev.mode=settings.guest_performance=="performance"?2u:
+           settings.guest_performance=="off"?0u:1u;
+   bridge.send_frame(lsm::proto::Channel::Window,
+     lsm::proto::MsgType::SetGuestPerformance,&ev,sizeof(ev));
+ }
  double last_density_sent=0;
  void send_capture_density(bool force=false,bool force_full_frame=false){
    if(!bridge.is_connected()){last_density_sent=0;return;}
@@ -2553,6 +2573,7 @@ struct Daemon{
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(settings.display_mode!="window")compositor.set_windows_visible(false);
      send_rootless_visible(); // agent restart defaults to visible
+     if(tick%15==7)send_guest_performance(); // agent restart re-applies
      if(tick%15==14&&bridge.is_connected())
        desktop_window_set_visible(settings.display_mode=="desktop");
      if(g_stop)break;

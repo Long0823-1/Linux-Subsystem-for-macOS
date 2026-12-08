@@ -661,6 +661,7 @@ function renderVmSettings(r) {
   $("vm-display-mode").value = r.display_mode || "window";
   $("vm-rootless-backend").value = r.rootless_backend || "auto";
   $("vm-rootless-scale").value = r.rootless_scale || "auto";
+  $("vm-guest-performance").value = r.guest_performance || "balanced";
   if (r.guest_resolution) $("vm-guest-resolution").value = r.guest_resolution;
   const monitors = (r.monitors || []).map(m =>
     `${m.name} ${m.width}x${m.height} @ ${Number(m.scale || 1).toFixed(2)}x (${Math.round(m.dpi || 96)} DPI)`).join(" · ");
@@ -699,6 +700,17 @@ $("vm-rootless-scale").onchange = async () => {
   }).catch(() => ({ ok: false }));
   if (!r.ok) { toast(r.error || "Couldn't save the display scale.", "bad"); await refreshVmSettings(name); return; }
   toast(`Display scale: ${scale === "auto" ? "Auto (host DPI)" : Math.round(scale * 100) + "%"}. Applied immediately.`);
+  await refreshVmSettings(name);
+};
+
+$("vm-guest-performance").onchange = async () => {
+  const name = $("vm-select").value;
+  const mode = $("vm-guest-performance").value;
+  const r = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`, {
+    method: "POST", body: `guest_performance=${mode}\n`,
+  }).catch(() => ({ ok: false }));
+  if (!r.ok) { toast(r.error || "Couldn't save guest performance.", "bad"); await refreshVmSettings(name); return; }
+  toast(`Guest performance: ${mode}. Applied immediately.`);
   await refreshVmSettings(name);
 };
 

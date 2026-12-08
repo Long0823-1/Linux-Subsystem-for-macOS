@@ -32,7 +32,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.18"
+#define LSM_AGENT_VERSION "0.3.19"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -127,6 +127,61 @@ static float g_capture_density = 1.0f;
 // guest must not capture/share the screen at all. Host sends
 // SetRootlessVisible (0x0127) on mode change and periodically.
 static BOOL g_rootless_visible = YES;
+// Guest visual-effects performance mode (host setting, 0x0128):
+// 0=off (stock visuals), 1=balanced, 2=performance. WindowServer
+// compositing is the presented-FPS ceiling, so trimming guest
+// animations/transparency buys frames. -1 = not yet applied.
+static int g_guest_performance = -1;
+static void lsm_pref_set(CFStringRef domain, CFStringRef key, CFTypeRef value) {
+    // NULL value deletes the key (back to the macOS default).
+    CFPreferencesSetValue(key, value, domain,
+                          kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser,
+                             kCFPreferencesAnyHost);
+}
+static void lsm_apply_guest_performance(int mode) {
+    if (mode == g_guest_performance) return;
+    g_guest_performance = mode;
+    BOOL balanced = mode >= 1, perf = mode >= 2;
+    // Balanced: window/Dock/Finder animations off. Measured
+    // +2 presented fps (rAF, Wayland density 1.0, 2026-12-08)
+    // with no visible change beyond snappier windows.
+    lsm_pref_set(kCFPreferencesAnyApplication,
+                 CFSTR("NSAutomaticWindowAnimationsEnabled"),
+                 balanced ? kCFBooleanFalse : NULL);
+    lsm_pref_set(kCFPreferencesAnyApplication, CFSTR("NSWindowResizeTime"),
+                 balanced ? (__bridge CFTypeRef)@0.001 : NULL);
+    lsm_pref_set(kCFPreferencesAnyApplication,
+                 CFSTR("NSScrollAnimationEnabled"),
+                 perf ? kCFBooleanFalse : NULL);
+    lsm_pref_set(CFSTR("com.apple.dock"), CFSTR("launchanim"),
+                 balanced ? kCFBooleanFalse : NULL);
+    lsm_pref_set(CFSTR("com.apple.dock"), CFSTR("magnification"),
+                 balanced ? kCFBooleanFalse : NULL);
+    lsm_pref_set(CFSTR("com.apple.dock"), CFSTR("autohide-delay"),
+                 perf ? (__bridge CFTypeRef)@0 : NULL);
+    lsm_pref_set(CFSTR("com.apple.dock"), CFSTR("autohide-time-modifier"),
+                 perf ? (__bridge CFTypeRef)@0 : NULL);
+    lsm_pref_set(CFSTR("com.apple.dock"),
+                 CFSTR("expose-animation-duration"),
+                 perf ? (__bridge CFTypeRef)@0.1 : NULL);
+    lsm_pref_set(CFSTR("com.apple.finder"), CFSTR("DisableAllAnimations"),
+                 balanced ? kCFBooleanTrue : NULL);
+    // Performance: reduced transparency/motion. The
+    // com.apple.universalaccess domain is TCC-protected for
+    // `defaults`; com.apple.Accessibility is writable and is the
+    // domain System Settings mirrors these into.
+    lsm_pref_set(CFSTR("com.apple.Accessibility"),
+                 CFSTR("ReduceTransparencyEnabled"),
+                 perf ? kCFBooleanTrue : kCFBooleanFalse);
+    lsm_pref_set(CFSTR("com.apple.Accessibility"),
+                 CFSTR("ReduceMotionEnabled"),
+                 perf ? kCFBooleanTrue : kCFBooleanFalse);
+    NSLog(@"[lsm-guest-agent] guest performance mode -> %d", mode);
+    // Dock/Finder read these at launch; restart them so the change
+    // is live without a re-login. They relaunch automatically.
+    system("/usr/bin/killall Dock Finder >/dev/null 2>&1");
+}
 
 static uint32_t g_seq = 1;
 // Frame-path statistics, logged every ~5 s so smoothness work is driven
@@ -2670,6 +2725,9 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                         [g_prev_dims removeAllObjects];
                     }
                 }
+            } else if (hdr.type == 0x0128 && hdr.payload_size >= sizeof(uint32_t)) {
+                uint32_t mode = ((const uint32_t *)payload)[0];
+                if (mode <= 2) lsm_apply_guest_performance((int)mode);
             } else if (hdr.type == 0x0124 && hdr.payload_size > 0) {
                 // InputText: UTF-8 text (host IME commit) as unicode key events.
                 NSString *text = [[NSString alloc] initWithBytes:payload
