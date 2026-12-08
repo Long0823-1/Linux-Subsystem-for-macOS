@@ -453,6 +453,7 @@ struct RootlessCompositor::Impl{
    // (see apply_host_fs_state); fs_aspect_* is the last aspect sent.
    bool fs_guest_applied=false;int fs_aspect_w=0,fs_aspect_h=0;
    bool host_minimized=false,guest_minimized=false;
+   bool parented=false; // set_parent / WM_TRANSIENT_FOR applied
    std::string monitor;
    std::string identity; // guest bundle ID
    std::string app_id;   // lsm-<bundle> matching the desktop entry
@@ -1403,7 +1404,7 @@ struct RootlessCompositor::Impl{
      wl.proxy_marshal_flags(e.xdg_surface,0,nullptr,wl_wm_version,1);e.xdg_surface=nullptr;}
    if(e.wl_surface){by_surface.erase(e.wl_surface);
      wl.proxy_marshal_flags(e.wl_surface,0,nullptr,wl_compositor_version,1);e.wl_surface=nullptr;}
-   e.wl_configured=false;e.wl_activated=false;
+   e.wl_configured=false;e.wl_activated=false;e.parented=false;
    for(auto&b:e.wl_bufs){
      if(b.buffer){wl_buffers.erase(b.buffer);
        wl.proxy_marshal_flags(b.buffer,0,nullptr,1,1);}
@@ -1421,7 +1422,7 @@ struct RootlessCompositor::Impl{
      kv.second.xdg_toplevel=nullptr;kv.second.xdg_surface=nullptr;
      kv.second.wl_fractional=nullptr;kv.second.wl_viewport=nullptr;
      kv.second.wl_outputs.clear();
-     kv.second.wl_surface=nullptr;kv.second.wl_configured=false;
+     kv.second.wl_surface=nullptr;kv.second.wl_configured=false;kv.second.parented=false;
      kv.second.wl_activated=false;
    }
    for(auto&kv:wins)for(auto&b:kv.second.wl_bufs){
@@ -1439,6 +1440,59 @@ struct RootlessCompositor::Impl{
    }
    wl_dpy=nullptr;wl_registry=wl_compositor=wl_shm=wl_seat=xdg_wm=nullptr;
    wl_pointer=wl_keyboard=nullptr;wl_pointer_window=wl_keyboard_window=0;
+ }
+ // Parent child surfaces to their owner so the compositor stacks
+ // them above it. Covers transient surfaces (menu/popover/dialog,
+ // style 0x20) and layer-0 sheets: an Xcode template sheet is a
+ // normal layer-0 window contained in its parent, and without
+ // parenting it fell behind the parent host window once the parent
+ // capture stopped baking the sheet in (2026-12-08). Enumeration is
+ // front-to-back, so the sheet is usually created BEFORE its
+ // parent; callers retry on every descriptor update until it sticks.
+ bool wl_parent_locked(uint64_t id,Entry& e){
+   if(e.parented||!e.xdg_toplevel)return e.parented;
+   Entry* parent=nullptr;long parent_area=0;
+   for(auto&kv:wins){
+     if(kv.first==id||!kv.second.xdg_toplevel)continue;
+     if(kv.second.desc.style_flags&0x20)continue;
+     if(kv.second.desc.pid!=e.desc.pid)continue;
+     auto&b=kv.second.desc.bounds;auto&c=e.desc.bounds;
+     if(c.x>=b.x-2&&c.y>=b.y-2&&c.x+c.width<=b.x+b.width+2&&
+        c.y+c.height<=b.y+b.height+2&&
+        (b.width>b.height?b.width:b.height)>
+          (c.width>c.height?c.width:c.height)){
+       long area=static_cast<long>(b.width)*b.height;
+       if(!parent||area<parent_area){parent=&kv.second;parent_area=area;}
+     }
+   }
+   if(!parent&&(e.desc.style_flags&0x20))
+     for(auto&kv:wins)
+       if(kv.first!=id&&kv.second.xdg_toplevel&&
+          !(kv.second.desc.style_flags&0x20)){parent=&kv.second;break;}
+   if(!parent)return false;
+   wl.proxy_marshal_flags(e.xdg_toplevel,1,nullptr,wl_wm_version,0,
+                          parent->xdg_toplevel);
+   e.parented=true;
+   return true;
+ }
+ bool x_parent_locked(uint64_t id,Entry& e){
+   if(e.parented||!dpy||!e.win)return e.parented;
+   for(auto&kv:wins){
+     if(kv.first==id||!kv.second.win)continue;
+     if(kv.second.desc.style_flags&0x20)continue;
+     if(kv.second.desc.pid!=e.desc.pid)continue;
+     auto&b=kv.second.desc.bounds;auto&c=e.desc.bounds;
+     if(c.x>=b.x-2&&c.y>=b.y-2&&c.x+c.width<=b.x+b.width+2&&
+        c.y+c.height<=b.y+b.height+2){
+       Atom transient_for=x.intern_atom(dpy,"WM_TRANSIENT_FOR",0);
+       Window owner=kv.second.win;
+       x.change_property(dpy,e.win,transient_for,transient_for,32,0,
+           reinterpret_cast<const unsigned char*>(&owner),1);
+       e.parented=true;
+       return true;
+     }
+   }
+   return false;
  }
  bool wl_create_window_locked(uint64_t id,Entry& e,int w,int h){
    e.host_placed=false;
@@ -1477,17 +1531,7 @@ struct RootlessCompositor::Impl{
      e.wl_viewport=wl.proxy_marshal_flags(wl_viewporter,1,&xdg->viewport,1,0,
                                           nullptr,e.wl_surface);
    }
-   if(e.desc.style_flags&0x20){
-     // Transient (menu/popover/dialog): parent it to the focused normal
-     // window so the compositor stacks it above its owner.
-     for(auto&kv:wins){
-       if(kv.first!=id&&kv.second.xdg_toplevel&&!(kv.second.desc.style_flags&0x20)){
-         wl.proxy_marshal_flags(e.xdg_toplevel,1,nullptr,wl_wm_version,0,
-                                kv.second.xdg_toplevel);
-         break;
-       }
-     }
-   }
+   wl_parent_locked(id,e);
    e.client_w=w;e.client_h=h;e.client_x=e.desc.bounds.x;e.client_y=e.desc.bounds.y;
    e.requested_x=e.desc.bounds.x;e.requested_y=e.desc.bounds.y;
    e.requested_w=w;e.requested_h=h;e.resize_sent=std::chrono::steady_clock::now();
@@ -2328,7 +2372,12 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
      if(!impl_->wl_create_window_locked(desc.window_id,e,w,h)){
        impl_->wins.erase(desc.window_id);return false;
      }
+     // A sheet enumerated before its parent could not be parented
+     // at creation; retry now that this window exists.
+     for(auto&kv:impl_->wins)
+       if(kv.first!=desc.window_id)impl_->wl_parent_locked(kv.first,kv.second);
    }else{
+     impl_->wl_parent_locked(desc.window_id,e);
      std::string name=title.empty()?"LSM":title;
      impl_->wl.proxy_marshal_flags(e.xdg_toplevel,2,nullptr,impl_->wl_wm_version,0,name.c_str());
      if(impl_->host_scaled(e)&&e.client_w>0&&e.client_h>0){
@@ -2412,6 +2461,9 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
            static_cast<int>(icon.size()));
      }
    }
+   impl_->x_parent_locked(desc.window_id,e);
+   for(auto&kv:impl_->wins)
+     if(kv.first!=desc.window_id)impl_->x_parent_locked(kv.first,kv.second);
    if(desc.visible&&!e.host_minimized)impl_->x.map_window(impl_->dpy,e.win);
    // A newly opened app/folder window must come to the front, not open
    // behind the window it was launched from.
@@ -2457,6 +2509,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    // Descriptor heartbeats (~2 s) and refresh_windows() must not
    // raise every window again: that restacked/duplicated windows
    // over the user's work. Raise only on a focus transition.
+   impl_->x_parent_locked(desc.window_id,e);
    if(((desc.focused&&!was_focused))&&!e.host_minimized&&impl_->x.raise_window)
      impl_->x.raise_window(impl_->dpy,e.win);
  }

@@ -46,7 +46,7 @@ const SYSTEM_APPS = [
 const SYSTEM_APP_IDS = new Set(SYSTEM_APPS.map((app) => app.id));
 
 const state = {
-  apps: [], appsStatus: null, appsQuery: "", runtime: "unknown", setup: null, busy: new Set(), running: new Set(),
+  apps: [], appsStatus: null, appsQuery: "", runtime: "unknown", setup: null, displayMode: "window", busy: new Set(), running: new Set(),
   menuFor: null, install: null, lastJobSeen: 0, justInstalled: new Set(), glow: new Map(),
 };
 
@@ -547,16 +547,39 @@ async function restartRuntime() {
   await api("/api/vm/start", { method: "POST" });
   refreshRuntime();
 }
+function renderDisplayModeButton() {
+  const desktop = state.displayMode === "desktop";
+  $("open-desktop-label").textContent = desktop ? "Window Mode" : "macOS Desktop";
+  const button = $("open-desktop");
+  button.title = desktop
+    ? "Back to Window mode (Mac apps in their own windows)"
+    : "Open the full macOS desktop";
+  button.setAttribute("aria-pressed", String(desktop));
+}
 async function openDesktop() {
   const button = $("open-desktop");
   button.disabled = true;
   try {
+    // The button toggles: in Desktop mode it returns to Window
+    // mode (Reims vGPU window hides again, rootless app windows
+    // reappear) instead of only ever opening the desktop.
+    if (state.displayMode === "desktop") {
+      const r = await api("/api/settings/display-mode", { method: "POST", body: "window\n" });
+      if (!r.ok) { toast(r.error || "Couldn't switch to Window mode.", "bad"); return; }
+      state.displayMode = "window";
+      renderDisplayModeButton();
+      toast("Window mode: Mac apps in their own windows.");
+      refreshRuntime();
+      return;
+    }
     let r = await api("/api/desktop/open", { method: "POST", body: "{}" });
     if (r.needs_restart) {
       if (!confirm("macOS is running without a desktop window. Restart it now to open the full macOS desktop? Open Mac apps will close.")) return;
       r = await api("/api/desktop/open", { method: "POST", body: JSON.stringify({ restart_if_headless: true }) });
     }
     if (!r.ok) { toast(r.error || "Couldn't open the macOS desktop.", "bad"); return; }
+    state.displayMode = "desktop";
+    renderDisplayModeButton();
     toast(r.action === "already_open" ? "The macOS desktop is already open." : "Opening the macOS desktop…");
     refreshRuntime();
   } catch {
@@ -1488,9 +1511,13 @@ $("apps-search").addEventListener("input", (e) => {
 });
 async function refreshRuntime() {
   try {
-    const [vm, setup, wins] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows")]);
+    const [vm, setup, wins, display] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows"), api("/api/settings/display-mode")]);
     state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
     state.setup = setup;
+    if (display && (display.display_mode === "window" || display.display_mode === "desktop")) {
+      state.displayMode = display.display_mode;
+      renderDisplayModeButton();
+    }
     const running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
     state.runningChanged =
       running.size !== state.running.size || [...running].some((t) => !state.running.has(t));

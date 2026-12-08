@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.26"
+#define LSM_AGENT_VERSION "0.3.27"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -1371,6 +1371,10 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
         cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
         cfg.showsCursor = NO;
         cfg.scalesToFit = YES;
+        // Child sheets/popovers are separate rootless windows;
+        // never bake them into the parent capture (double popup).
+        if ([cfg respondsToSelector:@selector(setIncludeChildWindows:)])
+            [cfg setValue:@NO forKey:@"includeChildWindows"];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block CGImageRef img = NULL;
         [SCScreenshotManager captureImageWithFilter:filter configuration:cfg
@@ -1426,11 +1430,17 @@ static void lsm_apply_capture_variants(SCStreamConfiguration *cfg, float density
             else
                 [cfg setValue:@1 forKey:@"captureResolution"];
         }
-        // Diagnostic: exclude child windows from per-window
-        // capture (fps-no-child); child surfaces are shared as
-        // their own rootless windows anyway.
-        if (lsm_trigger(@"fps-no-child") &&
-            [cfg respondsToSelector:@selector(setIncludeChildWindows:)])
+        // Child windows (sheets, popovers, dialogs) are shared as
+        // their own rootless windows, so they must not also be
+        // composited into the parent window's per-window capture:
+        // with includeChildWindows on, an Xcode template sheet
+        // appeared baked into the parent and again as its own
+        // host window, and the two copies separated whenever the
+        // host windows were placed/moved independently (user
+        // report 2026-12-08). The sheet itself is layer 0, so
+        // layer filtering cannot separate it; excluding child
+        // windows from the parent capture is the separation.
+        if ([cfg respondsToSelector:@selector(setIncludeChildWindows:)])
             [cfg setValue:@NO forKey:@"includeChildWindows"];
     }
 }
@@ -2302,6 +2312,7 @@ static void sync_visible_windows(int fd) {
         BOOL urgent = desc.focused || layerValue != 0 || isNewWindow;
         [captureQueue addObject:@{
             @"wid": @(wid),
+            @"pid": @(pid),
             @"rect": [NSValue valueWithRect:NSRectFromCGRect(rect)],
             @"urgent": @(urgent),
             @"new": @(isNewWindow),
@@ -2613,6 +2624,23 @@ static void sync_visible_windows(int fd) {
                             CGRectIntersectsRect(jr, [ov[@"rect"] rectValue])) {
                             overlapped = YES; break;
                         }
+                    // Same-app child surface (sheet/popover/menu)
+                    // in front of this window: it is shared as its
+                    // own rootless window, so cropping the parent
+                    // from the display stream would bake a second
+                    // copy into the parent (Xcode template sheet,
+                    // 2026-12-08). Capture the parent per-window
+                    // instead; CGWindowListCreateImage with
+                    // IncludingWindow returns only this window.
+                    if (!overlapped)
+                        for (NSDictionary *other in captureQueue)
+                            if ([other[@"z"] longValue] < jobZ &&
+                                [other[@"pid"] unsignedIntValue] ==
+                                    [job[@"pid"] unsignedIntValue] &&
+                                CGRectIntersectsRect(
+                                    jr, [other[@"rect"] rectValue])) {
+                                overlapped = YES; break;
+                            }
                     if (overlapped) {
                         // Unfocused overlapped windows capture at
                         // the unfocused rate; per-window capture of
