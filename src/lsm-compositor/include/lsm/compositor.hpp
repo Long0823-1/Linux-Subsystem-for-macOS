@@ -25,6 +25,9 @@ struct WindowSummary {
     std::string monitor;      // host display the window is shown on
     double host_scale = 1.0;  // that display's scale/DPI factor
     double zoom = 1.0;        // host logical/X pixels per macOS point
+    bool minimized = false;   // host and/or guest minimized (taskbar keeps icon)
+    int32_t frame_width = 0;  // retained guest frame pixels (density check)
+    int32_t frame_height = 0;
 };
 
 struct MonitorInfo {

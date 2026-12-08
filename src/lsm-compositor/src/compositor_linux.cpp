@@ -37,7 +37,7 @@ struct XClientMessageEvent{int type;unsigned long serial;int send_event;Display*
 struct XFocusChangeEvent{int type;unsigned long serial;int send_event;Display* display;Window window;int mode,detail;};
 union XEvent{int type;XAnyEvent xany;XKeyEvent xkey;XButtonEvent xbutton;XMotionEvent xmotion;XConfigureEvent xconfigure;XClientMessageEvent xclient;XFocusChangeEvent xfocus;long pad[24];};
 constexpr long KeyPressMask=1L<<0,KeyReleaseMask=1L<<1,ButtonPressMask=1L<<2,ButtonReleaseMask=1L<<3,PointerMotionMask=1L<<6,ExposureMask=1L<<15,StructureNotifyMask=1L<<17,FocusChangeMask=1L<<21;
-constexpr int KeyPress=2,KeyRelease=3,ButtonPress=4,ButtonRelease=5,MotionNotify=6,FocusIn=9,FocusOut=10,Expose=12,ConfigureNotify=22,ClientMessage=33;
+constexpr int KeyPress=2,KeyRelease=3,ButtonPress=4,ButtonRelease=5,MotionNotify=6,FocusIn=9,FocusOut=10,Expose=12,MapNotify=19,ConfigureNotify=22,ClientMessage=33;
 constexpr int ZPixmap=2;
 struct XApi{
  void* lib=nullptr;
@@ -51,6 +51,7 @@ struct XApi{
  int (*move_resize_window)(Display*,Window,int,int,unsigned,unsigned)=nullptr;
  int (*move_window)(Display*,Window,int,int)=nullptr;
  int (*raise_window)(Display*,Window)=nullptr;
+ int (*iconify_window)(Display*,Window,int)=nullptr;
  GC (*create_gc)(Display*,Window,unsigned long,void*)=nullptr; int (*free_gc)(Display*,GC)=nullptr;
  XImage* (*create_image)(Display*,Visual*,unsigned,int,int,char*,unsigned,unsigned,int,int)=nullptr;
  int (*put_image)(Display*,Window,GC,XImage*,int,int,int,int,unsigned,unsigned)=nullptr;
@@ -89,7 +90,7 @@ struct XApi{
      &&sym(destroy_image,"XDestroyImage")&&sym(flush,"XFlush")&&sym(pending,"XPending")&&sym(next_event,"XNextEvent")
      &&sym(intern_atom,"XInternAtom")&&sym(set_wm_protocols,"XSetWMProtocols")&&sym(lookup_keysym,"XLookupKeysym")
      &&sym(connection_number,"XConnectionNumber")&&sym(change_property,"XChangeProperty");
-   sym(get_window_property,"XGetWindowProperty");sym(free_mem,"XFree");sym(raise_window,"XRaiseWindow");
+   sym(get_window_property,"XGetWindowProperty");sym(free_mem,"XFree");sym(raise_window,"XRaiseWindow");sym(iconify_window,"XIconifyWindow");
    sym(get_default,"XGetDefault");  // optional: Xft.dpi scale detection
    sym(send_event,"XSendEvent");
    sym(match_visual_info,"XMatchVisualInfo");sym(create_window,"XCreateWindow");
@@ -447,6 +448,7 @@ struct RootlessCompositor::Impl{
    double host_scale=0,zoom=1;
    bool wl_configured=false,wl_activated=false,frac_received=false;
    bool wl_maximized=false,wl_fullscreen=false,host_sized=false;
+   bool host_minimized=false,guest_minimized=false;
    std::string monitor;
    std::string identity; // guest bundle ID
    std::string app_id;   // lsm-<bundle> matching the desktop entry
@@ -1039,7 +1041,11 @@ struct RootlessCompositor::Impl{
  bool send_traffic_light(Entry& e,uint64_t id,int lx,int ly){
    if(!use_wayland()){lx-=host_offset_x(e);ly-=host_offset_y(e);}
    uint32_t action=traffic_light_action(e,lx,ly,entry_zoom_x(e),entry_zoom_y(e));
-   if(!action||!cb.on_window_action)return false;
+   if(!action)return false;
+   if(action==static_cast<uint32_t>(proto::WindowActionKind::Minimize)){
+     minimize_host_locked(e);return true;
+   }
+   if(!cb.on_window_action)return false;
    proto::WindowActionEvent ae{};ae.window_id=id;ae.action=action;
    cb.on_window_action(ae);
    // Green button: guest zoom alone cannot fill a host monitor whose
@@ -1241,6 +1247,7 @@ struct RootlessCompositor::Impl{
      e.host_sized=false; // back to normal: guest size drives again
    e.wl_maximized=maximized;e.wl_fullscreen=fullscreen;
    if(maximized||fullscreen)e.host_sized=true;
+   if(activated)self->note_host_restored_locked(e,it->second);
    if(activated&&!e.wl_activated&&self->cb.on_window_action&&
       !(e.desc.style_flags&0x20)){
      proto::WindowActionEvent ae{};ae.window_id=it->second;
@@ -1395,6 +1402,7 @@ struct RootlessCompositor::Impl{
    return true;
  }
  void wl_present_locked(Entry& e){
+   if(e.host_minimized)return; // taskbar keeps icon; present on restore
    if(!wl_dpy||!e.wl_surface||!e.wl_configured||e.pixels.empty()||!e.pw||!e.ph)return;
    size_t size=static_cast<size_t>(e.stride)*e.ph;
    // Pick a free reusable buffer (double buffering); if both are still
@@ -1553,6 +1561,46 @@ struct RootlessCompositor::Impl{
                             0,0,static_cast<int32_t>(e.pw),static_cast<int32_t>(e.ph));
    wl.proxy_marshal_flags(e.wl_surface,6,nullptr,wl_compositor_version,0);
    wl.display_flush(wl_dpy);
+ }
+
+ // Minimize the HOST window only: the guest window stays on screen
+ // in macOS, so its stream/descriptor survive and the Linux taskbar
+ // keeps the app icon; clicking it restores the host window (and
+ // un-minimizes the guest when the minimize came from macOS).
+ // Sending Minimize to the guest instead made the window vanish
+ // from the guest enumeration, the host destroyed the rootless
+ // window, and the taskbar icon disappeared with it.
+ void minimize_host_locked(Entry& e){
+   e.host_minimized=true;
+   if(use_wayland()){
+     if(e.xdg_toplevel){
+       wl.proxy_marshal_flags(e.xdg_toplevel,13,nullptr,wl_wm_version,0);
+       wl.display_flush(wl_dpy);
+     }
+   }else if(dpy&&e.win){
+     if(x.iconify_window)x.iconify_window(dpy,e.win,screen);
+     else if(x.send_event){
+       Atom state=x.intern_atom(dpy,"_NET_WM_STATE",0);
+       Atom hidden=x.intern_atom(dpy,"_NET_WM_STATE_HIDDEN",0);
+       XEvent ev{};ev.type=33;ev.xclient.window=e.win;
+       ev.xclient.message_type=state;ev.xclient.format=32;
+       ev.xclient.data.l[0]=1;ev.xclient.data.l[1]=static_cast<long>(hidden);
+       ev.xclient.data.l[2]=0;ev.xclient.data.l[3]=1;
+       x.send_event(dpy,x.root_window(dpy,screen),0,(1L<<19)|(1L<<20),&ev);
+     }
+     x.flush(dpy);
+   }
+ }
+ void note_host_restored_locked(Entry& e,uint64_t id){
+   if(!e.host_minimized)return;
+   e.host_minimized=false;
+   if(e.guest_minimized&&cb.on_window_action){
+     proto::WindowActionEvent ae{};ae.window_id=id;
+     ae.action=static_cast<uint32_t>(proto::WindowActionKind::Restore);
+     cb.on_window_action(ae);
+   }
+   if(use_wayland())wl_present_locked(e);
+   else if(dpy&&e.win)draw_locked(e);
  }
 
 
@@ -1867,7 +1915,10 @@ struct RootlessCompositor::Impl{
          else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);if(ev.type==ButtonPress)be.clicks=click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y);}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
        } else if(ev.type==ClientMessage&&static_cast<Atom>(ev.xclient.data.l[0])==wm_delete&&cb.on_window_action){
          proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Close);cb.on_window_action(ae);
+       } else if(ev.type==MapNotify){
+         auto wi=wins.find(id);if(wi!=wins.end())note_host_restored_locked(wi->second,id);
        } else if(ev.type==FocusIn){
+         {auto wi=wins.find(id);if(wi!=wins.end())note_host_restored_locked(wi->second,id);}
          auto wi=wins.find(id);
          if(wi!=wins.end()&&wi->second.xic&&x.set_ic_focus)x.set_ic_focus(wi->second.xic);
          auto fwi=wins.find(id);
@@ -2129,6 +2180,15 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
     ((w==e.requested_w&&h==e.requested_h)||impl_->host_scaled(e)))
    return true;
  e.desc=desc;e.title=title;
+ if(!desc.visible&&!(desc.style_flags&0x20)){
+   // Guest-minimized (Cmd+M / Dock): keep the host window and its
+   // taskbar icon, minimized; do not destroy or unmap it.
+   e.guest_minimized=true;
+   if(impl_->windows_visible.load()&&(e.win||e.xdg_toplevel))
+     impl_->minimize_host_locked(e);
+ }else if(desc.visible){
+   e.guest_minimized=false;
+ }
  if(size_changed&&!is_new){
    // Geometry and frame must apply atomically: drop the old frame so
    // neither backend stretches it into the new size. The next guest
@@ -2231,7 +2291,7 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
            static_cast<int>(icon.size()));
      }
    }
-   if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
+   if(desc.visible&&!e.host_minimized)impl_->x.map_window(impl_->dpy,e.win);
    // A newly opened app/folder window must come to the front, not open
    // behind the window it was launched from.
    if((desc.focused||(desc.style_flags&0x20))&&impl_->x.raise_window)
@@ -2258,7 +2318,9 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
                       std::chrono::steady_clock::now()-e.move_sent<std::chrono::seconds(3));
    int target_x=move_pending?e.client_x:host_x;
    int target_y=move_pending?e.client_y:host_y;
-   if(!resize_pending){
+   if(e.host_minimized){
+     // Descriptor heartbeats must not un-iconify a minimized window.
+   }else if(!resize_pending){
      impl_->x.move_resize_window(impl_->dpy,e.win,target_x,target_y,static_cast<unsigned>(w),static_cast<unsigned>(h));
      e.client_w=w;e.client_h=h;e.requested_w=w;e.requested_h=h;
      e.resize_sent=std::chrono::steady_clock::now();
@@ -2269,11 +2331,11 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
    }
    if(!move_pending){e.requested_x=target_x;e.requested_y=target_y;
      e.move_sent=std::chrono::steady_clock::now();}
-   if(desc.visible)impl_->x.map_window(impl_->dpy,e.win);
+   if(desc.visible&&!e.host_minimized)impl_->x.map_window(impl_->dpy,e.win);
    // Descriptor heartbeats (~2 s) and refresh_windows() must not
    // raise every window again: that restacked/duplicated windows
    // over the user's work. Raise only on a focus transition.
-   if(((desc.focused&&!was_focused))&&impl_->x.raise_window)
+   if(((desc.focused&&!was_focused))&&!e.host_minimized&&impl_->x.raise_window)
      impl_->x.raise_window(impl_->dpy,e.win);
  }
  {
@@ -2434,7 +2496,7 @@ bool RootlessCompositor::present_bgra_frame(uint64_t id,uint32_t w,uint32_t h,ui
  // guest_density to 0.055 and with it the capture-density request.
  if(e.desc.bounds.width>=200&&!(e.desc.style_flags&0x20))
    impl_->guest_density_v=static_cast<double>(w)/e.desc.bounds.width;
- if(!defer_present&&impl_->windows_visible.load()){
+ if(!defer_present&&impl_->windows_visible.load()&&!e.host_minimized){
    if(impl_->use_wayland())impl_->wl_present_locked(e);
    else impl_->draw_locked(e,e.last_dirty_y,e.last_dirty_h);
  }
@@ -2502,6 +2564,8 @@ std::vector<WindowSummary> RootlessCompositor::list_windows() const {
    w.visible=e.desc.visible!=0&&impl_->windows_visible.load();w.focused=e.desc.focused!=0;
    w.frames_presented=e.frames;w.monitor=e.monitor;
    w.host_scale=impl_->entry_host_scale(e);w.zoom=impl_->entry_zoom_x(e);
+   w.minimized=e.host_minimized||e.guest_minimized;
+   w.frame_width=static_cast<int32_t>(e.pw);w.frame_height=static_cast<int32_t>(e.ph);
    out.push_back(w);}
  return out;
 }

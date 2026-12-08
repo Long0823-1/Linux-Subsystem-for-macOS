@@ -1305,4 +1305,103 @@ bool opencore_set_picker_qcow2(const std::string& qcow2_path, bool show,
       });
 }
 
+bool opencore_picker_is_temporary(bool show, int timeout) {
+  return show && timeout == 0;
+}
+
+std::string opencore_picker_state_path(const std::string& root,
+                                       const std::string& vm) {
+  return (fs::path(root) / "runtime" / "config" / "picker" / (vm + ".conf"))
+      .string();
+}
+
+bool opencore_picker_state_save(const std::string& state_path, bool show,
+                                int timeout, std::string& error) {
+  std::error_code ec;
+  fs::create_directories(fs::path(state_path).parent_path(), ec);
+  std::string staged = state_path + ".tmp";
+  {
+    std::ofstream f(staged, std::ios::trunc);
+    if (!f) { error = "could not write picker state " + staged; return false; }
+    f << "show=" << (show ? "true" : "false") << "\n"
+      << "timeout=" << timeout << "\n";
+    f.flush();
+    if (!f) { error = "could not write picker state " + staged; return false; }
+  }
+  fs::rename(staged, state_path, ec);
+  if (ec) {
+    error = "could not save picker state " + state_path + ": " + ec.message();
+    return false;
+  }
+  return true;
+}
+
+bool opencore_picker_state_load(const std::string& state_path, bool& show,
+                                int& timeout) {
+  std::ifstream f(state_path);
+  if (!f) return false;
+  bool have_show = false, have_timeout = false;
+  std::string line;
+  while (std::getline(f, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == "show=true") { show = true; have_show = true; }
+    else if (line == "show=false") { show = false; have_show = true; }
+    else if (line.rfind("timeout=", 0) == 0) {
+      try {
+        size_t used = 0;
+        int v = std::stoi(line.substr(8), &used);
+        if (used == line.size() - 8 && v >= 0 && v <= 3600) {
+          timeout = v; have_timeout = true;
+        }
+      } catch (...) {}
+    }
+  }
+  return have_show && have_timeout;
+}
+
+void opencore_picker_state_clear(const std::string& state_path) {
+  std::error_code ec;
+  fs::remove(state_path, ec);
+}
+
+bool opencore_ensure_autoboot(const std::string& root, const std::string& vm,
+                              std::string& detail, std::string& error) {
+  detail.clear();
+  fs::path oc = fs::path(root) / "runtime" / "reims-ctl" / "vms" / vm /
+                "opencore.qcow2";
+  std::error_code ec;
+  if (!fs::is_regular_file(oc, ec)) return true;
+  bool show = false;
+  int timeout = 5;
+  if (!opencore_read_picker_qcow2(oc.string(), show, timeout, error))
+    return false;
+  std::string state = opencore_picker_state_path(root, vm);
+  if (!opencore_picker_is_temporary(show, timeout)) {
+    // Already auto-boots; a leftover state file is stale.
+    opencore_picker_state_clear(state);
+    return true;
+  }
+  bool target_show = false;
+  int target_timeout = 5;
+  bool saved_show = false;
+  int saved_timeout = 5;
+  if (opencore_picker_state_load(state, saved_show, saved_timeout) &&
+      !opencore_picker_is_temporary(saved_show, saved_timeout)) {
+    target_show = saved_show;
+    target_timeout = saved_timeout;
+  }
+  std::string backup;
+  if (!opencore_set_picker_qcow2(oc.string(), target_show, target_timeout,
+                                 backup, error))
+    return false;
+  opencore_picker_state_clear(state);
+  detail = "OpenCore picker was left at ShowPicker=true Timeout=0 "
+           "(offline-repair temporary value, no auto-boot); restored "
+           "ShowPicker=" +
+           std::string(target_show ? "true" : "false") +
+           " Timeout=" + std::to_string(target_timeout) +
+           " so macOS auto-boots";
+  return true;
+}
+
 }  // namespace lsm::runtime

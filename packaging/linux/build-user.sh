@@ -118,6 +118,7 @@ if [ -f "$PREFIX/share/lsm/manager/lsm.png" ] && [ ! -f "$HOME/.local/share/icon
   cp "$PREFIX/share/lsm/manager/lsm.png" "$HOME/.local/share/icons/hicolor/256x256/apps/lsm.png"
 fi
 lsm_preserve_finish
+lsm_enforce_no_login_autostart
 
 # An already-running lsmd keeps old code in memory after an update (this
 # once made a re-import miss the runtime-asset fix). Restart a daemon

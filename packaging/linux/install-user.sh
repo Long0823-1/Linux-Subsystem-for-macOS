@@ -22,6 +22,7 @@ if [ -x "$PREFIX/bin/lsm" ]; then
   "$PREFIX/bin/lsm" desktop-shortcut || echo "WARNING: desktop shortcut could not be created." >&2
 fi
 lsm_preserve_finish
+lsm_enforce_no_login_autostart
 echo "Linux Subsystem for macOS installed to $PREFIX"
 echo "Start: $PREFIX/bin/LsmManager"
-echo "Optional daemon autostart: systemctl --user enable --now lsmd.service"
+echo "LSM does not start at Linux login; start it manually from the Manager."

@@ -89,6 +89,22 @@ std::string find_reims_ctl(const std::string& root){
  return "reims-ctl";
 }
 int run_reims(const std::string& root,const std::vector<std::string>& args,std::string* out=nullptr){
+ // Same normal-start auto-boot guard as the daemon: never leave a
+ // plain start sitting at a repair-temporary OpenCore picker
+ // (ShowPicker=true, Timeout=0).
+ if(!args.empty()&&args[0]=="start"){
+   std::string vm;
+   for(auto&a:args)if(!a.empty()&&a[0]!='-')vm=a;
+   if(!vm.empty()&&vm!="start"){
+     std::string detail,perr;
+     if(lsm::runtime::opencore_ensure_autoboot(root,vm,detail,perr)){
+       if(!detail.empty())std::cerr<<detail<<"\n";
+     }else{
+       std::cerr<<"OpenCore picker auto-boot check failed for "<<vm<<": "
+                <<perr<<" (starting anyway)\n";
+     }
+   }
+ }
  std::vector<std::string> argv={find_reims_ctl(root)};
  argv.insert(argv.end(),args.begin(),args.end());
  std::string captured;
@@ -437,6 +453,21 @@ int main(int argc,char** argv){
      if(::access(deps.c_str(),F_OK)==0){
        const char*old=std::getenv("LD_LIBRARY_PATH");
        ::setenv("LD_LIBRARY_PATH",(deps+(old&&*old?":"+std::string(old):"")).c_str(),1);}}
+   // A plain `lsm reims start <vm>` is a normal start too: apply the
+   // auto-boot guard so it cannot sit at a repair-temporary picker.
+   if(argc>=3&&std::string(argv[2])=="start"){
+     std::string vm;
+     for(int i=3;i<argc;++i)if(argv[i][0]!='-')vm=argv[i];
+     if(!vm.empty()){
+       std::string detail,perr;
+       if(lsm::runtime::opencore_ensure_autoboot(root,vm,detail,perr)){
+         if(!detail.empty())std::cerr<<detail<<"\n";
+       }else{
+         std::cerr<<"OpenCore picker auto-boot check failed for "<<vm
+                  <<": "<<perr<<" (starting anyway)\n";
+       }
+     }
+   }
    std::vector<std::string> a={ctl};
    if(argc<3)a.push_back("doctor");
    for(int i=2;i<argc;++i)a.emplace_back(argv[i]);

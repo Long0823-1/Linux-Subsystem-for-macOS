@@ -129,4 +129,28 @@ bool opencore_set_picker_qcow2(const std::string& qcow2_path, bool show,
                                std::string& error,
                                bool allow_running_replace = false);
 
+// The repair-temporary picker value is ShowPicker=true + Timeout=0:
+// the picker waits forever and macOS never auto-boots. Before setting
+// it, offline repair persists the original values in a state file so
+// an interrupted repair (daemon restart, host reboot) can still
+// restore them; without this, a later repair saw true/0 already in
+// place, treated it as the user's original setting, and never
+// restored it (Tahoe, 2026-12-08: normal starts stuck at the picker).
+bool opencore_picker_is_temporary(bool show, int timeout);
+std::string opencore_picker_state_path(const std::string& root,
+                                       const std::string& vm);
+bool opencore_picker_state_save(const std::string& state_path, bool show,
+                                int timeout, std::string& error);
+// False when absent or invalid (caller falls back to false/5).
+bool opencore_picker_state_load(const std::string& state_path, bool& show,
+                                int& timeout);
+void opencore_picker_state_clear(const std::string& state_path);
+// Normal-start guard: if the VM's OpenCore picker is left at the
+// repair-temporary true/0, restore the persisted original (or the
+// auto-boot default ShowPicker=false/Timeout=5) and clear the state
+// file. No-op when the picker already auto-boots. Must not run while
+// offline repair is in progress (it needs the picker shown).
+bool opencore_ensure_autoboot(const std::string& root, const std::string& vm,
+                              std::string& detail, std::string& error);
+
 }  // namespace lsm::runtime

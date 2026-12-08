@@ -274,6 +274,26 @@ int main(){
          std::istreambuf_iterator<char>());
     CHECK(xml.find("<key>ShowPicker</key>")!=std::string::npos);
     CHECK(xml.find("iMac20,1")!=std::string::npos);}
+   // Repair-temporary picker state: true/0 never auto-boots, the
+   // persisted original survives an interrupted repair, and the
+   // normal-start guard is a no-op without an OpenCore image.
+   {CHECK(opencore_picker_is_temporary(true,0));
+    CHECK(!opencore_picker_is_temporary(false,5));
+    CHECK(!opencore_picker_is_temporary(true,5));
+    std::string state=opencore_picker_state_path(root.string(),"Tahoe");
+    bool s=true;int t=0;
+    CHECK(!opencore_picker_state_load(state,s,t));
+    CHECK(opencore_picker_state_save(state,false,5,e));
+    CHECK(opencore_picker_state_load(state,s,t));
+    CHECK(!s&&t==5);
+    CHECK(opencore_picker_state_save(state,true,10,e));
+    CHECK(opencore_picker_state_load(state,s,t));
+    CHECK(s&&t==10);
+    opencore_picker_state_clear(state);
+    CHECK(!opencore_picker_state_load(state,s,t));
+    std::string detail;
+    CHECK(opencore_ensure_autoboot(root.string(),"NoSuchVm",detail,e));
+    CHECK(detail.empty());}
    // OpenCore picker centroid (shared by Recovery entry selection and
    // the post-repair restart wait): leftmost macOS selection sits at
    // cx<0.46, Recovery one step right at cx>=0.46; a lit desktop and

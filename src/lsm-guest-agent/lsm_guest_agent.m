@@ -31,7 +31,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.13"
+#define LSM_AGENT_VERSION "0.3.15"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -111,6 +111,10 @@ static NSMutableDictionary<NSNumber *, NSNumber *> *g_window_pids = nil;
 static NSMutableDictionary<NSNumber *, NSValue *> *g_zoom_restore_bounds = nil;
 static NSMutableSet<NSNumber *> *g_known_windows = nil;
 static NSMutableDictionary<NSNumber *, NSString *> *g_desc_cache = nil;
+static NSMutableDictionary<NSNumber *, NSString *> *g_window_titles = nil;
+static NSMutableSet<NSNumber *> *g_minimized_windows = nil;
+static NSMutableDictionary<NSNumber *, NSValue *> *g_normal_bounds = nil;
+static NSMutableDictionary<NSNumber *, NSValue *> *g_last_rect = nil;
 // Host-requested capture density (frame pixels per macOS point), set from
 // the host monitor scale. 1 = nominal capture; >1 uses ScreenCaptureKit
 // scaled capture (public API, existing Screen Recording grant) instead
@@ -787,6 +791,88 @@ static BOOL ax_set_window_geometry(uint64_t wid, NSRect r, CGPoint pos, CGSize s
     return done;
 }
 
+// A window minimized in macOS (Cmd+M, Dock, guest yellow button)
+// vanishes from the on-screen CG list exactly like a closed one.
+// AX still lists it with AXMinimized; match by title (stored title
+// payload is "title\nbundle") or by size so the host can keep the
+// rootless window + taskbar icon instead of destroying it.
+static AXUIElementRef ax_find_minimized_window(uint64_t wid) {
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    if (!pidNum) return NULL;
+    NSString *stored = g_window_titles[@(wid)] ?: @"";
+    NSString *wantTitle = [stored componentsSeparatedByString:@"\n"].firstObject ?: @"";
+    NSRect r = g_window_bounds[@(wid)].rectValue;
+    AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
+    if (!app) return NULL;
+    AXUIElementRef found = NULL;
+    CFTypeRef winsRef = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        for (id wObj in (__bridge NSArray *)winsRef) {
+            AXUIElementRef win = (__bridge AXUIElementRef)wObj;
+            CFTypeRef minRef = NULL;
+            BOOL minimized = NO;
+            if (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef) {
+                minimized = CFBooleanGetValue((CFBooleanRef)minRef);
+                CFRelease(minRef);
+            }
+            if (!minimized) continue;
+            CFTypeRef titleRef = NULL;
+            NSString *title = @"";
+            if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef) {
+                title = (__bridge NSString *)titleRef;
+            }
+            BOOL titleMatch = wantTitle.length > 0 && [title isEqualToString:wantTitle];
+            BOOL sizeMatch = NO;
+            CFTypeRef sizeRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess && sizeRef) {
+                CGSize sz = CGSizeZero;
+                if (AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz))
+                    sizeMatch = fabs(sz.width - r.size.width) <= 2 &&
+                                fabs(sz.height - r.size.height) <= 2;
+                CFRelease(sizeRef);
+            }
+            if (titleRef) CFRelease(titleRef);
+            if (titleMatch || (wantTitle.length == 0 && sizeMatch)) {
+                found = (AXUIElementRef)CFRetain(win);
+                break;
+            }
+        }
+        CFRelease(winsRef);
+    }
+    CFRelease(app);
+    return found;
+}
+static BOOL ax_unminimize_window(uint64_t wid) {
+    AXUIElementRef win = ax_find_minimized_window(wid);
+    if (!win) return NO;
+    BOOL ok = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute,
+                                           kCFBooleanFalse) == kAXErrorSuccess;
+    // The minimized window's CG bounds are its Dock thumbnail rect;
+    // without this the restored window reappears at the Dock
+    // position, mostly off the guest display (measured 2026-12-08).
+    // Set geometry on the same AX element: matching by current
+    // bounds fails while the restore animation is running.
+    NSValue *normal = g_normal_bounds[@(wid)];
+    if (ok && normal) {
+        usleep(600000);
+        NSRect t = normal.rectValue;
+        AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &t.origin);
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal);
+        CFRelease(posVal);
+        AXValueRef sizeVal = AXValueCreate(kAXValueCGSizeType, &t.size);
+        AXUIElementSetAttributeValue(win, kAXSizeAttribute, sizeVal);
+        CFRelease(sizeVal);
+    }
+    CFRelease(win);
+    NSNumber *pidNum = g_window_pids[@(wid)];
+    if (pidNum) {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
+        [app activateWithOptions:NSApplicationActivateAllWindows];
+    }
+    return ok;
+}
+
 static void inject_window_action(const LsmWindowActionEvent *ev) {
     NSValue *value = g_window_bounds[@(ev->window_id)];
     NSLog(@"[lsm-guest-agent] window action %u wid=%llu arg=%d,%d known=%d",
@@ -809,6 +895,9 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
             post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
         }
+    } else if (ev->action == 6 && ax_unminimize_window(ev->window_id)) {
+        // Host taskbar click restored a guest-minimized window.
+        NSLog(@"[lsm-guest-agent] unminimized wid=%llu", ev->window_id);
     } else if (ev->action == 5 || ev->action == 6) { // maximize/restore
         // Pressing the AX zoom button enters macOS full-screen Space
         // (measured Tahoe 2026-12-08: window moved off-screen to a
@@ -1556,6 +1645,21 @@ static void sync_visible_windows(int fd) {
         if (!g_window_pids) g_window_pids = [NSMutableDictionary dictionary];
         g_window_bounds[@(wid)] = [NSValue valueWithRect:NSRectFromCGRect(rect)];
         g_window_pids[@(wid)] = @(pid);
+        if (layerValue == 0 && rect.size.width >= 200 && rect.size.height >= 100) {
+            // Only a stable rect is the normal bounds: minimize/
+            // restore animation frames shrink/grow every tick and
+            // must not overwrite the pre-minimize geometry.
+            if (!g_last_rect) g_last_rect = [NSMutableDictionary dictionary];
+            NSRect last = g_last_rect[@(wid)].rectValue;
+            if (fabs(last.origin.x - rect.origin.x) <= 2 &&
+                fabs(last.origin.y - rect.origin.y) <= 2 &&
+                fabs(last.size.width - rect.size.width) <= 2 &&
+                fabs(last.size.height - rect.size.height) <= 2) {
+                if (!g_normal_bounds) g_normal_bounds = [NSMutableDictionary dictionary];
+                g_normal_bounds[@(wid)] = [NSValue valueWithRect:NSRectFromCGRect(rect)];
+            }
+            g_last_rect[@(wid)] = [NSValue valueWithRect:NSRectFromCGRect(rect)];
+        }
         [current addObject:@(wid)];
 
         // Bundle ID rides after a newline in the title payload so the
@@ -1574,6 +1678,13 @@ static void sync_visible_windows(int fd) {
             [bundleId containsString:@"usernotificationcenter"]) continue;
         NSString *titleWithBundle = bundleId.length
             ? [NSString stringWithFormat:@"%@\n%@", name, bundleId] : name;
+        if (!g_window_titles) g_window_titles = [NSMutableDictionary dictionary];
+        g_window_titles[@(wid)] = titleWithBundle;
+        if (g_minimized_windows && [g_minimized_windows containsObject:@(wid)]) {
+            [g_minimized_windows removeObject:@(wid)];
+            [g_desc_cache removeObjectForKey:@(wid)]; // re-announce visible
+            NSLog(@"[lsm-guest-agent] window unminimized wid=%llu", wid);
+        }
         const char *titleUtf8 = titleWithBundle.UTF8String ?: "";
         uint16_t titleLen = (uint16_t)strnlen(titleUtf8, 512);
 
@@ -2077,6 +2188,53 @@ static void sync_visible_windows(int fd) {
     for (NSNumber *known in [g_known_windows copy]) {
         if (![current containsObject:known]) {
             uint64_t wid = known.unsignedLongLongValue;
+            if (!g_minimized_windows) g_minimized_windows = [NSMutableSet set];
+            if (![g_minimized_windows containsObject:known]) {
+                AXUIElementRef minWin = ax_find_minimized_window(wid);
+                if (minWin) {
+                    CFRelease(minWin);
+                    [g_minimized_windows addObject:known];
+                    [current addObject:known]; // stays known, not destroyed
+                    [g_desc_cache removeObjectForKey:known];
+                    [g_prev_frames removeObjectForKey:known];
+                    [g_prev_dims removeObjectForKey:known];
+#if LSM_HAVE_SCK
+                    stop_window_stream(known);
+#endif
+                    NSRect r = (g_normal_bounds[known] ?: g_window_bounds[known]).rectValue;
+                    NSString *t = g_window_titles[known] ?: @"";
+                    const char *tUtf8 = t.UTF8String ?: "";
+                    uint16_t tLen = (uint16_t)strnlen(tUtf8, 512);
+                    LsmWindowDescriptor desc = {0};
+                    desc.window_id = wid;
+                    desc.pid = (uint32_t)g_window_pids[known].intValue;
+                    desc.style_flags = 0x7;
+                    desc.x = (int32_t)r.origin.x; desc.y = (int32_t)r.origin.y;
+                    desc.width = (int32_t)r.size.width;
+                    desc.height = (int32_t)r.size.height;
+                    desc.scale_factor = g_capture_density;
+                    desc.visible = 0; // guest-minimized: host keeps taskbar icon
+                    desc.title_len = tLen;
+                    NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + tLen];
+                    [buf appendBytes:&desc length:sizeof(desc)];
+                    if (tLen > 0) [buf appendBytes:tUtf8 length:tLen];
+                    send_frame(fd, 2 /* Window */, 0x0102 /* WindowUpdated */,
+                               buf.bytes, (uint32_t)buf.length);
+                    NSLog(@"[lsm-guest-agent] window minimized wid=%llu", wid);
+                    continue;
+                }
+            } else {
+                // Still minimized? App may have quit while minimized;
+                // re-check AX (throttled by the enumeration cadence).
+                AXUIElementRef minWin = ax_find_minimized_window(wid);
+                if (minWin) {
+                    CFRelease(minWin);
+                    [current addObject:known];
+                    continue;
+                }
+            }
+            [g_minimized_windows removeObject:known];
+            [g_window_titles removeObjectForKey:known];
             send_frame(fd, 2 /* Window */, 0x0101 /* WindowDestroyed */,
                        &wid, sizeof(wid));
             [g_window_bounds removeObjectForKey:known];

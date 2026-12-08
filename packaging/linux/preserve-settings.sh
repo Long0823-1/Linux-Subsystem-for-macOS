@@ -270,3 +270,28 @@ lsm_install_preserving_user_file() {
     sed "s|^$_key=.*|$_key=$_value|" "$_src" > "$_dest"
   fi
 }
+
+# Linux login must not auto-start LSM unless the user explicitly
+# turned auto-start on in the Manager (auto_start=on in the runtime
+# linux-settings.txt). Install/reinstall never enables the systemd
+# user service and removes LSM autostart desktop entries, so an
+# update cannot revive login autostart. Manual start (Manager/CLI)
+# and the Manager opt-in toggle keep working.
+lsm_enforce_no_login_autostart() {
+  _root=$(lsm_settings_resolve_root 2>/dev/null || true)
+  if [ -n "$_root" ] && [ -f "$_root/runtime/config/linux-settings.txt" ] && \
+     grep -q '^auto_start=on$' "$_root/runtime/config/linux-settings.txt"; then
+    return 0 # explicit user opt-in: leave service state alone
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable lsmd.service >/dev/null 2>&1 || true
+  fi
+  _autostart="$(lsm_settings_config_home)/autostart"
+  for _entry in lsm.desktop LsmManager.desktop lsmd.desktop \
+      linux-subsystem-for-macos.desktop; do
+    if [ -f "$_autostart/$_entry" ] && \
+       grep -qiE 'lsm|Linux Subsystem for macOS' "$_autostart/$_entry"; then
+      rm -f "$_autostart/$_entry"
+    fi
+  done
+}

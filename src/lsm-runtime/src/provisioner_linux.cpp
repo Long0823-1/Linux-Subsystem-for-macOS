@@ -330,6 +330,25 @@ bool Provisioner::ensure_runtime(std::string& err) const {
  return ok;
 }
 int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* out) const {
+ // Normal-start auto-boot guard: a picker left at the offline-repair
+ // temporary value (ShowPicker=true, Timeout=0) waits forever, so a
+ // plain start would sit at the OpenCore picker instead of booting
+ // macOS (Tahoe, 2026-12-08). Restore it before starting. Skipped
+ // while setup/repair is running: those flows show the picker on
+ // purpose for the Recovery entry and restore it themselves.
+ if(!running_.load()&&!args.empty()&&args[0]=="start"){
+   std::string vm;
+   for(auto&a:args)if(!a.empty()&&a[0]!='-')vm=a;
+   if(!vm.empty()&&vm!="start"){
+     std::string detail,perr;
+     if(opencore_ensure_autoboot(root_,vm,detail,perr)){
+       if(!detail.empty())log(detail);
+     }else{
+       log("OpenCore picker auto-boot check failed for "+vm+": "+perr+
+           " (starting anyway; the picker may need a manual Return)");
+     }
+   }
+ }
  // Runtime assets may be linked in after lsmd started (storage switch or
  // VM import from another LSM root); rediscover instead of failing with
  // an empty reason until the daemon is restarted.
@@ -1106,6 +1125,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     if(opencore_set_picker_qcow2(oc,picker_orig_show,picker_orig_timeout,
                                  backup,perr)){
       picker_changed=false;
+      opencore_picker_state_clear(opencore_picker_state_path(root_,vm_));
       log("OpenCore picker restored (ShowPicker="+
           std::string(picker_orig_show?"true":"false")+" Timeout="+
           std::to_string(picker_orig_timeout)+")");
@@ -1258,14 +1278,48 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     // repeatedly missed and the normal desktop booted instead
     // (measured Tahoe 2026-12-07); Timeout=0 also guarantees the VM
     // cannot auto-boot past the picker while selection is verified.
-    // Original values are restored on every exit path. Best effort:
-    // a picker edit failure still tries the plain hotkey path.
+    // Original values are persisted before the edit and restored on
+    // every exit path, so an interrupted repair cannot strand the
+    // picker at true/0. Best effort: a picker edit failure still
+    // tries the plain hotkey path.
     std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
     std::string perr;
     if(fs::exists(oc)&&
        opencore_read_picker_qcow2(oc,picker_orig_show,
                                   picker_orig_timeout,perr)){
-      if(!(picker_orig_show&&picker_orig_timeout==0)){
+      std::string state=opencore_picker_state_path(root_,vm_);
+      if(opencore_picker_is_temporary(picker_orig_show,
+                                       picker_orig_timeout)){
+        // Leftover temporary value from an interrupted repair. It is
+        // NOT the user's original setting: restore the persisted
+        // original when known, else the auto-boot default, when this
+        // repair finishes. Treating true/0 as the original is what
+        // left normal starts stuck at the picker (Tahoe 2026-12-08).
+        bool saved_show=false;int saved_timeout=5;
+        if(opencore_picker_state_load(state,saved_show,saved_timeout)&&
+           !opencore_picker_is_temporary(saved_show,saved_timeout)){
+          picker_orig_show=saved_show;
+          picker_orig_timeout=saved_timeout;
+        }else{
+          picker_orig_show=false;
+          picker_orig_timeout=5;
+        }
+        picker_changed=true;
+        std::string serr;
+        if(!opencore_picker_state_save(state,picker_orig_show,
+                                       picker_orig_timeout,serr))
+          log("OpenCore picker state save failed: "+serr);
+        log("OpenCore picker already at repair-temporary "
+            "ShowPicker=true Timeout=0 (interrupted repair?); will "
+            "restore ShowPicker="+
+            std::string(picker_orig_show?"true":"false")+" Timeout="+
+            std::to_string(picker_orig_timeout)+" after this repair");
+      }else{
+        std::string serr;
+        if(!opencore_picker_state_save(state,picker_orig_show,
+                                       picker_orig_timeout,serr))
+          log("OpenCore picker state save failed: "+serr+
+              " (restore still runs on every exit path)");
         std::string backup;
         if(opencore_set_picker_qcow2(oc,true,0,backup,perr)){
           picker_changed=true;
@@ -1274,6 +1328,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
               std::string(picker_orig_show?"true":"false")+" Timeout="+
               std::to_string(picker_orig_timeout));
         }else{
+          opencore_picker_state_clear(state);
           log("OpenCore picker edit failed, hotkey-only Recovery "
               "entry: "+perr);
         }
