@@ -464,7 +464,10 @@ struct RootlessCompositor::Impl{
      // Rows changed since this buffer was last presented; only the
      // union needs copying on reuse instead of the whole frame.
      uint32_t pend_y=0,pend_h=0;bool pend_valid=false;};
-   WlBuf wl_bufs[2]; int wl_buf_next=0;
+   // Three buffers, not two: KWin holds one for scanout and one
+   // pending commit, so with two the third frame in a burst was
+   // dropped at present (retained frame advanced, screen did not).
+   WlBuf wl_bufs[3]; int wl_buf_next=0;
    uint32_t last_dirty_y=0,last_dirty_h=0;
    int drawn_w=0,drawn_h=0; // X11 client size at last full draw
    std::vector<uint8_t> x_scale_buf; // reused X11 scaled-draw buffer
@@ -1498,7 +1501,7 @@ struct RootlessCompositor::Impl{
    // Pick a free reusable buffer (double buffering); if both are still
    // held by the compositor, drop this frame instead of allocating.
    int idx=-1;
-   for(int i=0;i<2;++i){int c=(e.wl_buf_next+i)%2;
+   for(int i=0;i<3;++i){int c=(e.wl_buf_next+i)%3;
      if(!e.wl_bufs[c].busy){idx=c;break;}}
    if(idx<0){
      // Retained frame advanced while both buffers are compositor-held.
@@ -1507,7 +1510,7 @@ struct RootlessCompositor::Impl{
      for(auto&b:e.wl_bufs)if(b.buffer){b.pend_y=0;b.pend_h=e.ph;b.pend_valid=true;}
      return;
    }
-   e.wl_buf_next=(idx+1)%2;
+   e.wl_buf_next=(idx+1)%3;
    auto&b=e.wl_bufs[idx];
    if(b.buffer&&(b.pw!=e.pw||b.ph!=e.ph||b.stride!=e.stride)){
      wl_buffers.erase(b.buffer);
@@ -1603,9 +1606,11 @@ struct RootlessCompositor::Impl{
      }
      e.wl_damage_y=y0;e.wl_damage_h=y1-y0;
      b.pend_valid=false;b.pend_h=0;
-     // The other buffer now lags by this frame's dirty span.
-     auto&other=e.wl_bufs[1-idx];
-     if(other.buffer){
+     // The other buffers now lag by this frame's dirty span.
+     for(int oi=0;oi<3;++oi){
+       if(oi==idx)continue;
+       auto&other=e.wl_bufs[oi];
+       if(!other.buffer)continue;
        if(other.pend_valid){
          uint32_t oy0=std::min(other.pend_y,dy);
          uint32_t oy1=std::max(other.pend_y+other.pend_h,dy+dh);

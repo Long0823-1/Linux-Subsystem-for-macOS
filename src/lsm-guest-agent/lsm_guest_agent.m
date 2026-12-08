@@ -32,7 +32,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.16"
+#define LSM_AGENT_VERSION "0.3.17"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -322,7 +322,14 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     // rows that do not match after the shift are resent by the diff.
     int32_t shiftDy = 0;
     uint32_t shiftY = 0, shiftH = 0;
-    if (havePrev && totalBytes >= 256 * 1024 && h >= 200) {
+    // Shift search only around input/scroll momentum: input-free
+    // animation (rAF, video) is not row translation, and the
+    // up-to-378-candidate search burned encode time every frame
+    // that WindowServer needed for the next complete frame.
+    double nowMedia = CACurrentMediaTime();
+    if (havePrev && totalBytes >= 256 * 1024 && h >= 200 &&
+        (nowMedia - g_last_input_at < 1.0 ||
+         nowMedia - g_last_shift_at < 1.0)) {
         uint32_t probe = h / 2;
         const uint8_t *probeRow = pixels + (size_t)probe * srcStride;
         // Only bother when the probe row actually changed.
@@ -1244,6 +1251,50 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 #endif
 
 #if LSM_HAVE_SCK
+// Diagnostic capture switches (60 fps investigation, 2026-12-08):
+// trigger files under ~/.local/share/lsm/ select capture variants
+// at stream creation so supply rates can be A/B measured on the
+// live guest without rebuilding: fps-display-primary (display
+// stream instead of per-window), fps-interval60, fps-queue3,
+// fps-srgb, fps-capres-best, fps-capres-nominal. Cached 1 s.
+static BOOL lsm_trigger(NSString *name) {
+    static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
+    static NSDate *cacheAt = nil;
+    if (!cache || [cacheAt timeIntervalSinceNow] < -1.0) {
+        cache = [NSMutableDictionary dictionary];
+        cacheAt = [NSDate date];
+    }
+    NSNumber *v = cache[name];
+    if (!v) {
+        NSString *p = [[NSHomeDirectory()
+            stringByAppendingPathComponent:@".local/share/lsm"]
+            stringByAppendingPathComponent:name];
+        v = @([[NSFileManager defaultManager] fileExistsAtPath:p]);
+        cache[name] = v;
+    }
+    return v.boolValue;
+}
+static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
+    if (@available(macOS 14.0, *)) {
+        if (lsm_trigger(@"fps-srgb") &&
+            [cfg respondsToSelector:@selector(setColorSpace:)]) {
+            CGColorSpaceRef cs =
+                CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (cs) {
+                [cfg setValue:(__bridge id)cs forKey:@"colorSpace"];
+                CGColorSpaceRelease(cs);
+            }
+        }
+        // SCStreamConfigurationCaptureResolution:
+        // automatic=0, best=1, nominal=2 (macOS 14+).
+        if ([cfg respondsToSelector:@selector(setCaptureResolution:)]) {
+            if (lsm_trigger(@"fps-capres-best"))
+                [cfg setValue:@1 forKey:@"captureResolution"];
+            else if (lsm_trigger(@"fps-capres-nominal"))
+                [cfg setValue:@2 forKey:@"captureResolution"];
+        }
+    }
+}
 // Continuous SCStream capture for the focused window: screenshot polling
 // costs ~180 ms/frame in this VM (~5 fps, visibly choppy), while a stream
 // delivers composited frames at display rate. Latest frame wins; the
@@ -1387,8 +1438,14 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         // delivery to the display tick and a 3-deep pool lets
         // WindowServer stall on the buffer the agent is encoding.
         // Latest frame still wins in the callback.
-        cfg.minimumFrameInterval = CMTimeMake(1, 120);
-        cfg.queueDepth = 6;
+        cfg.minimumFrameInterval =
+            CMTimeMake(1, lsm_trigger(@"fps-interval60") ? 60 : 120);
+        cfg.queueDepth = lsm_trigger(@"fps-queue3") ? 3 : 6;
+        lsm_apply_capture_variants(cfg);
+        if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
+            [cfg setValue:@YES forKey:@"shouldBeOpaque"];
+        if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
+            [cfg setValue:@YES forKey:@"ignoreShadowsDisplay"];
         if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
             [cfg setValue:@NO forKey:@"capturesAudio"];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter
@@ -1437,6 +1494,11 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             if (wanted.count >= 8) break;
             NSNumber *key = job[@"wid"];
             [wanted addObject:key];
+            if (lsm_trigger(@"fps-focused-only") &&
+                key.unsignedLongLongValue != focusedWid) {
+                stop_window_stream(key);
+                continue;
+            }
             CGRect rect = [job[@"rect"] rectValue];
             LsmWindowStream *ws = g_window_streams[key];
             if (ws && !ws.failed) {
@@ -1445,61 +1507,50 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
                     fabs(ws.size.height - rect.size.height) > 2.0;
                 BOOL densityChanged = fabsf(ws.density - density) > 0.01f;
                 BOOL wantHigh = key.unsignedLongLongValue == focusedWid;
-                // Adaptive rate: SCK delivers complete frames at
-                // the interval rate even for static windows, each
-                // costing WindowServer a composite+scale and the
-                // agent a full-frame diff (a static maximized
-                // unfocused window diffed 17 MB at ~8/s). Windows
-                // whose frames keep coming back identical drop to
-                // a trickle; a changed frame or fresh input ramps
-                // straight back up in ensure (next tick).
-                int wantRate;
-                if (wantHigh)
-                    wantRate = (ws.identicalStreak >= 10 &&
-                        CACurrentMediaTime() - g_last_input_at > 1.0)
-                        ? 30 : 120;
-                else
-                    wantRate = ws.identicalStreak >= 3 ? 2 : 10;
-                BOOL rateChanged = ws.highRate != wantHigh ||
-                    ws.rateHz != wantRate;
-                if ((sizeChanged || densityChanged || rateChanged) &&
-                    (!ws.lastResizeAt ||
-                     [ws.lastResizeAt timeIntervalSinceNow] < -0.3)) {
-                    ws.lastResizeAt = [NSDate date];
-                    ws.size = rect.size; ws.density = density;
-                    ws.highRate = wantHigh; ws.rateHz = wantRate;
-                    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-                    cfg.width = (size_t)MAX(1, lround(rect.size.width * density));
-                    cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
-                    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                    cfg.showsCursor = NO;
-                    cfg.scalesToFit = NO;
-                    // Unfocused windows at 10 Hz: SCK delivers
-                    // complete frames at the interval rate even
-                    // for a static window (measured 18/s at
-                    // 20 Hz), and each one costs WindowServer a
-                    // composite+scale plus an agent full-frame
-                    // diff; a static unfocused TextEdit cost the
-                    // focused window ~10 presented fps. Focused
-                    // window gets 120 Hz / queueDepth 6 (see the
-                    // display-stream note).
-                    cfg.minimumFrameInterval = CMTimeMake(1, wantRate);
-                    cfg.queueDepth = wantHigh ? 6 : 3;
-                    if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
-                        [cfg setValue:@YES forKey:@"shouldBeOpaque"];
-                    if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
-                        [cfg setValue:@NO forKey:@"capturesAudio"];
-                    if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
-                        [cfg setValue:@YES forKey:@"ignoreShadowsDisplay"];
-                    [ws.stream updateConfiguration:cfg
-                                 completionHandler:^(NSError *e) {
-                        if (e) NSLog(@"[lsm-guest-agent] window stream wid=%llu resize error=%@",
-                                     ws.wid, e);
-                    }];
-                    [g_prev_frames removeObjectForKey:key];
-                    [g_prev_dims removeObjectForKey:key];
-                }
-                continue;
+                // Watchdog: per-window streams on this guest die
+                // silently (no didStopWithError, callbacks just
+                // stop; measured 2026-12-08 both windows frozen
+                // while the display fallback carried ~50/s).
+                // SCK delivers complete/idle callbacks at the
+                // interval rate even for static windows, so a
+                // long callback silence is death, not idle.
+                // Recreate instead of updateConfiguration: the
+                // adaptive-rate updateConfiguration calls (rate
+                // and density changes) preceded every observed
+                // silent death, and a fresh stream is the only
+                // state known to deliver. Rates are therefore
+                // fixed at creation (focused 120 Hz, unfocused
+                // 10 Hz); identical-frame cost is bounded by
+                // the process gates, not by reconfiguring SCK.
+                NSDate *lastCb = nil;
+                @synchronized (ws) { lastCb = ws.lastCallbackAt; }
+                double cbAge = lastCb
+                    ? -[lastCb timeIntervalSinceNow] : 1e9;
+                double startedAge = ws.startedAt
+                    ? -[ws.startedAt timeIntervalSinceNow] : 0;
+                BOOL dead = startedAge > 4.0 &&
+                    cbAge > (wantHigh ? 2.5 : 15.0);
+                BOOL configChanged = sizeChanged || densityChanged ||
+                    ws.highRate != wantHigh;
+                if (!dead && !configChanged) continue;
+                if (configChanged && !dead &&
+                    ws.lastResizeAt &&
+                    [ws.lastResizeAt timeIntervalSinceNow] > -0.3)
+                    continue; // debounce resize drags
+                NSLog(@"[lsm-guest-agent] window stream wid=%llu %@ "
+                      "(cb_age=%.1fs size=%d density=%d high=%d); recreating",
+                      ws.wid, dead ? @"dead" : @"reconfigured",
+                      cbAge, sizeChanged, densityChanged,
+                      ws.highRate != wantHigh);
+                stop_window_stream(key);
+                // Backoff via the fail gate below (10 s window):
+                // death waits ~5 s before recreation, a config
+                // change only the 0.3 s debounce.
+                g_window_stream_fail[key] = [NSDate
+                    dateWithTimeIntervalSinceNow:dead ? -5.0 : -9.7];
+                [g_prev_frames removeObjectForKey:key];
+                [g_prev_dims removeObjectForKey:key];
+                ws = nil;
             }
             if (ws && ws.failed) {
                 stop_window_stream(key);
@@ -1529,7 +1580,9 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
             nws.highRate = key.unsignedLongLongValue == focusedWid;
-            nws.rateHz = nws.highRate ? 120 : 10;
+            nws.rateHz = nws.highRate ? 120
+                : (lsm_trigger(@"fps-unfocused2") ? 2
+                   : lsm_trigger(@"fps-unfocused5") ? 5 : 10);
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
             SCContentFilter *filter = [[SCContentFilter alloc]
                 initWithDesktopIndependentWindow:target];
@@ -1539,8 +1592,12 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.scalesToFit = NO;
-            cfg.minimumFrameInterval = CMTimeMake(1, nws.rateHz);
-            cfg.queueDepth = nws.highRate ? 6 : 3;
+            cfg.minimumFrameInterval = CMTimeMake(1,
+                (nws.highRate && lsm_trigger(@"fps-interval60"))
+                    ? 60 : nws.rateHz);
+            cfg.queueDepth = (nws.highRate &&
+                !lsm_trigger(@"fps-queue3")) ? 6 : 3;
+            lsm_apply_capture_variants(cfg);
             // Normal windows are opaque apart from the rounded
             // corners, which the host masks itself; opaque capture
             // lets WindowServer skip alpha blending for the stream.
@@ -1560,6 +1617,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
                 continue;
             }
             nws.stream = stream; nws.startedAt = [NSDate date];
+            nws.lastResizeAt = nws.startedAt;
             g_window_streams[key] = nws;
             started++;
             NSLog(@"[lsm-guest-agent] window stream start wid=%llu size=%.0fx%.0f density=%.2f",
@@ -1720,18 +1778,23 @@ static void sync_visible_windows(int fd) {
         NSMutableString *winStats = [NSMutableString string];
         for (NSNumber *k in g_window_streams) {
             LsmWindowStream *ws = g_window_streams[k];
-            [winStats appendFormat:@" wid%llu:c%llu/x%llu",
-                k.unsignedLongLongValue, ws.frameCount, ws.coalescedCount];
+            NSDate *lastCb = nil;
+            @synchronized (ws) { lastCb = ws.lastCallbackAt; }
+            [winStats appendFormat:@" wid%llu:c%llu/x%llu/cb%.1f",
+                k.unsignedLongLongValue, ws.frameCount,
+                ws.coalescedCount,
+                lastCb ? -[lastCb timeIntervalSinceNow] : -1.0];
         }
         NSLog(@"[lsm-guest-agent] winstats identical=%llu%@", g_stat_identical, winStats);
         g_stat_identical = 0;
 #endif
-        NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
+        NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fmsx%llu "
               "proc=%.1fms send=%.1fms "
               "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu win_complete=%llu ticks=%d input_age=%.2f "
               "bands=lz4%llu/rle%llu/zlib%llu/raw%llu dirty=%.2f",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
+              g_stat_captures,
               g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
               g_stat_frames_sent ? g_stat_send_ms / g_stat_frames_sent : 0,
               g_stat_frames_sent / secs,
@@ -2014,19 +2077,30 @@ static void sync_visible_windows(int fd) {
         CGRect r = [job[@"rect"] rectValue];
         unionRect = CGRectIsEmpty(unionRect) ? r : CGRectUnion(unionRect, r);
     }
-    ensure_window_streams(captureQueue, g_capture_density, focusedWid);
+    BOOL displayPrimary = lsm_trigger(@"fps-display-primary");
+    if (displayPrimary) {
+        // Diagnostic: display stream as the primary path. Stop
+        // per-window streams so WindowServer is not compositing
+        // both; the crop path below sends every window.
+        for (NSNumber *key in [g_window_streams.allKeys copy])
+            stop_window_stream(key);
+    } else {
+        ensure_window_streams(captureQueue, g_capture_density, focusedWid);
+    }
     // Full-display sharing is only a fallback now: start it when
     // the focused window has no live per-window stream (failed, or
     // no frame within the grace period after creation).
-    BOOL focusedPerWindow = focusedWid && window_stream_live(focusedWid);
+    BOOL focusedPerWindow = !displayPrimary && focusedWid &&
+        window_stream_live(focusedWid);
     LsmWindowStream *focusedStream = focusedWid ? g_window_streams[@(focusedWid)] : nil;
     NSDate *focusedFirstTry = focusedWid
         ? g_window_stream_first_try[@(focusedWid)] : nil;
-    BOOL focusedGrace = (focusedStream && !focusedStream.failed &&
+    BOOL focusedGrace = !displayPrimary &&
+        ((focusedStream && !focusedStream.failed &&
         [focusedStream.startedAt timeIntervalSinceNow] > -3.0) ||
         (focusedFirstTry &&
          [focusedFirstTry timeIntervalSinceNow] > -3.0 &&
-         !g_window_stream_fail[@(focusedWid)]);
+         !g_window_stream_fail[@(focusedWid)]));
     if (!focusedPerWindow && !focusedGrace && focusedWid)
         ensure_focus_stream(focusedWid, unionRect, g_capture_density);
     else if (focusedPerWindow && g_focus_stream.stream) {
@@ -2036,14 +2110,22 @@ static void sync_visible_windows(int fd) {
     }
     // Send dirty per-window frames (whole window, no crop).
     NSMutableSet<NSNumber *> *perWindowSent = [NSMutableSet set];
+    // Adaptive idle throttle (see stream_process_throttled):
+    // identical-frame streaks are coalesced to 25 ms, but
+    // input-free animation whose frames keep changing is
+    // processed at stream rate. The decision is taken ONCE per
+    // tick and shared with the display-stream section below:
+    // when each section evaluated it separately, the per-window
+    // section consumed the process slot (updating
+    // g_last_stream_process_at) and the display section then
+    // always saw itself throttled, so once the per-window
+    // streams died and an identical streak built up, the
+    // display fallback froze rootless permanently (measured
+    // 2026-12-08: display complete 58/s, frames sent 0).
+    BOOL idleThrottled = stream_process_throttled();
+    if (!idleThrottled)
+        g_last_stream_process_at = CACurrentMediaTime();
     {
-        // Adaptive idle throttle (see stream_process_throttled):
-        // identical-frame streaks are coalesced to 25 ms, but
-        // input-free animation whose frames keep changing is
-        // processed at stream rate.
-        BOOL idleThrottled = stream_process_throttled();
-        if (!idleThrottled)
-            g_last_stream_process_at = CACurrentMediaTime();
         if (!idleThrottled) {
             for (NSDictionary *job in captureQueue) {
                 if ([job[@"layer"] intValue] != 0) continue;
@@ -2187,16 +2269,11 @@ static void sync_visible_windows(int fd) {
         }
     }
     if (streamLive) {
-        // Idle throttle: the display stream delivers complete frames
-        // ~50/s even with nothing changing in app windows (animated
-        // desktop/menu elements), and diffing the focused window on
-        // every one burned agent CPU that WindowServer/TextEdit need
-        // during scroll. Without recent input, process stream frames
-        // at most every 25 ms; the dirty flag stays set so the
-        // latest frame is still sent, just coalesced.
-        BOOL idleThrottled = stream_process_throttled();
-        if (!idleThrottled)
-            g_last_stream_process_at = CACurrentMediaTime();
+        // Idle throttle: shared per-tick decision from the
+        // per-window section above (see there for the freeze
+        // this sharing fixes). The dirty flag stays set while
+        // throttled so the latest frame is still sent, just
+        // coalesced to 25 ms.
         CVPixelBufferRef pb = NULL; uint32_t fw = 0, fh2 = 0;
         float streamDensity = g_focus_stream.density;
         CGRect streamSrc = g_focus_stream.sourceRect;
