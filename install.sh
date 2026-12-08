@@ -462,10 +462,37 @@ done
 log "Linux Subsystem for macOS installed to $PREFIX"
 log "Manager: $PREFIX/bin/LsmManager"
 log "CLI:     $PREFIX/bin/lsm doctor"
+# Reinstall/update with an existing VM must open the normal Manager
+# screen, not the setup wizard: settings/VM data were preserved, so
+# showing first-time setup makes it look like everything was reset.
+existing_vm() {
+  local cfg root vm_disk
+  for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/lsm/root.txt" \
+             "${XDG_CONFIG_HOME:-$HOME/.config}/wsm/root.txt"; do
+    if [ -f "$cfg" ]; then
+      IFS= read -r root < "$cfg" || root=""
+      if [ -n "$root" ]; then
+        for vm_disk in "$root"/runtime/reims-ctl/vms/*/disk.qcow2; do
+          [ -f "$vm_disk" ] && return 0
+        done
+      fi
+    fi
+  done
+  for root in "$PREFIX/share/lsm" "$HOME/.local/share/lsm" "$HOME/.local/share/wsm"; do
+    for vm_disk in "$root"/runtime/reims-ctl/vms/*/disk.qcow2; do
+      [ -f "$vm_disk" ] && return 0
+    done
+  done
+  return 1
+}
 if [ "$NO_LAUNCH" != 1 ] && [ "$DRY_RUN" != 1 ]; then
   if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     log "Opening LSM Manager…"
-    nohup "$PREFIX/bin/LsmManager" --setup >/dev/null 2>&1 &
+    if [ "$RESET_SETTINGS" != 1 ] && existing_vm; then
+      nohup "$PREFIX/bin/LsmManager" >/dev/null 2>&1 &
+    else
+      nohup "$PREFIX/bin/LsmManager" --setup >/dev/null 2>&1 &
+    fi
   else
     log "No GUI session; start the Manager later with: $PREFIX/bin/LsmManager"
   fi

@@ -632,10 +632,14 @@ struct Daemon{
  // Seamless Desktop/Window switching: the VM always starts with
  // its reims desktop window (never headless outside fresh
  // install), and mode switches only hide/show host windows --
- // Desktop mode unminimizes+activates the "Reims vGPU" window and
- // hides rootless windows; Window mode minimizes the desktop
- // window and shows rootless windows. No VM restart, so guest
- // windows, focus, input and clipboard are preserved.
+ // Desktop mode materialises the "Reims vGPU" window (unminimize,
+ // restore taskbar/pager/switcher presence, activate) and hides
+ // rootless windows; Window mode hides the desktop window
+ // completely (minimized plus skip-taskbar/pager/switcher, so it
+ // does not linger in the taskbar) and shows rootless windows.
+ // No VM restart, so guest windows, focus, input and clipboard
+ // are preserved. The desktop window only appears when the user
+ // asks for the macOS Desktop.
  bool desktop_window_set_visible(bool visible){
    // KWin (Wayland) via a one-shot script; X11 tools as fallback.
    const char* qdbus=has_cmd("qdbus6")?"qdbus6":(has_cmd("qdbus")?"qdbus":nullptr);
@@ -647,6 +651,9 @@ struct Daemon{
      {std::ofstream f(script,std::ios::trunc);
       f<<"for (const w of workspace.windowList()) {\n"
        <<"  if (w.resourceClass === 'reims-vgpu' || w.caption === 'Reims vGPU') {\n"
+       <<"    w.skipTaskbar = "<<(visible?"false":"true")<<";\n"
+       <<"    w.skipPager = "<<(visible?"false":"true")<<";\n"
+       <<"    w.skipSwitcher = "<<(visible?"false":"true")<<";\n"
        <<"    w.minimized = "<<(visible?"false":"true")<<";\n";
       if(visible)f<<"    workspace.activeWindow = w;\n";
       f<<"  }\n}\n";}
@@ -670,15 +677,26 @@ struct Daemon{
                "org.kde.kwin.Scripting.unloadScript",name});
      if(ok)return true;
    }
+   if(has_cmd("xdotool")){
+     // X11: unmap hides the window completely (no taskbar entry);
+     // map + activate materialises it again for Desktop mode.
+     if(!visible)
+       return run_argv({"xdotool","search","--name","Reims vGPU",
+                        "windowunmap"})==0;
+     if(run_argv({"xdotool","search","--name","Reims vGPU",
+                  "windowmap"})!=0)return false;
+     return run_argv({"xdotool","search","--name","Reims vGPU",
+                      "windowactivate"})==0;
+   }
    if(has_cmd("kdotool")){
      return run_argv({"kdotool","search","--name","Reims vGPU",
                       visible?"windowactivate":"windowminimize"})==0;
    }
-   if(has_cmd("wmctrl")&&visible)
-     return run_argv({"wmctrl","-a","Reims vGPU"})==0;
-   if(has_cmd("xdotool"))
-     return run_argv({"xdotool","search","--name","Reims vGPU",
-                      visible?"windowactivate":"windowminimize"})==0;
+   if(has_cmd("wmctrl")){
+     if(visible)return run_argv({"wmctrl","-a","Reims vGPU"})==0;
+     return run_argv({"wmctrl","-r","Reims vGPU","-b",
+                      "add,skip_taskbar,skip_pager,hidden"})==0;
+   }
    return false;
  }
  void set_display_mode(const std::string& mode){
@@ -808,7 +826,7 @@ struct Daemon{
    bool disk_ok=lsm::runtime::disk_inspect((dir/"disk.qcow2").string(),disk,disk_err);
    std::string smbios="null";lsm::runtime::SmbiosIdentity id;std::string smbios_err;
    if(lsm::runtime::smbios_read_opencore_qcow2((dir/"opencore.qcow2").string(),id,smbios_err))
-     smbios=lsm::runtime::smbios_redacted_json(id);
+     smbios=lsm::runtime::smbios_to_json(id);
    fs::path iso=fs::path(root)/"agent"/"lsm-guest-agent.iso";
    std::string installer=toml_value(toml,"installer");
    bool iso_mounted=!installer.empty()&&fs::path(installer).filename()=="lsm-guest-agent.iso";
@@ -2369,7 +2387,7 @@ struct Daemon{
      if(img.empty())img=lsm::core::resolve_vm_dir(root)+"/opencore.qcow2";
      lsm::runtime::SmbiosIdentity id;std::string err;
      if(!lsm::runtime::smbios_read_opencore_qcow2(img,id,err)){code=409;return err_json(err);}
-     return lsm::runtime::smbios_redacted_json(id);
+     return lsm::runtime::smbios_to_json(id);
    }
    if(method=="POST"&&path=="/api/smbios/esp-apply"){
      std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
@@ -2396,7 +2414,7 @@ struct Daemon{
      if(!lsm::runtime::smbios_apply_opencore_qcow2(img,id,backup,err,allow)){code=409;return err_json(err);}
      lsm::runtime::SmbiosIdentity back;
      if(!lsm::runtime::smbios_read_opencore_qcow2(img,back,err)){code=500;return err_json(err);}
-     return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+lsm::runtime::smbios_redacted_json(back)+"}";
+     return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+lsm::runtime::smbios_to_json(back)+"}";
    }
    if(path=="/api/reims/doctor"||path=="/api/reims/show"||path=="/api/reims/command"||path=="/api/reims/list"){
      std::string sub=path.substr(std::string("/api/reims/").size());

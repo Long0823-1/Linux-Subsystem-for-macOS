@@ -50,7 +50,7 @@ else
 <key>CFBundleName</key><string>lsm-guest-agent</string>
 <key>CFBundleDisplayName</key><string>lsm-guest-agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.24</string>
+<key>CFBundleShortVersionString</key><string>0.3.25</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Linux Subsystem for macOS captures Mac app windows so they can appear as Linux windows.</string>

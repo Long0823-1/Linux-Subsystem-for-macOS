@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.24"
+#define LSM_AGENT_VERSION "0.3.25"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -1391,7 +1391,7 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 #endif
 
 #if LSM_HAVE_SCK
-static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
+static void lsm_apply_capture_variants(SCStreamConfiguration *cfg, float density) {
     if (@available(macOS 14.0, *)) {
         if (lsm_trigger(@"fps-srgb") &&
             [cfg respondsToSelector:@selector(setColorSpace:)]) {
@@ -1403,19 +1403,28 @@ static void lsm_apply_capture_variants(SCStreamConfiguration *cfg) {
             }
         }
         // SCStreamConfigurationCaptureResolution:
-        // automatic=0, best=1, nominal=2 (macOS 14+). Nominal is
-        // the default: cfg width/height already carry the exact
-        // capture size (density-scaled), and nominal skips an
-        // extra replayd scaling stage -- measured presented
-        // 57.0-58.0 -> 58.7-59.1 fps at density 1.0 and
-        // 58.2 -> 58.5 at density 1.798, frame size unchanged
-        // (2026-12-08). fps-capres-best / fps-capres-auto restore
-        // the other modes for A/B.
+        // automatic=0, best=1, nominal=2 (macOS 14+). Nominal
+        // skips an extra replayd scaling stage and measured
+        // presented 57.0-58.0 -> 58.7-59.1 fps at density 1.0
+        // (2026-12-08), but only there: at density != 1 the
+        // nominal backing is smaller than the density-scaled
+        // cfg size, and with scalesToFit off the window content
+        // occupied only the top-left of the frame with white
+        // padding right/bottom (App Store at density 1.798,
+        // user report 2026-12-08). Above/below density 1 use
+        // best, which scales the content to the cfg size.
+        // fps-capres-best / fps-capres-auto / fps-capres-nominal
+        // force a mode for A/B.
         if ([cfg respondsToSelector:@selector(setCaptureResolution:)]) {
             if (lsm_trigger(@"fps-capres-best"))
                 [cfg setValue:@1 forKey:@"captureResolution"];
-            else if (!lsm_trigger(@"fps-capres-auto"))
+            else if (lsm_trigger(@"fps-capres-auto"))
+                [cfg setValue:@0 forKey:@"captureResolution"];
+            else if (lsm_trigger(@"fps-capres-nominal") ||
+                     fabsf(density - 1.0f) < 0.01f)
                 [cfg setValue:@2 forKey:@"captureResolution"];
+            else
+                [cfg setValue:@1 forKey:@"captureResolution"];
         }
         // Diagnostic: exclude child windows from per-window
         // capture (fps-no-child); child surfaces are shared as
@@ -1620,7 +1629,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.height = (size_t)MAX(1, lround(src.size.height * density));
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
-        cfg.scalesToFit = NO;
+        cfg.scalesToFit = YES;
         // 240 Hz minimum interval + queueDepth 6: with the guest
         // display at 240 Hz (guest_refresh_rate), a 120 Hz interval
         // quantizes SCK delivery below what WindowServer produces
@@ -1631,7 +1640,7 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         cfg.minimumFrameInterval = CMTimeMake(1, lsm_focused_rate_hz());
         cfg.queueDepth = lsm_trigger(@"fps-queue3") ? 3
             : lsm_trigger(@"fps-queue10") ? 10 : 6;
-        lsm_apply_capture_variants(cfg);
+        lsm_apply_capture_variants(cfg, density);
         if ([cfg respondsToSelector:@selector(setShouldBeOpaque:)])
             [cfg setValue:@YES forKey:@"shouldBeOpaque"];
         if ([cfg respondsToSelector:@selector(setIgnoreShadowsDisplay:)])
@@ -1793,7 +1802,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
-            cfg.scalesToFit = NO;
+            cfg.scalesToFit = YES;
             // fps-unfocused-half: unfocused composite every 2 s
             // instead of 1 s, returning WindowServer time to the
             // focused window while staying visibly alive.
@@ -1803,7 +1812,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             cfg.queueDepth = !nws.highRate ? 3
                 : lsm_trigger(@"fps-queue3") ? 3
                 : lsm_trigger(@"fps-queue10") ? 10 : 6;
-            lsm_apply_capture_variants(cfg);
+            lsm_apply_capture_variants(cfg, density);
             // Normal windows are opaque apart from the rounded
             // corners, which the host masks itself; opaque capture
             // lets WindowServer skip alpha blending for the stream.
@@ -1901,7 +1910,7 @@ static void maybe_run_per_window_probe(void) {
                 cfg.height = (size_t)MAX(1, lround(f.size.height * density));
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                 cfg.showsCursor = NO;
-                cfg.scalesToFit = NO;
+                cfg.scalesToFit = YES;
                 cfg.minimumFrameInterval = CMTimeMake(1, 60);
                 cfg.queueDepth = 3;
                 if ([cfg respondsToSelector:@selector(setCapturesAudio:)])

@@ -585,9 +585,6 @@ function setVmSettings(open) {
     setSettings(false);
     $("close-vm-settings").focus();
     refreshVmSettings();
-  } else {
-    for (const id of ["vm-smbios-serial", "vm-smbios-mlb", "vm-smbios-uuid", "vm-smbios-rom"])
-      $(id).value = "";
   }
 }
 
@@ -743,10 +740,15 @@ for (const button of document.querySelectorAll("[data-vm-action]")) {
   }
   const smbios = r.smbios || {};
   $("vm-smbios-current").textContent = smbios.system_product_name
-    ? `Current model: ${smbios.system_product_name}. Serial/MLB/UUID/ROM are present but hidden. Leave identifier fields blank to keep them.`
+    ? `Current SMBIOS for ${r.name || "this VM"} is shown below. Edit a field or auto-generate, then apply at next start.`
     : "Current SMBIOS could not be read. Generated identifiers are format-coherent, not Apple-registered.";
   if (smbios.system_product_name) {
     $("vm-smbios-product").value = smbios.system_product_name;
+    $("vm-smbios-serial").value = smbios.system_serial_number || "";
+    $("vm-smbios-mlb").value = smbios.mlb || "";
+    $("vm-smbios-uuid").value = smbios.system_uuid || "";
+    $("vm-smbios-rom").value = smbios.rom || "";
+    $("vm-smbios-board").value = smbios.board_product || "";
     if ([...$("vm-smbios-model").options].some((o) => o.value === smbios.system_product_name))
       $("vm-smbios-model").value = smbios.system_product_name;
   }
@@ -956,7 +958,6 @@ $("vm-smbios-apply").onclick = async () => {
   try {
     const r = await api("/api/smbios/esp-apply", { method: "POST", body });
     if (!r.ok) { toast(r.error || "Couldn't apply SMBIOS values.", "bad"); return; }
-    for (const id of ["vm-smbios-serial", "vm-smbios-mlb", "vm-smbios-uuid", "vm-smbios-rom"]) $(id).value = "";
     toast("SMBIOS saved with backup. It applies at next VM start.", "ok");
     await refreshVmSettings(name);
   } catch {

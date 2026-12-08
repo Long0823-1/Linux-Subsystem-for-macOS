@@ -157,23 +157,38 @@ Provisioner::Provisioner(std::string root):root_(std::move(root)){
  reims_ctl_=find_reims_ctl(root_);
  qemu_img_=find_in_path("qemu-img");
  share_dir_=root_+"/fs";
+ refresh_initial_snapshot();
+}
+Provisioner::~Provisioner(){if(worker_.joinable())worker_.join();}
+void Provisioner::refresh_initial_snapshot(){
+ if(running_.load())return;
  bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
  FreshInstallState st;
+ std::lock_guard<std::mutex> lk(mu_);
+ snap_.stage="preflight";snap_.stage_index=1;snap_.stage_percent=-1;
+ snap_.started_epoch=0;snap_.stage_started_epoch=0;snap_.resumable=false;
  if(disk&&load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
    snap_.state=ProvState::Failed;snap_.percent=90;snap_.title="macOS setup needs your settings again";
    snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
-   snap_.error=snap_.detail;
+   snap_.error=snap_.detail;snap_.resumable=true;
  }else if(disk){
    snap_.state=ProvState::Ready;snap_.percent=100;snap_.title="macOS is ready";
+   snap_.detail.clear();snap_.error.clear();
+   snap_.stage="done";snap_.stage_index=10;snap_.stage_percent=100;
  }else{
-   snap_.state=ProvState::Idle;snap_.title="macOS setup required";
+   snap_.state=ProvState::Idle;snap_.percent=0;snap_.title="macOS setup required";
    snap_.detail=reims_ctl_.empty()?"Linux reims-ctl runtime component is missing":"Enter your macOS account and locale settings to install";
+   snap_.error.clear();
  }
 }
-Provisioner::~Provisioner(){if(worker_.joinable())worker_.join();}
 void Provisioner::set_vm_name(std::string vm){
- if(running_.load()||vm.empty())return;
+ if(running_.load()||vm.empty()||vm==vm_)return;
  vm_=std::move(vm);vm_dir_=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_;
+ // The constructor only saw the default VM name; without recomputing
+ // here, an existing configured VM (e.g. an imported "Tahoe") kept the
+ // constructor's idle/"setup required" snapshot, so the first Manager
+ // launch after a reinstall showed the setup wizard.
+ refresh_initial_snapshot();
 }
 void Provisioner::set_root(std::string root){
  if(running_.load()||root.empty())return;
@@ -181,16 +196,7 @@ void Provisioner::set_root(std::string root){
  vm_dir_=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_;
  reims_ctl_=find_reims_ctl(root_);
  share_dir_=root_+"/fs";
- bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
- FreshInstallState st;
- if(disk&&load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
-   snap_.state=ProvState::Failed;snap_.title="macOS setup needs your settings again";
-   snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
-   snap_.error=snap_.detail;
- }else if(disk){snap_.state=ProvState::Ready;snap_.title="macOS is ready";snap_.detail.clear();snap_.error.clear();}
- else{snap_.state=ProvState::Idle;snap_.title="macOS setup required";
-   snap_.detail=reims_ctl_.empty()?"Linux reims-ctl runtime component is missing":"Enter your macOS account and locale settings to install";
-   snap_.error.clear();}
+ refresh_initial_snapshot();
 }
 void Provisioner::log(const std::string& line) const {
  std::error_code ec;fs::create_directories(fs::path(root_)/"logs",ec);

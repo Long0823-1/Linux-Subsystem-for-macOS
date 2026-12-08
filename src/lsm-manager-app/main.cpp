@@ -51,6 +51,29 @@ bool daemon_up(QNetworkAccessManager& net, int port) {
     r->deleteLater();
     return ok;
 }
+// Plain --setup (the installer's first launch) must not show the setup
+// wizard when a VM already exists and no setup is running: after a
+// reinstall/update the existing VM/settings are still there, and the
+// normal Manager screen is the right first screen. Explicit setup
+// sub-pages (--setup-account/-review/-import) are not gated by this.
+bool setup_not_needed(int port) {
+    QNetworkAccessManager net;
+    QNetworkReply* r = net.get(QNetworkRequest(
+        QUrl(QString("http://127.0.0.1:%1/api/setup/progress").arg(port))));
+    QEventLoop loop;
+    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+    QObject::connect(r, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+    bool not_needed = false;
+    if (r->error() == QNetworkReply::NoError) {
+        QJsonObject o = QJsonDocument::fromJson(r->readAll()).object();
+        const QString state = o.value("state").toString();
+        not_needed = o.value("vm_exists").toBool() &&
+                     !o.value("busy").toBool() && state != "failed";
+    }
+    r->deleteLater();
+    return not_needed;
+}
 bool ensure_daemon(int port) {
     QNetworkAccessManager net;
     if (daemon_up(net, port)) return true;
@@ -354,6 +377,9 @@ int main(int argc, char** argv) {
                    : setup ? "/setup"
                    : (vm_settings_sip ? "/#vm-settings-sip"
                    : vm_settings ? "/#vm-settings" : "/");
+    if (setup && !setup_account && !setup_review && !setup_import &&
+        picker_test.isEmpty() && setup_not_needed(port))
+        path = "/";
     // If setup is running or no VM exists, the setup page resumes progress.
     view->load(QUrl(QString("http://127.0.0.1:%1%2").arg(port).arg(path)));
     window.show();

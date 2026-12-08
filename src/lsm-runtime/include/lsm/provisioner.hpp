@@ -114,6 +114,12 @@ public:
     bool ensure_runtime(std::string& err) const;
 
 private:
+    // Recompute the idle/ready/failed-resume snapshot from the current
+    // root+VM on disk. Called when the daemon re-points the provisioner
+    // at the configured VM (set_vm_name/set_root), so an existing VM is
+    // recognised as ready instead of keeping the constructor's idle
+    // state for the default VM name.
+    void refresh_initial_snapshot();
     void run();
     void set(ProvState s, double pct, const std::string& title, const std::string& detail = {});
     void fail(const std::string& why);

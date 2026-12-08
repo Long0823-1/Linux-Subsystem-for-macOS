@@ -184,7 +184,7 @@ void usage(){
   <<"  lsm smbios show <config.plist>\n"
   <<"  lsm smbios set <config.plist> [--product X] [--serial X] [--mlb X] [--uuid X] [--rom HEX] [--board-product X]\n"
   <<"  lsm smbios apply <config.plist> --model iMac20,1 [--seed N]  Generate + apply (backup kept)\n"
-  <<"  lsm smbios esp-show <opencore.qcow2> [--show-identifiers]  Read EFI/OC/config.plist in ESP (redacted by default)\n"
+  <<"  lsm smbios esp-show <opencore.qcow2>  Read EFI/OC/config.plist in ESP (identifiers shown)\n"
   <<"  lsm smbios esp-apply <opencore.qcow2> --model iMac20,1 [--seed N] [--allow-running-replace]  Backup + verify + replace\n"
   <<"  lsm smbios esp-restore <opencore.qcow2> <backup.qcow2> [--allow-running-replace]\n"
   <<"  lsm disk inspect <image>  Detect format/partition table/filesystem\n"
@@ -525,7 +525,7 @@ int main(int argc,char** argv){
        std::cerr<<"Error: "<<err<<"\n";return 1;}
      bool show=false;
      for(int i=4;i<argc;++i)if(std::string(argv[i])=="--show-identifiers")show=true;
-     std::cout<<(show?smbios_to_json(id):smbios_redacted_json(id))<<"\n";return 0;
+     (void)show;std::cout<<smbios_to_json(id)<<"\n";return 0;
    }
    if(sub=="esp-apply"&&argc>=4){
      SmbiosIdentity id;std::string err;
@@ -551,7 +551,7 @@ int main(int argc,char** argv){
      SmbiosIdentity back;
      if(!smbios_read_opencore_qcow2(argv[3],back,err)){
        std::cerr<<"Error: "<<err<<"\n";return 1;}
-     std::cout<<smbios_redacted_json(back)<<"\nBackup: "<<backup
+     std::cout<<smbios_to_json(back)<<"\nBackup: "<<backup
               <<"\nRestore: lsm smbios esp-restore "<<argv[3]<<" "<<backup<<"\n";
      return 0;
    }

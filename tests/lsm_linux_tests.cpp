@@ -843,6 +843,29 @@ int main(){
    CHECK(red.find("identifiers_redacted")!=std::string::npos);
  }
 
+ // Existing configured VM recognised on first launch: the daemon
+ // constructs the provisioner with the default VM name, then re-points
+ // it at the configured VM (set_vm_name). That must recompute the
+ // snapshot, or a reinstall's first Manager launch shows the setup
+ // wizard for a VM that already exists (user report 2026-12-08).
+ {
+   auto proot=root/"prov-existing";
+   auto vmdir=proot/"runtime/reims-ctl/vms/Tahoe";
+   fs::create_directories(vmdir);
+   {std::ofstream(vmdir/"disk.qcow2")<<"x";}
+   {std::ofstream(vmdir/"opencore.qcow2")<<"x";}
+   lsm::runtime::Provisioner prov(proot.string());
+   CHECK(prov.snapshot().state==lsm::runtime::ProvState::Idle);
+   prov.set_vm_name("Tahoe");
+   CHECK(prov.snapshot().state==lsm::runtime::ProvState::Ready);
+   std::string pj=prov.to_json();
+   CHECK(pj.find("\"state\":\"ready\"")!=std::string::npos);
+   CHECK(pj.find("\"vm_exists\":true")!=std::string::npos);
+   // Switching to a VM that does not exist returns to setup-required.
+   prov.set_vm_name("no-such-vm");
+   CHECK(prov.snapshot().state==lsm::runtime::ProvState::Idle);
+ }
+
  // Fresh-install pre-input: free choice preserved, validation before install,
  // password never persisted in state/settings JSON, payload erased.
  {
