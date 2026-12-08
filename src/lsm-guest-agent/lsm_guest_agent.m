@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.22"
+#define LSM_AGENT_VERSION "0.3.23"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -1744,21 +1744,21 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density,
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
             nws.highRate = key.unsignedLongLongValue == focusedWid;
-            // Unfocused streams at 2 Hz by default: every
+            // Unfocused streams at 1 Hz by default: every
             // unfocused complete frame costs WindowServer a
             // composite that directly subtracts from the focused
             // window's supply. Measured 2026-12-08 (673x439 rAF,
             // Wayland density 1.0, one unfocused window):
             // unfocused 10 Hz -> presented 50.1, 5 Hz -> 54.5,
-            // 2 Hz -> 56.7, focused-only -> 58.0. 2 Hz keeps
-            // unfocused windows visibly alive (and the identical
-            // process gate already coalesced them to 2 Hz)
-            // without giving back the focused rate. Diagnostic
-            // triggers fps-unfocused5 / fps-unfocused10 restore
-            // the higher rates.
+            // 2 Hz -> 56.7, focused-only -> 57.7-58.0. 1 Hz
+            // keeps unfocused windows visibly alive while
+            // returning most of the focused rate. Diagnostic
+            // triggers fps-unfocused2 / 5 / 10 restore the
+            // higher rates.
             nws.rateHz = nws.highRate ? 240
                 : (lsm_trigger(@"fps-unfocused10") ? 10
-                   : lsm_trigger(@"fps-unfocused5") ? 5 : 2);
+                   : lsm_trigger(@"fps-unfocused5") ? 5
+                   : lsm_trigger(@"fps-unfocused2") ? 2 : 1);
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
             SCContentFilter *filter = [[SCContentFilter alloc]
                 initWithDesktopIndependentWindow:target];
@@ -2019,11 +2019,13 @@ static void sync_visible_windows(int fd) {
     // Window enumeration (CGWindowList + descriptor diffing) costs
     // several ms and runs on the frame thread; at 50 ms reuse it
     // still landed inside ~1 frame in 3 and jittered presented
-    // intervals. Reuse for 200 ms instead. Focus/new-window
-    // detection lag is bounded by input: a click/key since the
-    // last enumeration re-enumerates after 50 ms, so the focused
-    // stream promotion after a click is not delayed by the full
-    // 200 ms. Frames keep flowing from the streams meanwhile.
+    // intervals. Reuse for 400 ms instead (0.3.23: enumeration
+    // on the frame thread still coalesced ~1 frame per pass at
+    // 200 ms). Focus/new-window detection lag is bounded by
+    // input: a click/key since the last enumeration
+    // re-enumerates after 50 ms, so the focused stream
+    // promotion after a click is not delayed by the full
+    // 400 ms. Frames keep flowing from the streams meanwhile.
     static NSMutableArray<NSDictionary *> *cachedQueue = nil;
     static NSMutableArray<NSDictionary *> *cachedOverlays = nil;
     static NSMutableSet<NSNumber *> *cachedCurrent = nil;
@@ -2033,7 +2035,7 @@ static void sync_visible_windows(int fd) {
     static CGRect cachedFocusedRect;
     double enumAge = lastEnumAt
         ? [syncStart timeIntervalSinceDate:lastEnumAt] : 1e9;
-    BOOL freshEnum = !cachedQueue || !lastEnumAt || enumAge >= 0.2 ||
+    BOOL freshEnum = !cachedQueue || !lastEnumAt || enumAge >= 0.4 ||
         (enumAge >= 0.05 && g_last_input_at > lastEnumMedia);
     if (!g_known_windows) g_known_windows = [NSMutableSet set];
     NSMutableSet<NSNumber *> *current = [NSMutableSet set];
@@ -3074,12 +3076,12 @@ int main(int argc, const char *argv[]) {
                     if (g_send_failed) break; // host gone; accept anew
 
                     // Sync macOS clipboard -> host, checked at most
-                    // every 100 ms: changeCount every sync tick is
+                    // every 250 ms: changeCount every sync tick is
                     // pasteboard-server traffic on the frame path
                     // for a change the user makes by hand.
                     static double lastClipboardCheck = 0;
                     double nowMedia = CACurrentMediaTime();
-                    if (nowMedia - lastClipboardCheck >= 0.1) {
+                    if (nowMedia - lastClipboardCheck >= 0.25) {
                         lastClipboardCheck = nowMedia;
                         NSPasteboard *pb = [NSPasteboard generalPasteboard];
                         if (pb.changeCount != lastPasteboardCount) {
