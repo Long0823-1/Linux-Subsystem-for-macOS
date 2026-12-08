@@ -31,7 +31,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.12"
+#define LSM_AGENT_VERSION "0.3.13"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -204,6 +204,8 @@ static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payl
 static NSMutableDictionary<NSNumber *, NSData *> *g_prev_frames = nil;
 static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *g_prev_dims = nil;
 static double g_stat_proc_ms = 0;
+static uint64_t g_stat_band_rle = 0, g_stat_band_zlib = 0, g_stat_band_raw = 0;
+static uint64_t g_stat_dirty_rows = 0, g_stat_frame_rows = 0;
 static uint64_t g_stat_shifts = 0;
 static double g_last_shift_at = 0; // mach seconds
 static double g_last_exact_at = 0;
@@ -474,6 +476,14 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
                             litCount = 0;
                         }
                     }
+                    // Early abort: if the RLE ratio so far cannot
+                    // beat the 60% acceptance threshold, stop
+                    // scanning and go straight to zlib instead of
+                    // paying a full RLE pass plus a zlib pass.
+                    if (!overflow && dh >= 32 && y >= dh / 4 &&
+                        out > (size_t)(spanBytes * 0.6 *
+                                       (double)(y + 1) / dh * 1.15))
+                        overflow = YES;
                 }
                 if (!overflow && out < spanBytes * 3 / 5) {
                     bands[bi].data = rle;
@@ -536,11 +546,16 @@ static BOOL send_window_frame_strided_ts(int fd, uint64_t wid, uint32_t w,
     for (uint32_t i = 0; i < bandCount; i++) {
         if (!bands[i].data) continue;
         changed++;
+        if (bands[i].flags & 2) g_stat_band_rle++;
+        else if (bands[i].flags & 1) g_stat_band_raw++;
+        else g_stat_band_zlib++;
         if (bands[i].y < minY) minY = bands[i].y;
         if (bands[i].y + bands[i].h > maxY) maxY = bands[i].y + bands[i].h;
         payloadBytes += 16 + bands[i].len;
     }
     g_stat_proc_ms += -[procStart timeIntervalSinceNow] * 1000.0;
+    g_stat_dirty_rows += (maxY > minY) ? (maxY - minY) : 0;
+    g_stat_frame_rows += h;
     if (!changed) { free(bands); return YES; } // identical frame
     NSDate *sendStart = [NSDate date];
     LsmWindowFrameHeader fh = {0};
@@ -957,6 +972,7 @@ static CGImageRef sck_capture_window(uint64_t wid, CGRect rect, float density) {
 @property (nonatomic) uint32_t frameH;
 @property (nonatomic) BOOL dirty;
 @property (nonatomic) BOOL failed;
+@property (nonatomic) BOOL highRate;
 @property (nonatomic) uint64_t frameCount;      // complete frames
 @property (nonatomic) uint64_t idleCount;       // idle/blank callbacks
 @property (nonatomic, strong) NSDate *startedAt;
@@ -1112,7 +1128,7 @@ static void stop_window_stream(NSNumber *key) {
     if (ws.stream) [ws.stream stopCaptureWithCompletionHandler:nil];
     [g_window_streams removeObjectForKey:key];
 }
-static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density) {
+static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density, uint64_t focusedWid) {
     if (@available(macOS 14.0, *)) {
         if (!g_window_streams) g_window_streams = [NSMutableDictionary dictionary];
         if (!g_window_stream_fail) g_window_stream_fail = [NSMutableDictionary dictionary];
@@ -1131,18 +1147,25 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density)
                     fabs(ws.size.width - rect.size.width) > 2.0 ||
                     fabs(ws.size.height - rect.size.height) > 2.0;
                 BOOL densityChanged = fabsf(ws.density - density) > 0.01f;
-                if ((sizeChanged || densityChanged) &&
+                BOOL wantHigh = key.unsignedLongLongValue == focusedWid;
+                BOOL rateChanged = ws.highRate != wantHigh;
+                if ((sizeChanged || densityChanged || rateChanged) &&
                     (!ws.lastResizeAt ||
                      [ws.lastResizeAt timeIntervalSinceNow] < -0.3)) {
                     ws.lastResizeAt = [NSDate date];
                     ws.size = rect.size; ws.density = density;
+                    ws.highRate = wantHigh;
                     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
                     cfg.width = (size_t)MAX(1, lround(rect.size.width * density));
                     cfg.height = (size_t)MAX(1, lround(rect.size.height * density));
                     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                     cfg.showsCursor = NO;
                     cfg.scalesToFit = NO;
-                    cfg.minimumFrameInterval = CMTimeMake(1, 60);
+                    // Unfocused windows are consumed at 1/10 tick;
+                    // compositing them at 60 Hz only starves
+                    // WindowServer. Focused window keeps 60 Hz.
+                    cfg.minimumFrameInterval =
+                        CMTimeMake(1, wantHigh ? 60 : 20);
                     cfg.queueDepth = 3;
                     if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
                         [cfg setValue:@NO forKey:@"capturesAudio"];
@@ -1185,6 +1208,7 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density)
             LsmWindowStream *nws = [LsmWindowStream new];
             nws.wid = key.unsignedLongLongValue;
             nws.density = density; nws.size = rect.size;
+            nws.highRate = key.unsignedLongLongValue == focusedWid;
             nws.sourceRect = CGRectMake(0, 0, rect.size.width, rect.size.height);
             SCContentFilter *filter = [[SCContentFilter alloc]
                 initWithDesktopIndependentWindow:target];
@@ -1194,7 +1218,8 @@ static void ensure_window_streams(NSArray<NSDictionary *> *queue, float density)
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.scalesToFit = NO;
-            cfg.minimumFrameInterval = CMTimeMake(1, 60);
+            cfg.minimumFrameInterval =
+                CMTimeMake(1, nws.highRate ? 60 : 20);
             cfg.queueDepth = 3;
             if ([cfg respondsToSelector:@selector(setCapturesAudio:)])
                 [cfg setValue:@NO forKey:@"capturesAudio"];
@@ -1368,7 +1393,8 @@ static void sync_visible_windows(int fd) {
         double secs = [syncStart timeIntervalSinceDate:g_stat_since];
         NSLog(@"[lsm-guest-agent] stats tick=%.1fms capture=%.1fms "
               "proc=%.1fms send=%.1fms "
-              "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu win_complete=%llu ticks=%d input_age=%.2f",
+              "frames=%.1f/s bytes=%.2fMB/s shifts=%llu stream_complete=%llu idle=%llu win_complete=%llu ticks=%d input_age=%.2f "
+              "bands=rle%llu/zlib%llu/raw%llu dirty=%.2f",
               tickCount ? tickMsAccum / tickCount : 0,
               g_stat_captures ? g_stat_capture_ms / g_stat_captures : 0,
               g_stat_frames_sent ? g_stat_proc_ms / g_stat_frames_sent : 0,
@@ -1381,7 +1407,10 @@ static void sync_visible_windows(int fd) {
               g_focus_stream ? g_focus_stream.idleCount : 0,
               (uint64_t)[[g_window_streams.allValues valueForKeyPath:@"@sum.frameCount"] unsignedLongLongValue],
               tickCount,
-              CACurrentMediaTime() - g_last_input_at);
+              CACurrentMediaTime() - g_last_input_at,
+              g_stat_band_rle, g_stat_band_zlib, g_stat_band_raw,
+              g_stat_frame_rows ?
+                  (double)g_stat_dirty_rows / g_stat_frame_rows : 0);
 #else
               0ULL, 0ULL);
 #endif
@@ -1389,6 +1418,8 @@ static void sync_visible_windows(int fd) {
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
         g_stat_capture_ms = 0; g_stat_captures = 0;
         g_stat_proc_ms = 0; g_stat_send_ms = 0; g_stat_shifts = 0;
+        g_stat_band_rle = 0; g_stat_band_zlib = 0; g_stat_band_raw = 0;
+        g_stat_dirty_rows = 0; g_stat_frame_rows = 0;
     }
     // Window enumeration (CGWindowList + descriptor diffing) costs
     // several ms; at 60 Hz pacing it caps the frame rate. Reuse the
@@ -1626,7 +1657,7 @@ static void sync_visible_windows(int fd) {
         CGRect r = [job[@"rect"] rectValue];
         unionRect = CGRectIsEmpty(unionRect) ? r : CGRectUnion(unionRect, r);
     }
-    ensure_window_streams(captureQueue, g_capture_density);
+    ensure_window_streams(captureQueue, g_capture_density, focusedWid);
     // Full-display sharing is only a fallback now: start it when
     // the focused window has no live per-window stream (failed, or
     // no frame within the grace period after creation).
@@ -1657,7 +1688,12 @@ static void sync_visible_windows(int fd) {
         if (!idleThrottled) {
             for (NSDictionary *job in captureQueue) {
                 if ([job[@"layer"] intValue] != 0) continue;
-                if (![job[@"urgent"] boolValue] && (syncTick % 10) != 0)
+                // Stagger unfocused windows across ticks by wid:
+                // processing every unfocused window on the same
+                // 10th tick stretched that tick and coalesced away
+                // the focused frame.
+                if (![job[@"urgent"] boolValue] &&
+                    ((syncTick + [job[@"wid"] unsignedLongLongValue] % 10) % 10) != 0)
                     continue;
                 NSNumber *key = job[@"wid"];
                 LsmWindowStream *ws = g_window_streams[key];
@@ -1667,7 +1703,11 @@ static void sync_visible_windows(int fd) {
                 uint64_t capturedUs = 0;
                 @synchronized (ws) {
                     if (ws.dirty && ws.latestBuffer) {
-                        pb = CVPixelBufferRetain(ws.latestBuffer);
+                        // Take ownership instead of retaining: the
+                        // stream pool (queueDepth 3) is not held
+                        // hostage while we encode under lock.
+                        pb = ws.latestBuffer;
+                        ws.latestBuffer = NULL;
                         fw = ws.frameW; fh = ws.frameH;
                         ws.dirty = NO;
                         if (ws.lastCompleteAt)
@@ -1904,7 +1944,21 @@ static void sync_visible_windows(int fd) {
             if ([job[@"layer"] intValue] == 0 &&
                 window_stream_live([job[@"wid"] unsignedLongLongValue]))
                 continue;
-            if ([job[@"urgent"] boolValue] || (syncTick % 10) == 0)
+            // Transient surfaces are "urgent" by construction;
+            // polling every one every tick (the old fallback
+            // behaviour) saturated WindowServer whenever the
+            // focused window was per-window and the display
+            // stream was stopped. Same cadence as the streamLive
+            // branch: new immediately, menus 1/6, others 1/30.
+            if ([job[@"layer"] intValue] != 0) {
+                if ([job[@"new"] boolValue] ||
+                    ([job[@"layer"] intValue] >= 100 &&
+                     (syncTick % 6) == 0) ||
+                    (syncTick % 30) == 0)
+                    [rest addObject:job];
+            } else if ([job[@"urgent"] boolValue] ||
+                       ((syncTick +
+                         [job[@"wid"] unsignedLongLongValue] % 10) % 10) == 0)
                 [rest addObject:job];
         }
         captureQueue = rest;

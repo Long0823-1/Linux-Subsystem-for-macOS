@@ -292,7 +292,7 @@ void GuestBridge::io_loop(){
                 }
                 band_ok[i]=ok?1:0;
               };
-              if(bands.size()>1&&span_need>=512*1024){
+              if(bands.size()>1&&span_need>=128*1024){
                 band_pool().run(bands.size(),decode);
               }else{
                 for(size_t i=0;i<bands.size();++i)decode(i);
