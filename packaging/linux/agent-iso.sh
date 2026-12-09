@@ -27,7 +27,7 @@ else
   SHARE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
   [ -d "$SHARE/guest-agent" ] || SHARE="$HOME/.local/share/lsm"
 fi
-REIMS=${LSM_REIMS_CTL:-}
+REIMS=${LSM_RUNTIME_CTL:-${LSM_REIMS_CTL:-}}
 if [ -z "$REIMS" ]; then
   for candidate in     "$ROOT/cache/cargo/bin/reims-ctl"     "$ROOT/runtime/reims-ctl/bin/reims-ctl"     "$ROOT/bin/reims-ctl"     "$HOME/.cargo/bin/reims-ctl"     "$HOME/.local/bin/reims-ctl"     "$HOME/.local/share/wsm/cache/cargo/bin/reims-ctl"; do
     if [ -x "$candidate" ]; then REIMS=$candidate; break; fi
@@ -62,7 +62,7 @@ register_vm() {
 register_vm
 require_reims() {
   [ -n "$REIMS" ] && [ -x "$REIMS" ] && return 0
-  echo "reims-ctl runtime component is missing in $ROOT (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again." >&2
+  echo "LSM runtime component is missing in $ROOT. Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again." >&2
   return 1
 }
 

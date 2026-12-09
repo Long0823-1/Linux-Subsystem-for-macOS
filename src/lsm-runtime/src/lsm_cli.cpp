@@ -20,7 +20,7 @@ static void print_usage() {
     std::cout << "LSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
               << "Usage:\n"
               << "  lsm doctor              Probe WHPX, Vulkan/GPU, storage, and host readiness\n"
-              << "  lsm vm-cmd              Print the configured QEMU WHPX + reims-vgpu command\n"
+              << "  lsm vm-cmd              Print the configured QEMU WHPX + LSM graphics command\n"
               << "  lsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
               << "  lsm apps                List registered macOS applications\n"
               << "  lsm import <path>       Import a macOS .app/.dmg/.pkg and create Start Menu shortcut\n"

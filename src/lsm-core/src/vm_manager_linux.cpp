@@ -25,7 +25,9 @@ int64_t now_ms(){return std::chrono::duration_cast<std::chrono::milliseconds>(st
 VmManager::~VmManager(){ if(pid_>0){int st=0; if(::waitpid(static_cast<pid_t>(pid_),&st,WNOHANG)==0){/* do not kill guest on manager object destruction */}} }
 std::vector<std::string> VmManager::build_qemu_argv(const VmConfig& cfg) const {
  std::vector<std::string> a; auto add=[&](std::string s){a.push_back(std::move(s));};
- add(cfg.qemu_binary); add("-name"); add(cfg.name);
+ // -name is the QEMU window/process title: LSM branding, not the
+ // internal VM name (cfg.name still names logs and the VM folder).
+ add(cfg.qemu_binary); add("-name"); add("Linux Subsystem for macOS");
  add("-machine"); add("q35,memory-backend=ram,max-ram-below-4g=1G");
  add("-object"); add("memory-backend-ram,id=ram,size="+std::to_string(cfg.ram_mb)+"M,share=on");
  if(cfg.enable_kvm){add("-accel");add("kvm");}

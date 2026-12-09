@@ -1,0 +1,40 @@
+LSM patch for the upstream graphics runtime: the macOS desktop
+window is titled "Linux Subsystem for macOS" (then " (port N)" for a
+port other than 0), so the window the user sees carries the LSM name
+instead of the upstream component name. The title is a hardcoded
+constant upstream; QEMU's -name does not reach this window, so the
+constant itself is patched.
+
+Applied by packaging/linux/install-lsm-runtime.sh together with the
+other LSM patches. LSM's Desktop/Window switching matches both the
+new caption and the old one, so an unpatched runtime still switches.
+
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -61,7 +61,7 @@ use crate::screens::HostScreen;
+ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ 
+ /// What a window's title starts with.
+-pub const TITLE: &str = "Reims vGPU";
++pub const TITLE: &str = "Linux Subsystem for macOS";
+ 
+ /// The title of the window of the display on `port`: [`TITLE`], then " (port N)" for a port N
+ /// other than 0. The display's name is not in it.
+@@ -672,11 +672,11 @@ mod tests {
+     use super::*;
+ 
+-    /// "Reims vGPU", then the port when it is not 0
++    /// "Linux Subsystem for macOS", then the port when it is not 0
+     #[test]
+-    fn a_window_s_title_is_reims_vgpu_and_its_port() {
+-        assert_eq!(title(0), "Reims vGPU");
+-        assert_eq!(title(1), "Reims vGPU (port 1)");
+-        assert_eq!(title(7), "Reims vGPU (port 7)");
++    fn a_window_s_title_is_linux_subsystem_for_macos_and_its_port() {
++        assert_eq!(title(0), "Linux Subsystem for macOS");
++        assert_eq!(title(1), "Linux Subsystem for macOS (port 1)");
++        assert_eq!(title(7), "Linux Subsystem for macOS (port 7)");
+     }
+ 
+     /// Events go to the host's callbacks in order while the window lives; its end, inside the

@@ -208,7 +208,7 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!started) {
         CloseHandle(rd); CloseHandle(wr);
-        log("could not start reims-ctl: " + std::to_string(GetLastError()));
+        log("could not start the LSM runtime control: " + std::to_string(GetLastError()));
         return -1;
     }
     CloseHandle(wr);
@@ -235,7 +235,7 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    log("reims-ctl " + args + " -> " + std::to_string(code) + "\n" + acc.substr(acc.size() > 4000 ? acc.size() - 4000 : 0));
+    log("lsm-runtime " + args + " -> " + std::to_string(code) + "\n" + acc.substr(acc.size() > 4000 ? acc.size() - 4000 : 0));
     if (out) *out = acc;
     return static_cast<int>(code);
 }

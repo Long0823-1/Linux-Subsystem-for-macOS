@@ -14,11 +14,13 @@
 #include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/tcc_grant.hpp"
+#include "lsm/usb_devices_linux.hpp"
 #include "lsm/version.hpp"
 #include "lsm/vm_manager.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -178,7 +180,7 @@ void usage(){
   <<"  lsm compositor-verify   Show a synthetic rootless X11/Xwayland window briefly\n"
   <<"  lsm audio-verify        Verify PipeWire/PulseAudio PCM output path\n"
   <<"  lsm bench               Measure X11 frame present latency\n"
-  <<"  lsm reims <args...>     Run reims-ctl (doctor/create/start/show/command/...)\n"
+  <<"  lsm runtime <args...>   Run the LSM runtime control (doctor/create/start/show/command/...)\n"
   <<"  lsm smbios models       List SMBIOS models for generation\n"
   <<"  lsm smbios generate [--model iMac20,1] [--seed N]\n"
   <<"  lsm smbios show <config.plist>\n"
@@ -191,7 +193,7 @@ void usage(){
   <<"  lsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR] [--no-agent-iso]\n"
   <<"                          After a system-disk import the guest-agent ISO is built (if stale) and mounted automatically\n"
   <<"  lsm disk resize <image> <size-gib> [--allow-shrink]\n"
-  <<"  lsm vm inspect <vm-folder-or-lsm-root>  List LSM/reims-ctl VMs that can be imported\n"
+  <<"  lsm vm inspect <vm-folder-or-lsm-root>  List LSM VMs that can be imported\n"
   <<"  lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]\n"
   <<"                          [--cpus N] [--memory-mib N] [--display-mode window|desktop] [--no-agent-iso]\n"
   <<"                          Copy a complete LSM VM (disk/OpenCore/firmware/settings); source is never modified\n"
@@ -202,6 +204,10 @@ void usage(){
   <<"                          [--temporary|--permanent] [--boot-args TEXT --confirm-boot-args] [--queue]\n"
   <<"                          Adjust SIP after install; backup kept, applies at next start\n"
   <<"  lsm vm sip restore <name> [--queue]  Restore the original SIP setting (backup kept)\n"
+  <<"  lsm usb list            List host USB devices and passthrough selection\n"
+  <<"  lsm usb attach <key|vvvv:pppp|bus:address>  Give that USB device to macOS (remembered; reconnects on VM start/replug)\n"
+  <<"  lsm usb detach <key|vvvv:pppp|bus:address>  Return that USB device to Linux and forget the selection\n"
+  <<"  lsm usb grant-permission  Allow access to selected USB devices (installs a udev rule, asks for password)\n"
   <<"  lsm display-mode [window|desktop]  Rootless app windows or full macOS desktop\n"
   <<"  lsm display-backend [auto|x11|wayland]  Rootless window backend (Wayland = native xdg-shell)\n"
   <<"  lsm display-scale [auto|1|1.25|1.5|1.75|2]  Rootless display scale (auto = host monitor DPI)\n"
@@ -439,7 +445,7 @@ int main(int argc,char** argv){
    std::cout<<"audio device: "<<audio.device_name()<<" write="<<(ok?"ok":"failed")<<"\n";return ok?0:1;
  }
 
- if(cmd=="reims"){
+ if(cmd=="runtime"||cmd=="reims"){  // "reims" is a hidden compat alias
    std::string root=lsm::core::resolve_lsm_root();
    std::vector<fs::path> cand={fs::path(root)/"cache"/"cargo"/"bin"/"reims-ctl",fs::path(root)/"bin"/"reims-ctl"};
    if(const char*home=std::getenv("HOME");home&&*home){cand.push_back(fs::path(home)/".cargo"/"bin"/"reims-ctl");cand.push_back(fs::path(home)/".local"/"bin"/"reims-ctl");}
@@ -453,7 +459,7 @@ int main(int argc,char** argv){
      if(::access(deps.c_str(),F_OK)==0){
        const char*old=std::getenv("LD_LIBRARY_PATH");
        ::setenv("LD_LIBRARY_PATH",(deps+(old&&*old?":"+std::string(old):"")).c_str(),1);}}
-   // A plain `lsm reims start <vm>` is a normal start too: apply the
+   // A plain `lsm runtime start <vm>` is a normal start too: apply the
    // auto-boot guard so it cannot sit at a repair-temporary picker.
    if(argc>=3&&std::string(argv[2])=="start"){
      std::string vm;
@@ -1209,6 +1215,86 @@ int main(int argc,char** argv){
    std::cout<<"For auto-login / sleep suppression on this imported disk, run: "
               "lsm guest-session enable\n";
    return 0;
+ }
+
+ if(cmd=="usb"){
+   std::string sub=argc>=3?argv[2]:"list";
+   if(sub=="grant-permission"){
+     // Direct terminal route: read the persistent selection, stage
+     // the udev rule, install it with sudo (pkexec when no TTY).
+     std::string root=lsm::core::resolve_lsm_root();
+     fs::path cfg=fs::path(root)/"runtime"/"config";
+     std::ifstream f(cfg/"usb-passthrough.txt");
+     std::string text((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+     auto sel=lsm::runtime::usb_selection_parse(text);
+     if(sel.empty()){
+       std::cerr<<"No USB device is selected yet. Run 'lsm usb list', then "
+                  "'lsm usb attach <key>', then grant permission.\n";return 1;}
+     std::error_code ec;fs::create_directories(cfg,ec);
+     fs::path staged=cfg/"70-lsm-usb-passthrough.rules";
+     {std::ofstream o(staged,std::ios::trunc);o<<lsm::runtime::usb_udev_rules(sel);
+      if(!o){std::cerr<<"Could not stage the udev rule.\n";return 1;}}
+     std::string script="install -m 0644 \"$1\" /etc/udev/rules.d/70-lsm-usb-passthrough.rules && "
+       "udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --action=change";
+     std::vector<std::string> argv2;
+     if(::isatty(STDIN_FILENO))argv2={"sudo","/bin/sh","-c",script,"lsm-usb",staged.string()};
+     else argv2={"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()};
+     int rc=spawn_wait(argv2);
+     if(rc!=0){std::cerr<<"Installing the USB permission rule failed.\n";return 1;}
+     std::cout<<"USB access allowed for the selected devices. "
+                "If a device still cannot connect, unplug and replug it.\n";
+     return 0;
+   }
+   if(sub!="list"&&sub!="attach"&&sub!="detach"){
+     std::cerr<<"usage: lsm usb list|attach <key|vvvv:pppp|bus:address>|detach <key|vvvv:pppp|bus:address>|grant-permission\n";
+     return 2;}
+   if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
+   if(sub=="list"){
+     std::string j=http_request("GET","/api/usb/devices");
+     if(j.find("\"ok\":true")==std::string::npos){std::cout<<j<<"\n";return 1;}
+     auto field=[&](const std::string& obj,const std::string& key)->std::string{
+       std::string pat="\""+key+"\":\"";auto p=obj.find(pat);
+       if(p==std::string::npos)return {};p+=pat.size();
+       std::string o;for(;p<obj.size();++p){if(obj[p]=='\\'&&p+1<obj.size())o+=obj[++p];
+         else if(obj[p]=='"')break;else o+=obj[p];}return o;};
+     auto num=[&](const std::string& obj,const std::string& key)->std::string{
+       std::string pat="\""+key+"\":";auto p=obj.find(pat);
+       if(p==std::string::npos)return "0";p+=pat.size();
+       size_t e=p;while(e<obj.size()&&(std::isdigit((unsigned char)obj[e])))++e;
+       return obj.substr(p,e-p);};
+     bool any=false;
+     for(size_t s=0;;){
+       auto p=j.find("\"key\":\"",s);if(p==std::string::npos)break;
+       auto obj_start=j.rfind('{',p);auto obj_end=j.find('}',p);
+       std::string obj=j.substr(obj_start,obj_end-obj_start);
+       any=true;
+       unsigned vendor=std::stoul(num(obj,"vendor")),product=std::stoul(num(obj,"product"));
+       std::string name=field(obj,"name"),mfr=field(obj,"manufacturer");
+       std::cout<<(obj.find("\"attached\":true")!=std::string::npos?"[connected] ":
+                   obj.find("\"selected\":true")!=std::string::npos?"[selected]  ":"            ")
+                <<lsm::runtime::usb_hex4(vendor)<<":"<<lsm::runtime::usb_hex4(product)<<"  "
+                <<(mfr.empty()?"":mfr+" ")<<(name.empty()?"(unnamed device)":name)
+                <<"  bus "<<num(obj,"bus")<<" addr "<<num(obj,"address")
+                <<"  "<<field(obj,"kind")
+                <<(obj.find("\"present\":false")!=std::string::npos?"  (not plugged in)":"")
+                <<(obj.find("\"writable\":false")!=std::string::npos&&
+                   obj.find("\"present\":false")==std::string::npos?"  (no permission)":"")
+                <<"\n            key: "<<field(obj,"key")<<"\n";
+       std::string err=field(obj,"error");
+       if(!err.empty())std::cout<<"            error: "<<err<<"\n";
+       s=obj_end;
+     }
+     if(!any)std::cout<<"No USB devices found (hubs are not listed).\n";
+     if(j.find("\"permission_needed\":true")!=std::string::npos)
+       std::cout<<"A selected device has no permission yet: run 'lsm usb grant-permission'.\n";
+     if(j.find("\"vm_running\":false")!=std::string::npos)
+       std::cout<<"macOS is not running; selected devices connect when it starts.\n";
+     return 0;
+   }
+   if(argc<4){std::cerr<<"usage: lsm usb "<<sub<<" <key|vvvv:pppp|bus:address>\n";return 2;}
+   std::string resp=http_request("POST","/api/usb/"+sub,argv[3]);
+   std::cout<<resp<<"\n";
+   return resp.find("\"ok\":true")!=std::string::npos?0:1;
  }
 
  if(cmd=="display-mode"){

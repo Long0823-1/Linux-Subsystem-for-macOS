@@ -561,7 +561,7 @@ async function openDesktop() {
   button.disabled = true;
   try {
     // The button toggles: in Desktop mode it returns to Window
-    // mode (Reims vGPU window hides again, rootless app windows
+    // mode (the Linux Subsystem for macOS desktop window hides again, rootless app windows
     // reappear) instead of only ever opening the desktop.
     if (state.displayMode === "desktop") {
       const r = await api("/api/settings/display-mode", { method: "POST", body: "window\n" });
@@ -1406,30 +1406,60 @@ $("auto-start-toggle").onclick = async () => {
 };
 async function refreshUsbDevices() {
   const list = $("usb-devices");
-  list.textContent = "Looking for Apple USB devices…";
+  list.textContent = "Looking for USB devices…";
   try {
     const r = await api("/api/usb/devices");
     if (!r.ok) { list.textContent = r.error || "USB support is unavailable."; return; }
     list.replaceChildren();
-    if (!r.devices.length) { list.textContent = "No iPhone, iPad or USB Bluetooth adapter found."; return; }
+    if (!r.devices.length) { list.textContent = "No USB devices found (hubs are not listed)."; return; }
+    const kinds = { apple: "Apple device", bluetooth: "Bluetooth adapter", wifi: "Wi-Fi adapter",
+      hid: "Keyboard/mouse/HID", storage: "Storage", audio: "Audio", video: "Camera/video",
+      network: "Network", printer: "Printer", wireless: "Wireless", other: "USB device" };
     for (const d of r.devices) {
       const row = document.createElement("div"); row.className = "row";
       const name = document.createElement("span");
-      const hex = (n) => (n ?? 0x05ac).toString(16).padStart(4, "0");
-      name.textContent = `${d.kind === "bluetooth" ? "Bluetooth adapter" : "Apple device"} · ${hex(d.vendor)}:${hex(d.product)} · ${d.bus}:${d.address}`;
+      const hex = (n) => (n ?? 0).toString(16).padStart(4, "0");
+      const label = [d.manufacturer, d.name].filter(Boolean).join(" ") || kinds[d.kind] || "USB device";
+      const state = d.attached ? " · connected to macOS"
+        : d.present === false ? " · selected, not plugged in"
+        : d.selected ? " · selected (connects when macOS runs)" : "";
+      const perm = d.present !== false && !d.writable ? " · no permission yet" : "";
+      name.textContent = `${label} · ${kinds[d.kind] || d.kind} · ${hex(d.vendor)}:${hex(d.product)}` +
+        (d.present === false ? "" : ` · bus ${d.bus} addr ${d.address}`) + state + perm +
+        (d.error ? ` · ${d.error}` : "");
       const button = document.createElement("button"); button.className = "btn";
-      button.textContent = d.attached ? "Disconnect" : "Connect";
+      button.textContent = d.selected ? "Disconnect" : "Connect";
       button.onclick = async () => {
         button.disabled = true;
         try {
-          const result = await api(d.attached ? "/api/usb/detach" : "/api/usb/attach", {
-            method: "POST", body: `${d.bus} ${d.address} ${d.product} ${d.vendor ?? 1452}`
+          const result = await api(d.selected ? "/api/usb/detach" : "/api/usb/attach", {
+            method: "POST", body: d.key || `${d.bus} ${d.address} ${d.product} ${d.vendor ?? 1452}`
           });
           if (!result.ok) toast(result.error || "Couldn't change USB connection.", "bad");
+          else if (result.message) toast(result.message, "ok");
         } catch { toast("Couldn't change USB connection.", "bad"); }
         await refreshUsbDevices();
       };
       row.append(name, button); list.appendChild(row);
+    }
+    if (r.permission_needed) {
+      const row = document.createElement("div"); row.className = "row";
+      const note = document.createElement("span");
+      note.textContent = "A selected device can't be opened yet. Allow USB access once " +
+        "(installs a udev rule for the selected devices; asks for your password).";
+      const button = document.createElement("button"); button.className = "btn";
+      button.textContent = "Allow USB access…";
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const result = await api("/api/usb/grant-permission", { method: "POST" });
+          toast(result.ok ? (result.message || "USB access allowed.")
+                          : (result.error || "Couldn't allow USB access."),
+                result.ok ? "ok" : "bad");
+        } catch { toast("Couldn't allow USB access.", "bad"); }
+        await refreshUsbDevices();
+      };
+      row.append(note, button); list.appendChild(row);
     }
   } catch { list.textContent = "Couldn't list USB devices."; }
 }

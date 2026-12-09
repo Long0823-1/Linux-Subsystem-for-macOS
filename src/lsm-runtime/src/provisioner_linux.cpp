@@ -366,11 +366,11 @@ int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* ou
    }
  }
  if(reims_ctl_.empty()){
-   std::string why="reims-ctl runtime component is missing in "+root_+
+   std::string why="LSM runtime component is missing in "+root_+
      " (expected cache/cargo/bin/reims-ctl plus runtime/reims-ctl/qemu and prebuilt). "+
      "Re-run the LSM installer, or import the VM from its LSM root so the runtime assets are carried over, then try again.";
    if(out)*out=why;
-   log("reims-ctl unavailable: "+why);
+   log("LSM runtime unavailable: "+why);
    return 127;
  }
  std::vector<std::string> argv={reims_ctl_};argv.insert(argv.end(),args.begin(),args.end());
@@ -379,7 +379,7 @@ int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* ou
    captured="reims-ctl exited with code "+std::to_string(rc)+" and produced no output (binary: "+reims_ctl_+", LSM root: "+root_+"). Check that the reims/QEMU runtime assets are installed in this LSM root, then try again.";
  if(out)*out=captured;
  std::string joined;for(auto&a:args)joined+=a+" ";
- log("reims-ctl "+joined+"-> "+std::to_string(rc)+"\n"+captured);return rc;
+ log("lsm-runtime "+joined+"-> "+std::to_string(rc)+"\n"+captured);return rc;
 }
 int Provisioner::reims(const std::string& args,std::string* out) const {
  std::vector<std::string> argv;std::istringstream is(args);std::string tok;while(is>>tok)argv.push_back(tok);
@@ -760,7 +760,7 @@ void Provisioner::run(){
    std::string e;if(!save_fresh_install_state(root_,st,e)){finish_fail(e,"failed");return;}
  }
  if(reims_ctl_.empty()){
-   finish_fail("Linux runtime components are missing: reims-ctl is not installed. Run packaging/linux/install-reims.sh, then retry.","needs-password");
+   finish_fail("Linux Subsystem for macOS runtime components are missing. Run packaging/linux/install-lsm-runtime.sh, then retry.","needs-password");
    return;
  }
  auto host=core::probe_host_system(root_);
@@ -775,7 +775,7 @@ void Provisioner::run(){
      "--prev-lang",prev_lang,"--memory",std::to_string(ram/1024)+"G",
      "--cpus",std::to_string(cpus),"--ssh-port",std::to_string(ssh_port_),
      "--network","false","--audio","false"},&out);
-   if(rc!=0){finish_fail("reims-ctl create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.","needs-password");return;}
+   if(rc!=0){finish_fail("LSM runtime create failed (code "+std::to_string(rc)+"). See logs/provisioner.log.","needs-password");return;}
    std::string meta_err;vm_write_metadata(vm_dir_,"fresh-install",meta_err);
  }
  // OpenCore csr/boot-args options chosen in the Manager. Applied only to

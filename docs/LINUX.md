@@ -33,7 +33,7 @@ when a macOS installation completes. An isolated instance's shortcut
 embeds that instance's root/VM/ports and opens its Manager.
 
 Isolated instance (recommended entry point; existing VMs/disks are
-never touched, reims-vgpu runtime assets are reused read-only via
+never touched, LSM runtime assets are reused read-only via
 symlinks, and the instance gets its own root `~/.local/share/lsm-NAME`,
 VM `lsm-NAME` and ports, carried by `~/lsm-NAME.env`):
 
@@ -78,13 +78,13 @@ ctest --test-dir build-linux --output-on-failure
   `lsm-guest-agent` is auto-granted during setup / guest-agent install
   (no user toggle) and live rootless frames are verified.
 - WebDAV share of `$HOME` for the guest (`~/Linux/home`), token-protected.
-- Provisioning asset discovery and `reims-ctl` invocation when a Linux
+- Provisioning asset discovery and LSM runtime invocation when a Linux
   runtime is installed.
 
 ## Runtime assets still required for macOS
 
-This repository does not contain the macOS runtime: Linux `reims-ctl` /
-`reims-util`, the reims-vgpu custom QEMU, prebuilt GPU ROM/kexts,
+This repository does not contain the macOS runtime: the LSM runtime
+control, the custom QEMU, prebuilt GPU ROM/kexts,
 OpenCore/OVMF images, a provisioned macOS disk, or the guest account/agent.
 Without them LSM starts, the Manager and setup plan work, and setup fails
 explicitly naming the missing component instead of pretending to install.
@@ -101,7 +101,7 @@ runtime/reims-ctl/vms/lsm-default/{disk.qcow2,opencore.qcow2,OVMF_CODE.fd,OVMF_V
 Overrides: `LSM_QEMU_BINARY`, `LSM_SYSTEM_DISK`, `LSM_OPENCORE_DISK`,
 `LSM_OVMF_CODE`, `LSM_OVMF_VARS`, `LSM_QMP_SOCKET`, `LSM_DISPLAY`
 (`none|gtk|sdl|vnc`), `LSM_AUDIO` (`none|pa|pipewire|alsa|sdl`),
-`LSM_REIMS_VGPU=0` for a standard-QEMU VGA guest, `LSM_HEADLESS=0`,
+`LSM_GPU=0` for a standard-QEMU VGA guest, `LSM_HEADLESS=0`,
 `LSM_GUEST_SSH_TARGET`/`LSM_GUEST_SSH_KEY` for SSH app launch fallback.
 
 System packages for a standard QEMU guest on Arch: `qemu-system-x86`,
@@ -127,35 +127,43 @@ headless-to-desktop restart. Not yet verified / not yet working:
 - Tray icon (StatusNotifier) is not implemented; use the Manager window,
   `.desktop` entries, or `systemctl --user` for the daemon.
 - Distributions other than Arch Linux are untested.
+- No Wi-Fi/Bluetooth emulation (QEMU has none): the guest network is
+  virtio-net Ethernet, so AirDrop/Handoff need a real USB/PCIe radio
+  passed through plus a macOS driver for its chip. See
+  [WIRELESS.md](WIRELESS.md).
 
-## reims-vgpu runtime (QEMU + GPU)
+## Linux Subsystem for macOS runtime (QEMU + GPU)
 
-QEMU on Linux is the reims-vgpu custom QEMU, x86_64 only; ARM64 QEMU / arm64 macOS guests are out of scope. Build it with:
+QEMU on Linux is the LSM custom QEMU, x86_64 only; ARM64 QEMU / arm64 macOS guests are out of scope. Build it with:
 
 ```sh
-packaging/linux/install-reims.sh
+packaging/linux/install-lsm-runtime.sh
 ```
 
-This clones https://github.com/steelbrain/reims-vgpu (to `~/reims-vgpu`,
-override `LSM_REIMS_SRC`) and runs its `scripts/install-ctl.sh --yes`
-with `XDG_DATA_HOME=$LSM_ROOT/runtime`, `XDG_CACHE_HOME=$LSM_ROOT/cache`
-and `CARGO_INSTALL_ROOT=$LSM_ROOT/cache/cargo`, so `reims-ctl`, the custom
-QEMU and the GPU library land in the layout above. The upstream installer
-may ask to install distro packages (sudo pacman) and Rust (rustup).
-Walkthrough: https://reims-vgpu.com/#walkthrough
+This fetches the upstream graphics-runtime sources (see
+THIRD_PARTY_NOTICES.md; checkout override `LSM_RUNTIME_SRC`) and runs
+their build script with `XDG_DATA_HOME=$LSM_ROOT/runtime`,
+`XDG_CACHE_HOME=$LSM_ROOT/cache` and
+`CARGO_INSTALL_ROOT=$LSM_ROOT/cache/cargo`, so the runtime control,
+the custom QEMU and the GPU library land in the layout above (the
+internal directory/binary names in that layout are upstream's and
+unchanged). The upstream installer may ask to install distro
+packages (sudo pacman) and Rust (rustup). LSM patches applied on top
+include the desktop window title ("Linux Subsystem for macOS") and
+the 120 Hz guest refresh allowance.
 
 LSM then drives it directly:
 
 ```sh
-lsm reims doctor
-lsm reims create lsm-default --macos tahoe
-lsm reims start lsm-default
-lsm reims show lsm-default
-lsm reims command lsm-default
+lsm runtime doctor
+lsm runtime create lsm-default --macos tahoe
+lsm runtime start lsm-default
+lsm runtime show lsm-default
+lsm runtime command lsm-default
 ```
 
-The daemon exposes `/api/reims/doctor|list|show|command`, and setup
-provisioning runs `reims-ctl create lsm-default --macos tahoe ...`.
+The daemon exposes `/api/runtime/doctor|list|show|command`, and setup
+provisioning creates `lsm-default` through the same runtime control.
 
 ## OpenCore SMBIOS
 
@@ -273,7 +281,7 @@ Like Parallels' Coherence vs full-screen desktop:
   scale 1.65, logical 2327x1309, guest display 1848x1019 pt).
   Display scale (`rootless_scale=`, Auto/manual) follows the host monitor DPI per window (wp_fractional_scale + wp_viewport on Wayland, wl_output scale fallback, Xft.dpi on X11), converts input/resize coordinates by the resulting zoom, and is shown with host/effective/guest-density values in VM Settings.
 - `desktop` mode: the whole macOS desktop in one window
-  (`reims-ctl start` with its display window). Rootless windows are
+  (started with its "Linux Subsystem for macOS" display window). Rootless windows are
   never shown in this mode: switching to `desktop` hides existing
   rootless windows immediately (host surfaces destroyed/unmapped,
   tracked guest windows kept), blocks new ones, and tells the guest
@@ -288,7 +296,7 @@ lsm display-mode desktop    # or: window
 The mode is saved in `runtime/config/linux-settings.txt`
 (`display_mode=`) and exposed at `GET/POST /api/settings/display-mode`.
 Switching while the VM runs is seamless and needs no VM restart:
-the VM always starts with its reims desktop window, Desktop mode
+the VM always starts with its desktop window, Desktop mode
 unminimizes/activates that window and hides rootless windows
 (guest capture stops), Window mode minimizes the desktop window
 and re-shows rootless windows. Guest windows, focus, input and
@@ -299,7 +307,7 @@ restart to gain the desktop window.
 ## Variable disk size and memory
 - Memory/CPUs: Manager settings or `POST /api/settings/resources`
   (`"<cpus> <memory_mib>"`); saved in settings and applied to the
-  reims-ctl VM with `reims-ctl set` — effective at next start.
+  VM through the LSM runtime control — effective at next start.
 - Disk: qcow2 is variable-size. Grow with
   `lsm disk resize <image> <size-gib>` (or `POST /api/disk/resize`
   with `path=`, `size_gib=`). Shrinking is refused unless
@@ -482,7 +490,7 @@ Daemon: `GET /api/smbios/esp-show`, `POST /api/smbios/esp-apply`
 ## Importing a VM created by LSM
 
 The setup wizard's import step accepts either a disk image or a
-complete LSM/reims-ctl VM: choose **LSM VM folder** and pick a VM
+complete LSM VM: choose **LSM VM folder** and pick a VM
 folder (containing `vm.toml`) or an LSM root — when the root contains
 several VMs (`runtime/reims-ctl/vms/*`) you choose which one. The
 system disk (including an absolute/external `disk =` path in

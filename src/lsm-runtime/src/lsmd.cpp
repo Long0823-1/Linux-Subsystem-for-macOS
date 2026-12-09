@@ -330,7 +330,7 @@ struct ProvisionState {
             stage = "Downloading macOS installer from Apple...";
             if (percent < 35) percent = 35;
         } else if (line.find("OpenCore") != std::string::npos || line.find("opencore") != std::string::npos) {
-            stage = "Configuring OpenCore & reims-vgpu Metal drivers...";
+            stage = "Configuring OpenCore & LSM Metal drivers...";
             if (percent < 65) percent = 65;
         } else if (line.find("disk") != std::string::npos || line.find("qcow2") != std::string::npos || line.find("Creating") != std::string::npos) {
             stage = "Allocating APFS virtual disk on " + lsm::core::resolve_lsm_root() + "...";
@@ -1426,7 +1426,7 @@ int main() {
                 "$vmDir='" + lsm_root + "\\runtime\\reims-ctl\\vms\\lsm-default'; "
                 "if (Test-Path $vmDir) { Remove-Item -Recurse -Force $vmDir }; "
                 "Write-Host 'Deleted lsm-default cleanly (cached installers preserved).'\"";
-            bool ok = provision.start_command(cmd, "Stopping QEMU and removing lsm-default via reims-ctl delete...");
+            bool ok = provision.start_command(cmd, "Stopping QEMU and removing lsm-default...");
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/setup/frame") {
             lsm::core::QmpUnixClient qmp;

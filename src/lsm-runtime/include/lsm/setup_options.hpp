@@ -106,7 +106,7 @@ std::vector<std::string> missing_reims_runtime_assets(
 
 // Make root able to start VMs: repair dangling/incomplete asset links,
 // carry assets from preferred_source or another LSM root found on this
-// machine, and as a last resort run the bundled install-reims.sh to
+// machine, and as a last resort run the bundled install-lsm-runtime.sh to
 // fetch/build them. Existing destination entries are preserved unless
 // they are dangling links. progress receives human-readable stages.
 bool ensure_reims_runtime_assets(

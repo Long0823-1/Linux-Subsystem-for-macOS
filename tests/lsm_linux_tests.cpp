@@ -17,6 +17,7 @@
 #include "lsm/updater.hpp"
 #include "lsm/vm_manager.hpp"
 #include "lsm/webdav_server.hpp"
+#include "lsm/usb_devices_linux.hpp"
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstring>
@@ -153,6 +154,8 @@ int main(){
  {std::ofstream(cfg.system_disk)<<"x";std::ofstream(cfg.opencore_disk)<<"x";}
  auto argv=vm.build_qemu_argv(cfg);std::string joined;for(auto&a:argv)joined+=a+" ";
  CHECK(joined.find("-accel kvm")!=std::string::npos);
+ // QEMU window/process title is the LSM name, not the VM name.
+ CHECK(joined.find("-name Linux Subsystem for macOS ")!=std::string::npos);
  CHECK(joined.find("reims-graphics-pci")!=std::string::npos);
  CHECK(joined.find("hostfwd=tcp:127.0.0.1:2222-:22")!=std::string::npos);
  CHECK(vm.build_qemu_command(cfg).find("qemu-system-x86_64")!=std::string::npos);
@@ -1133,6 +1136,86 @@ int main(){
    CHECK(restore_temporary_csr(new_root,e,restored));  // permanent: clear only
    CHECK(!restored);
    CHECK(!load_temporary_csr_state(new_root,back));
+ }
+ // USB passthrough candidates: Apple + Bluetooth (device- or
+ // interface-class e0/01/01) + Wi-Fi (ieee80211 child); hubs and
+ // unrelated devices are excluded. Fixture mirrors a real host with a
+ // Realtek Bluetooth dongle and a Realtek USB Wi-Fi adapter.
+ {
+   auto sysfs=root/"sysfs-usb";fs::create_directories(sysfs);
+   auto dev=[&](const std::string& name,const std::string& vendor,const std::string& product,
+                const std::string& bus,const std::string& addr,const std::string& cls,
+                const std::string& sub,const std::string& proto,const std::string& prod){
+     auto d=sysfs/name;fs::create_directories(d);
+     auto put=[&](const std::string& f,const std::string& v){std::ofstream(d/f)<<v<<"\n";};
+     put("idVendor",vendor);put("idProduct",product);put("busnum",bus);put("devnum",addr);
+     put("bDeviceClass",cls);put("bDeviceSubClass",sub);put("bDeviceProtocol",proto);
+     if(!prod.empty())put("product",prod);
+     return d;
+   };
+   dev("1-4","2c0a","8761","1","2","e0","01","01","Bluetooth Radio");
+   auto wifi=dev("1-8.2","35bc","0108","1","6","00","00","00","802.11ax WLAN Adapter");
+   fs::create_directories(wifi/"1-8.2:1.0"/"ieee80211"/"phy0");
+   {std::ofstream(wifi/"1-8.2:1.0"/"bInterfaceClass")<<"ff\n";
+    std::ofstream(wifi/"1-8.2:1.0"/"bInterfaceSubClass")<<"ff\n";
+    std::ofstream(wifi/"1-8.2:1.0"/"bInterfaceProtocol")<<"ff\n";}
+   // Interface-class-only Bluetooth (composite device, class ef).
+   auto bt2=dev("1-9","0a5c","21e8","1","9","ef","02","01","");
+   fs::create_directories(bt2/"1-9:1.0");
+   {std::ofstream(bt2/"1-9:1.0"/"bInterfaceClass")<<"e0\n";
+    std::ofstream(bt2/"1-9:1.0"/"bInterfaceSubClass")<<"01\n";
+    std::ofstream(bt2/"1-9:1.0"/"bInterfaceProtocol")<<"01\n";}
+   dev("1-10","05ac","12a8","1","10","00","00","00","iPhone");
+   dev("1-8","0bda","5411","1","3","09","00","02","4-Port USB 2.0 Hub");
+   dev("1-8.1.3","046d","c08b","1","11","00","00","00","USB Receiver");
+   auto found=lsm::runtime::enumerate_usb_passthrough_devices(sysfs);
+   CHECK(found.size()==4);
+   if(found.size()==4){
+     CHECK(found[0].kind=="bluetooth"&&found[0].vendor==0x2c0a&&found[0].product==0x8761);
+     CHECK(found[0].name=="Bluetooth Radio");
+     CHECK(found[1].kind=="wifi"&&found[1].vendor==0x35bc&&found[1].address==6);
+     CHECK(found[2].kind=="bluetooth"&&found[2].vendor==0x0a5c);
+     CHECK(found[3].kind=="apple"&&found[3].vendor==0x05ac);
+   }
+   CHECK(lsm::runtime::enumerate_usb_passthrough_devices(root/"no-such-dir").empty());
+ }
+ // General USB passthrough: every non-hub device is listed with a
+ // persistent identity (serial when meaningful, else physical port),
+ // the selection round-trips, and udev rules cover exactly the
+ // selected vendor:product pairs.
+ {
+   auto sysfs=root/"sysfs-usb"; // fixture from the candidate test above
+   auto all=lsm::runtime::enumerate_usb_devices(sysfs.string(),"/nonexistent-dev-bus-usb");
+   CHECK(all.size()==5); // hub excluded, mouse receiver included
+   const lsm::runtime::UsbHostDevice* mouse=nullptr;
+   const lsm::runtime::UsbHostDevice* bt=nullptr;
+   for(auto&d:all){
+     if(d.vendor==0x046d)mouse=&d;
+     if(d.vendor==0x2c0a)bt=&d;
+     CHECK(!d.writable);
+     CHECK(d.qid==lsm::runtime::usb_qid_for_key(d.key));
+   }
+   CHECK(mouse&&mouse->key=="046d:c08b:p:1-8.1.3"); // no serial -> port path
+   CHECK(bt&&bt->kind=="bluetooth");
+   CHECK(lsm::runtime::usb_device_key(0x2109,0x2817,"000000000","1-13")=="2109:2817:p:1-13");
+   CHECK(lsm::runtime::usb_device_key(0x046d,0xc08b,"1173336D3531","1-8.1.3")==
+         "046d:c08b:s:1173336D3531");
+   std::map<std::string,std::string> sel{{"046d:c08b:s:1173336D3531","Logitech G502"},
+                                         {"046d:c08b:p:1-8.1.3","Receiver"},
+                                         {"2c0a:8761:p:1-4","Bluetooth Radio"}};
+   auto round=lsm::runtime::usb_selection_parse(lsm::runtime::usb_selection_serialize(sel));
+   CHECK(round==sel);
+   CHECK(lsm::runtime::usb_selection_parse("# comment\n\ngarbage\n").empty());
+   std::string rules=lsm::runtime::usb_udev_rules(sel);
+   CHECK(rules.find("ATTRS{idVendor}==\"046d\"")!=std::string::npos);
+   CHECK(rules.find("ATTRS{idVendor}==\"2c0a\"")!=std::string::npos);
+   CHECK(rules.find("TAG+=\"uaccess\"")!=std::string::npos);
+   CHECK(!lsm::runtime::usb_host_driver_bound("1-8.1.3",sysfs.string()));
+   {auto iface=sysfs/"1-8.1.3"/"1-8.1.3:1.0";fs::create_directories(iface);
+    std::error_code sec;fs::create_directory_symlink("/sys/bus/usb/drivers/hid-generic",iface/"driver",sec);
+    CHECK(lsm::runtime::usb_host_driver_bound("1-8.1.3",sysfs.string()));}
+   // Same vendor:product selected twice -> one rule.
+   CHECK(rules.find("046d",rules.find("046d")+4)==std::string::npos);
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

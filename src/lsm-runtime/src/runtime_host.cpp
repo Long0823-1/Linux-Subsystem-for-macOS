@@ -63,7 +63,7 @@ int RuntimeHost::reims(const std::string& args, std::string* out) const {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << "reims-ctl " << args << " -> " << code << "\n" << acc << "\n";
+    std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << "lsm-runtime " << args << " -> " << code << "\n" << acc << "\n";
     if (out) *out = acc;
     return static_cast<int>(code);
 }

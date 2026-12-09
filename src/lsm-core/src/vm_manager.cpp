@@ -27,7 +27,7 @@ VmManager::~VmManager() {
 std::string VmManager::build_qemu_command(const VmConfig& cfg) const {
     std::ostringstream cmd;
     cmd << "\"" << cfg.qemu_binary << "\" "
-        << "-name \"" << cfg.name << "\" "
+        << "-name \"Linux Subsystem for macOS\" "
         << "-machine q35,memory-backend=ram,max-ram-below-4g=1G "
         << "-object memory-backend-ram,id=ram,size=" << cfg.ram_mb << "M,share=on ";
 

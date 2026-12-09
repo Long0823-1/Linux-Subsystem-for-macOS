@@ -6,7 +6,7 @@
 # Builds and installs the program into ~/.local (binaries + Manager assets;
 # existing VMs/disks are never touched), prepares an isolated instance
 # (own LSM root, VM name and ports) that reuses the already-built
-# reims-vgpu runtime assets read-only via symlinks when present, starts its
+# LSM runtime assets read-only via symlinks when present, starts its
 # daemon, and opens the Manager setup page where account name, display
 # name, password, language, region, keyboard and time zone are entered
 # freely before the fresh install runs to the macOS desktop.
@@ -62,7 +62,7 @@ if [ -d "$OLD/runtime/reims-ctl/qemu" ]; then
     [ -e "$OLD/cache/cargo/bin/$b" ] && ln -sfn "$OLD/cache/cargo/bin/$b" "$ROOT/cache/cargo/bin/$b"
   done
 else
-  echo "    reims-vgpu runtime not found under $OLD; run packaging/linux/install-reims.sh first" >&2
+  echo "    LSM runtime not found under $OLD; run packaging/linux/install-lsm-runtime.sh first" >&2
 fi
 
 ENV_FILE="$HOME/lsm-$NAME.env"

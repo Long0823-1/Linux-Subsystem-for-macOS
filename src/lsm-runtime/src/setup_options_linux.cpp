@@ -972,17 +972,17 @@ std::vector<std::string> missing_reims_runtime_assets(
   if (!executable_file(r / "cache/cargo/bin/reims-ctl") &&
       !executable_file(r / "runtime/reims-ctl/bin/reims-ctl") &&
       !executable_file(r / "bin/reims-ctl"))
-    missing.push_back("reims-ctl");
+    missing.push_back("LSM runtime control");
   if (!executable_file(
           r / "runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"))
-    missing.push_back("QEMU (runtime/reims-ctl/qemu/current)");
+    missing.push_back("QEMU");
   if (!has_prebuilt_rom(r))
-    missing.push_back("reims prebuilt GPU ROM (runtime/reims-ctl/prebuilt)");
+    missing.push_back("prebuilt GPU ROM");
   std::error_code ec;
   if (!fs::is_directory(r / "runtime/reims-ctl/ambrosia", ec))
-    missing.push_back("ambrosia (runtime/reims-ctl/ambrosia)");
+    missing.push_back("ambrosia firmware");
   if (!fs::is_regular_file(r / "runtime/reims-ctl/install.toml", ec))
-    missing.push_back("install.toml (runtime/reims-ctl/install.toml)");
+    missing.push_back("runtime install record");
   return missing;
 }
 
@@ -1107,7 +1107,7 @@ bool ensure_reims_runtime_assets(
   }
   if (status.missing.empty()) {
     status.ready = true;
-    status.detail = "reims runtime assets are ready in " + dest.string();
+    status.detail = "LSM runtime assets are ready in " + dest.string();
     return true;
   }
   auto report = [&progress](const std::string& line) {
@@ -1136,7 +1136,7 @@ bool ensure_reims_runtime_assets(
     if (missing_reims_runtime_assets(source.string()).size() >=
         status.missing.size())
       continue;
-    report("Carrying reims runtime assets from " + source.string());
+    report("Carrying LSM runtime assets from " + source.string());
     std::string carry_error;
     if (!carry_reims_runtime_assets(source.string(), dest.string(),
                                     carry_error) ||
@@ -1162,21 +1162,24 @@ bool ensure_reims_runtime_assets(
   }
 
   // Last resort: fetch/build the runtime into this root.
+  // install-reims.sh is the pre-rename name; existing installs may
+  // still carry only that copy, so it stays as a fallback.
   std::vector<fs::path> scripts;
-  scripts.push_back(exe_dir_path() / "../share/lsm/install-reims.sh");
-  scripts.push_back(dest / "share/lsm/install-reims.sh");
-  if (const char* home = std::getenv("HOME"); home && *home) {
-    scripts.push_back(fs::path(home) /
-                      ".local/share/lsm/install-reims.sh");
-    scripts.push_back(fs::path(home) /
-                      ".local/share/lsm-src/packaging/linux/install-reims.sh");
+  for (const char* name : {"install-lsm-runtime.sh", "install-reims.sh"}) {
+    scripts.push_back(exe_dir_path() / "../share/lsm" / name);
+    scripts.push_back(dest / "share/lsm" / name);
+    if (const char* home = std::getenv("HOME"); home && *home) {
+      scripts.push_back(fs::path(home) / ".local/share/lsm" / name);
+      scripts.push_back(fs::path(home) /
+                        ".local/share/lsm-src/packaging/linux" / name);
+    }
+    scripts.push_back(fs::current_path() / "packaging/linux" / name);
   }
-  scripts.push_back(fs::current_path() / "packaging/linux/install-reims.sh");
   for (auto& script : scripts) {
     std::error_code ec;
     fs::path normalized = fs::weakly_canonical(script, ec);
     if (!fs::is_regular_file(normalized, ec)) continue;
-    report("Fetching/building missing reims runtime components with " +
+    report("Fetching/building missing LSM runtime components with " +
            normalized.string() + " (this can take a while)");
     std::string tail;
     int rc = run_install_reims(normalized, dest, progress, tail);
@@ -1195,7 +1198,7 @@ bool ensure_reims_runtime_assets(
     }
     error = "Could not repair missing LSM runtime components (" +
             join_missing(status.missing) + ") in " + dest.string() +
-            ": install-reims.sh exited with code " + std::to_string(rc) +
+            ": install-lsm-runtime.sh exited with code " + std::to_string(rc) +
             (tail.empty() ? std::string()
                           : ". Last output: " + tail) +
             " Check network/build tools, then try again.";
@@ -1204,7 +1207,7 @@ bool ensure_reims_runtime_assets(
   }
   error = "Missing LSM runtime components (" +
           join_missing(status.missing) + ") in " + dest.string() +
-          ", and no other LSM root or install-reims.sh was found to "
+          ", and no other LSM root or install-lsm-runtime.sh was found to "
           "repair them from. Re-run the LSM one-line installer, then "
           "try again.";
   status.detail = error;

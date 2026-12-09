@@ -16,6 +16,7 @@
 #include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/updater.hpp"
+#include "lsm/usb_devices_linux.hpp"
 #include "lsm/version.hpp"
 #include "lsm/vm_manager.hpp"
 #include "lsm/webdav_server.hpp"
@@ -42,6 +43,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 namespace fs=std::filesystem;
 namespace {
@@ -54,12 +56,26 @@ void on_signal(int){if(g_stop.exchange(true))std::_Exit(0);}
 std::string esc(const std::string& s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else o+=c;}return o;}
 std::string ok_json(bool ok,const std::string& extra=""){return std::string("{\"ok\":")+(ok?"true":"false")+extra+"}";}
 std::string err_json(const std::string& e){return "{\"ok\":false,\"error\":\""+esc(e)+"\"}";}
+// User-facing text carries the LSM name only: upstream runtime
+// output quoted into an error is rebranded on the way out (the raw
+// output stays in the logs for diagnosis).
+std::string rebrand_display(std::string s){
+ const std::pair<const char*,const char*> kMap[]={
+  {"Reims vGPU","Linux Subsystem for macOS"},{"reims-vgpu","LSM"},
+  {"ReimsGraphics","LSMGraphics"},{"reims-ctl","LSM runtime"},
+  {"reims-util","LSM runtime"},{"reims","LSM"},{"Reims","LSM"}};
+ for(auto&[from,to]:kMap){
+   std::string::size_type p=0;
+   while((p=s.find(from,p))!=std::string::npos){s.replace(p,std::string(from).size(),to);p+=std::string(to).size();}
+ }
+ return s;
+}
 std::string failure_detail(const std::string& out,int rc,const std::string& what){
- std::string detail=out;
+ std::string detail=rebrand_display(out);
  while(!detail.empty()&&(detail.back()=='\n'||detail.back()=='\r'||detail.back()==' '))detail.pop_back();
  if(!detail.empty())return detail;
  return what+" exited with code "+std::to_string(rc)+" and produced no output. "+
-        "Check that the reims/QEMU runtime assets are installed in the current LSM root, then try again.";
+        "Check that the LSM/QEMU runtime assets are installed in the current LSM root, then try again.";
 }
 std::string read_file(const fs::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());}
 std::string url_decode(const std::string& s){std::string o;for(size_t i=0;i<s.size();++i){if(s[i]=='%'&&i+2<s.size()&&std::isxdigit((unsigned char)s[i+1])&&std::isxdigit((unsigned char)s[i+2])){o+=static_cast<char>(std::stoi(s.substr(i+1,2),nullptr,16));i+=2;}else if(s[i]=='+')o+=' ';else o+=s[i];}return o;}
@@ -163,11 +179,21 @@ struct Daemon{
  lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
  Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;ExportJob export_job;std::thread export_thread;
  std::atomic<int> next_job{1};
- std::set<std::string> attached_usb;std::mutex mu;
+ std::mutex mu;
+ // USB passthrough: persistent selection (key -> display name),
+ // devices currently added to the running QEMU (key -> qid), the
+ // last attach error per key, and per-key retry backoff so a device
+ // that cannot be claimed is not retried (and re-claimed from the
+ // host) every tick.
+ std::map<std::string,std::string> usb_selected;
+ std::map<std::string,std::string> usb_attached;
+ std::map<std::string,std::string> usb_errors;
+ std::map<std::string,std::chrono::steady_clock::time_point> usb_retry_after;
+ std::mutex usb_mu;
  std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
-   load_settings();build_cfg();
+   load_settings();build_cfg();load_usb_selection();
  }
  fs::path config_dir()const{return fs::path(root)/"runtime"/"config";}
  void load_settings(){
@@ -236,10 +262,246 @@ struct Daemon{
    env("LSM_QEMU_BINARY",cfg.qemu_binary);env("LSM_SYSTEM_DISK",cfg.system_disk);env("LSM_OPENCORE_DISK",cfg.opencore_disk);
    env("LSM_OVMF_CODE",cfg.ovmf_code_path);env("LSM_OVMF_VARS",cfg.ovmf_vars_path);env("LSM_QMP_SOCKET",cfg.qmp_socket);
    env("LSM_DISPLAY",cfg.display_backend);env("LSM_AUDIO",cfg.audio_backend);
-   if(const char*v=(std::getenv("LSM_REIMS_VGPU")?std::getenv("LSM_REIMS_VGPU"):std::getenv("WSM_REIMS_VGPU")))cfg.enable_reims_vgpu=std::string(v)!="0";
+   if(const char*v=(std::getenv("LSM_GPU")?std::getenv("LSM_GPU"):(std::getenv("LSM_REIMS_VGPU")?std::getenv("LSM_REIMS_VGPU"):std::getenv("WSM_REIMS_VGPU"))))cfg.enable_reims_vgpu=std::string(v)!="0";
    if(const char*v=(std::getenv("LSM_HEADLESS")?std::getenv("LSM_HEADLESS"):std::getenv("WSM_HEADLESS")))cfg.headless=std::string(v)!="0";
    // Standard QEMU from PATH when the bundled custom QEMU is absent.
    if(!fs::exists(cfg.qemu_binary)&&has_cmd("qemu-system-x86_64"))cfg.qemu_binary="qemu-system-x86_64";
+ }
+ // ---- USB passthrough (see usb_devices_linux.hpp) ----
+ fs::path usb_selection_file()const{return config_dir()/"usb-passthrough.txt";}
+ void load_usb_selection(){
+   usb_selected=lsm::runtime::usb_selection_parse(read_file(usb_selection_file()));
+ }
+ void save_usb_selection_locked(){
+   std::error_code ec;fs::create_directories(config_dir(),ec);
+   fs::path file=usb_selection_file();fs::path tmp=file;tmp+=".tmp-lsm";
+   {std::ofstream f(tmp,std::ios::trunc);if(!f)return;
+    f<<lsm::runtime::usb_selection_serialize(usb_selected);f.close();if(!f){fs::remove(tmp,ec);return;}}
+   fs::rename(tmp,file,ec);if(ec)fs::remove(tmp,ec);
+ }
+ bool usb_qmp(const std::string& cmd,std::string& resp){
+   build_cfg();
+   lsm::core::QmpUnixClient qmp(cfg.qmp_socket);
+   return qmp.execute(cmd,resp,5000);
+ }
+ bool usb_vm_running(){
+   std::string resp;
+   return usb_qmp("{\"execute\":\"query-status\"}",resp);
+ }
+ // Reconcile usb_attached with the running QEMU (lsmd may have been
+ // restarted while the guest kept the device). HMP "info usb" lists
+ // each usb-host device with its id.
+ void usb_reconcile_locked(){
+   std::string resp;
+   if(!usb_qmp("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"info usb\"}}",resp)){
+     usb_attached.clear();return;
+   }
+   std::map<std::string,std::string> now;
+   for(auto&[key,name]:usb_selected){
+     (void)name;std::string qid=lsm::runtime::usb_qid_for_key(key);
+     if(resp.find(qid)!=std::string::npos)now[key]=qid;
+   }
+   usb_attached=now;
+ }
+ bool usb_attach_device_locked(const lsm::runtime::UsbHostDevice& d,std::string& err){
+   if(usb_attached.count(d.key))return true;
+   if(!d.writable){
+     err="No permission to open this USB device. Use 'Allow USB access' in LSM Manager "
+         "(or run: lsm usb grant-permission), then reconnect the device.";
+     usb_errors[d.key]=err;return false;
+   }
+   std::string cmd="{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\","
+     "\"bus\":\"xhci.0\",\"id\":\""+d.qid+"\",\"hostbus\":"+std::to_string(d.bus)+
+     ",\"hostaddr\":"+std::to_string(d.address)+
+     ",\"vendorid\":"+std::to_string(d.vendor)+
+     ",\"productid\":"+std::to_string(d.product)+"}}";
+   std::string resp;
+   if(usb_qmp(cmd,resp)){
+     // device_add also succeeds when libusb cannot claim the device
+     // (QEMU then waits as a dummy device; measured on Arch with a
+     // root-owned /dev/bus/usb node). A real claim detaches the host
+     // kernel driver, so verify that before reporting success.
+     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+     if(lsm::runtime::usb_host_driver_bound(d.sysfs_name)){
+       std::string ignored;
+       usb_qmp("{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+d.qid+"\"}}",ignored);
+       err="QEMU could not claim the device (the Linux driver is still bound). "
+           "This is usually permission: use 'Allow USB access' in LSM Manager "
+           "(or: lsm usb grant-permission), then reconnect the device.";
+       usb_errors[d.key]=err;return false;
+     }
+     usb_attached[d.key]=d.qid;usb_errors.erase(d.key);
+     daemon_log("usb: attached "+d.key+" ("+d.name+") to macOS");
+     return true;
+   }
+   err=resp.empty()?"macOS/QEMU is not running":resp;
+   if(err.find("permission")!=std::string::npos||err.find("Permission")!=std::string::npos||
+      err.find("LIBUSB_ERROR_ACCESS")!=std::string::npos)
+     err+=" — use 'Allow USB access' in LSM Manager (or: lsm usb grant-permission), then reconnect the device.";
+   usb_errors[d.key]=err;
+   return false;
+ }
+ bool usb_detach_key_locked(const std::string& key,std::string& err){
+   auto it=usb_attached.find(key);
+   if(it==usb_attached.end())return true;
+   std::string resp;
+   bool ok=usb_qmp("{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+it->second+"\"}}",resp);
+   // Device already gone from QEMU (unplugged, VM restarted) is the
+   // desired end state, not an error worth keeping the selection for.
+   if(ok||resp.find("not found")!=std::string::npos||resp.empty()){
+     usb_attached.erase(it);usb_errors.erase(key);
+     daemon_log("usb: detached "+key+" from macOS");
+     return true;
+   }
+   err=resp;return false;
+ }
+ // Periodic: attach selected devices that are present (VM start,
+ // replug), clean up after unplug. Never touches unselected devices.
+ void usb_tick(){
+   std::lock_guard<std::mutex> lk(usb_mu);
+   if(usb_selected.empty())return;
+   if(!usb_vm_running()){usb_attached.clear();return;}
+   usb_reconcile_locked();
+   auto devices=lsm::runtime::enumerate_usb_devices();
+   auto now=std::chrono::steady_clock::now();
+   for(auto&[key,name]:usb_selected){
+     (void)name;
+     const lsm::runtime::UsbHostDevice* found=nullptr;
+     for(auto&d:devices)if(d.key==key){found=&d;break;}
+     if(!found){
+       if(usb_attached.count(key)){std::string err;usb_detach_key_locked(key,err);}
+       continue;
+     }
+     if(usb_attached.count(key))continue;
+     auto retry=usb_retry_after.find(key);
+     if(retry!=usb_retry_after.end()&&now<retry->second)continue;
+     std::string err;
+     if(!usb_attach_device_locked(*found,err))
+       usb_retry_after[key]=now+std::chrono::seconds(30);
+   }
+ }
+ std::string usb_devices_json(){
+   std::lock_guard<std::mutex> lk(usb_mu);
+   bool running=usb_vm_running();
+   if(running)usb_reconcile_locked();else usb_attached.clear();
+   auto devices=lsm::runtime::enumerate_usb_devices();
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"vm_running\":"<<(running?"true":"false")<<",\"devices\":[";
+   bool first=true;bool any_unwritable_selected=false;
+   for(auto&d:devices){
+     bool selected=usb_selected.count(d.key)!=0;
+     if(selected&&!d.writable)any_unwritable_selected=true;
+     if(!first)o<<',';first=false;
+     o<<"{\"bus\":"<<d.bus<<",\"address\":"<<d.address
+      <<",\"vendor\":"<<d.vendor<<",\"product\":"<<d.product
+      <<",\"kind\":\""<<esc(d.kind)<<"\""
+      <<",\"name\":\""<<esc(d.name)<<"\",\"manufacturer\":\""<<esc(d.manufacturer)<<"\""
+      <<",\"serial\":\""<<esc(d.serial)<<"\",\"speed\":\""<<esc(d.speed)<<"\""
+      <<",\"port\":\""<<esc(d.sysfs_name)<<"\",\"key\":\""<<esc(d.key)<<"\""
+      <<",\"writable\":"<<(d.writable?"true":"false")
+      <<",\"selected\":"<<(selected?"true":"false")
+      <<",\"attached\":"<<(usb_attached.count(d.key)?"true":"false");
+     auto e=usb_errors.find(d.key);
+     if(e!=usb_errors.end())o<<",\"error\":\""<<esc(e->second)<<"\"";
+     o<<"}";
+   }
+   // Selected devices that are not plugged in right now stay visible
+   // so the user can see (and remove) the remembered selection.
+   for(auto&[key,name]:usb_selected){
+     bool present=false;for(auto&d:devices)if(d.key==key)present=true;
+     if(present)continue;
+     if(!first)o<<',';first=false;
+     unsigned v=lsm::runtime::usb_parse_hex(key.substr(0,4));
+     unsigned p=lsm::runtime::usb_parse_hex(key.substr(5,4));
+     o<<"{\"bus\":0,\"address\":0,\"vendor\":"<<v<<",\"product\":"<<p
+      <<",\"kind\":\"other\",\"name\":\""<<esc(name)<<"\",\"manufacturer\":\"\""
+      <<",\"serial\":\"\",\"speed\":\"\",\"port\":\"\",\"key\":\""<<esc(key)<<"\""
+      <<",\"writable\":false,\"selected\":true,\"attached\":false,\"present\":false}";
+   }
+   o<<"],\"permission_needed\":"<<(any_unwritable_selected?"true":"false")<<"}";
+   return o.str();
+ }
+ // Resolve an attach/detach request body to a device: the persistent
+ // key, "vvvv:pppp", "bus:address", or the legacy
+ // "<bus> <address> <product> [vendor]" form.
+ bool usb_resolve(const std::string& body,lsm::runtime::UsbHostDevice& out,std::string& err){
+   std::string want=lsm::runtime::usb_trim(body);
+   auto devices=lsm::runtime::enumerate_usb_devices();
+   for(auto&d:devices)if(d.key==want){out=d;return true;}
+   // Selected-but-absent device (detach): synthesize from the key.
+   if(usb_selected.count(want)){
+     out=lsm::runtime::UsbHostDevice{};
+     out.vendor=lsm::runtime::usb_parse_hex(want.substr(0,4));
+     out.product=lsm::runtime::usb_parse_hex(want.substr(5,4));
+     out.key=want;out.qid=lsm::runtime::usb_qid_for_key(want);
+     out.name=usb_selected[want];return true;
+   }
+   std::vector<const lsm::runtime::UsbHostDevice*> matches;
+   for(auto&d:devices){
+     std::string vp=lsm::runtime::usb_hex4(d.vendor)+":"+lsm::runtime::usb_hex4(d.product);
+     std::string ba=std::to_string(d.bus)+":"+std::to_string(d.address);
+     if(want==vp||want==ba)matches.push_back(&d);
+   }
+   if(matches.size()==1){out=*matches[0];return true;}
+   if(matches.size()>1){err="More than one USB device matches '"+want+"'; use the full key from 'lsm usb list'.";return false;}
+   unsigned bus=0,addr=0,product=0,vendor=0;std::istringstream in(want);
+   if(in>>bus>>addr>>product){
+     if(!(in>>vendor))vendor=0x05ac;
+     for(auto&d:devices)
+       if(d.bus==bus&&d.address==addr&&d.product==product&&d.vendor==vendor){out=d;return true;}
+   }
+   err="USB device not found: "+want+" (see 'lsm usb list')";
+   return false;
+ }
+ std::string usb_attach(const std::string& body,int& code){
+   std::lock_guard<std::mutex> lk(usb_mu);
+   lsm::runtime::UsbHostDevice d;std::string err;
+   if(!usb_resolve(body,d,err)){code=404;return err_json(err);}
+   if(d.bus==0){code=409;return err_json("That USB device is not plugged in right now.");}
+   std::string name=d.manufacturer.empty()?d.name:(d.name.empty()?d.manufacturer:d.manufacturer+" "+d.name);
+   usb_selected[d.key]=name;save_usb_selection_locked();
+   usb_retry_after.erase(d.key);
+   if(!usb_vm_running())
+     return ok_json(true,",\"selected\":true,\"attached\":false,\"pending\":true,"
+       "\"message\":\"Selected. It will be connected to macOS when the VM starts.\"");
+   usb_reconcile_locked();
+   if(usb_attach_device_locked(d,err))
+     return ok_json(true,",\"selected\":true,\"attached\":true");
+   code=409;
+   return err_json("Selected, but connecting now failed: "+err+
+     " LSM will keep retrying while macOS is running.");
+ }
+ std::string usb_detach(const std::string& body,int& code){
+   std::lock_guard<std::mutex> lk(usb_mu);
+   lsm::runtime::UsbHostDevice d;std::string err;
+   if(!usb_resolve(body,d,err)){code=404;return err_json(err);}
+   usb_selected.erase(d.key);save_usb_selection_locked();
+   usb_retry_after.erase(d.key);usb_errors.erase(d.key);
+   if(usb_vm_running())usb_reconcile_locked();
+   if(!usb_detach_key_locked(d.key,err)){code=409;return err_json("USB disconnect failed: "+err);}
+   return ok_json(true,",\"selected\":false,\"attached\":false");
+ }
+ // Install udev rules for the selected devices via pkexec (one GUI
+ // password prompt; never silent). The rule grants the seat user an
+ // ACL on exactly the selected vendor:product pairs.
+ std::string usb_grant_permission(int& code){
+   std::string rules;
+   {std::lock_guard<std::mutex> lk(usb_mu);
+    if(usb_selected.empty()){code=409;return err_json("Select a USB device first, then allow access for it.");}
+    rules=lsm::runtime::usb_udev_rules(usb_selected);}
+   if(!has_cmd("pkexec")){code=409;return err_json(
+     "pkexec is not available. Run 'lsm usb grant-permission' in a terminal instead.");}
+   std::error_code ec;fs::create_directories(config_dir(),ec);
+   fs::path staged=config_dir()/"70-lsm-usb-passthrough.rules";
+   {std::ofstream f(staged,std::ios::trunc);f<<rules;if(!f){code=500;return err_json("Could not stage the udev rule.");}}
+   std::string script="install -m 0644 \"$1\" /etc/udev/rules.d/70-lsm-usb-passthrough.rules && "
+     "udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --action=change";
+   std::string out;
+   int rc=run_argv({"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()},&out);
+   if(rc!=0){code=409;return err_json("Installing the USB permission rule failed or was cancelled: "+out);}
+   daemon_log("usb: udev permission rule installed for selected devices");
+   return ok_json(true,",\"message\":\"USB access allowed for the selected devices. "
+     "If a device still cannot connect, unplug and replug it.\"");
  }
  bool vm_exists()const{return fs::exists(cfg.system_disk);}
  std::string webdav_token(){
@@ -493,7 +755,7 @@ struct Daemon{
      std::string args="start "+cfg.name;
      int rc=provisioner.reims(args,&out);
      if(rc!=0){
-       err="Could not start macOS to open "+info.name+": "+failure_detail(out,rc,"reims-ctl start");
+       err="Could not start macOS to open "+info.name+": "+failure_detail(out,rc,"LSM runtime start");
        return false;
      }
      compositor.clear_windows();
@@ -632,9 +894,10 @@ struct Daemon{
    return static_cast<bool>(f);
  }
  // Seamless Desktop/Window switching: the VM always starts with
- // its reims desktop window (never headless outside fresh
+ // its desktop window (never headless outside fresh
  // install), and mode switches only hide/show host windows --
- // Desktop mode materialises the "Reims vGPU" window (unminimize,
+ // Desktop mode materialises the "Linux Subsystem for macOS"
+ // window (unminimize,
  // restore taskbar/pager/switcher presence, activate) and hides
  // rootless windows; Window mode hides the desktop window
  // completely (minimized plus skip-taskbar/pager/switcher, so it
@@ -652,7 +915,10 @@ struct Daemon{
      fs::path script=dir/"lsm-kwin-desktop.js";
      {std::ofstream f(script,std::ios::trunc);
       f<<"for (const w of workspace.windowList()) {\n"
-       <<"  if (w.resourceClass === 'reims-vgpu' || w.caption === 'Reims vGPU') {\n"
+       // Caption is the LSM window title (lsm-window-title.patch);
+       // the old caption and the internal resource class stay as
+       // matches so an unpatched runtime still switches.
+       <<"  if (w.resourceClass === 'reims-vgpu' || w.caption.startsWith('Linux Subsystem for macOS') || w.caption.startsWith('Reims vGPU')) {\n"
        <<"    w.skipTaskbar = "<<(visible?"false":"true")<<";\n"
        <<"    w.skipPager = "<<(visible?"false":"true")<<";\n"
        <<"    w.skipSwitcher = "<<(visible?"false":"true")<<";\n"
@@ -679,25 +945,31 @@ struct Daemon{
                "org.kde.kwin.Scripting.unloadScript",name});
      if(ok)return true;
    }
+   // Window title (lsm-window-title.patch); the old title stays in
+   // the pattern so an unpatched runtime still switches.
+   const char* title_re="^(Linux Subsystem for macOS|Reims vGPU)";
    if(has_cmd("xdotool")){
      // X11: unmap hides the window completely (no taskbar entry);
      // map + activate materialises it again for Desktop mode.
      if(!visible)
-       return run_argv({"xdotool","search","--name","Reims vGPU",
+       return run_argv({"xdotool","search","--name",title_re,
                         "windowunmap"})==0;
-     if(run_argv({"xdotool","search","--name","Reims vGPU",
+     if(run_argv({"xdotool","search","--name",title_re,
                   "windowmap"})!=0)return false;
-     return run_argv({"xdotool","search","--name","Reims vGPU",
+     return run_argv({"xdotool","search","--name",title_re,
                       "windowactivate"})==0;
    }
    if(has_cmd("kdotool")){
-     return run_argv({"kdotool","search","--name","Reims vGPU",
+     return run_argv({"kdotool","search","--name",title_re,
                       visible?"windowactivate":"windowminimize"})==0;
    }
    if(has_cmd("wmctrl")){
-     if(visible)return run_argv({"wmctrl","-a","Reims vGPU"})==0;
-     return run_argv({"wmctrl","-r","Reims vGPU","-b",
-                      "add,skip_taskbar,skip_pager,hidden"})==0;
+     for(const char* title:{"Linux Subsystem for macOS","Reims vGPU"}){
+       if(visible){if(run_argv({"wmctrl","-a",title})==0)return true;}
+       else if(run_argv({"wmctrl","-r",title,"-b",
+                         "add,skip_taskbar,skip_pager,hidden"})==0)return true;
+     }
+     return false;
    }
    return false;
  }
@@ -946,7 +1218,7 @@ struct Daemon{
        if(!stopped&&rc!=0){
          code=409;
          return err_json("Could not stop VM '"+name+"' before deletion: "+
-                         failure_detail(out,rc,"reims-ctl stop"));
+                         failure_detail(out,rc,"LSM runtime stop"));
        }
      }
      if(!stopped){
@@ -1290,7 +1562,7 @@ struct Daemon{
          "--memory",std::to_string(memory/1024)+"G","--cpus",std::to_string(cpus),
          "--ssh-port",std::to_string(cfg.ssh_forward_port),
          "--network","true","--audio","true"},&out);
-       if(rc!=0){fail("reims-ctl create failed (code "+std::to_string(rc)+"): "+out);return;}
+       if(rc!=0){fail("LSM runtime create failed (code "+std::to_string(rc)+"): "+out);return;}
      }
      // Replace the freshly created empty disk with the imported one.
      // The empty disk is kept as disk.qcow2.pre-import, never deleted.
@@ -1664,7 +1936,7 @@ struct Daemon{
       bool ok=false;for(auto a:allowed)if(rate==a)ok=true;
       if(!ok){code=400;return err_json("guest refresh rate must be one of auto, 60, 90, 120, 144, 240");}
       std::string out;int rc=provisioner.reims("set "+name+" --refresh-rate "+rate,&out);
-      if(rc!=0){code=409;return err_json("Could not save guest refresh rate: "+failure_detail(out,rc,"reims-ctl set"));}
+      if(rc!=0){code=409;return err_json("Could not save guest refresh rate: "+failure_detail(out,rc,"LSM runtime set"));}
     }
     if(kv.count("cpus")||kv.count("memory_mib")){
        std::string toml=read_file(dir/"vm.toml");
@@ -1679,7 +1951,7 @@ struct Daemon{
        }
        if(cpus<1||cpus>64||memory<1024||memory>262144){code=400;return err_json("CPU or memory value is out of range");}
        std::string out;int rc=provisioner.reims("set "+name+" --cpus "+std::to_string(cpus)+" --memory "+std::to_string(memory)+"M",&out);
-       if(rc!=0){code=409;return err_json("Could not save CPU/memory: "+failure_detail(out,rc,"reims-ctl set"));}
+       if(rc!=0){code=409;return err_json("Could not save CPU/memory: "+failure_detail(out,rc,"LSM runtime set"));}
        if(name==cfg.name){settings.cpus=static_cast<uint32_t>(cpus);settings.ram_mb=static_cast<uint32_t>(memory);save_settings();build_cfg();}
      }
      if(kv.count("hdd_gib")){
@@ -1835,7 +2107,7 @@ struct Daemon{
        if(rc==0&&running&&!wait_vm_stopped(name)){code=409;return err_json("VM did not stop in time; restart was not completed.");}
        if(rc==0)rc=provisioner.reims("start "+name,&out);
      }else{code=400;return err_json("action must be start, stop, restart, or desktop");}
-     if(rc!=0){code=409;return err_json("VM "+action+" failed for "+name+": "+failure_detail(out,rc,"reims-ctl "+action));}
+     if(rc!=0){code=409;return err_json("VM "+action+" failed for "+name+": "+failure_detail(out,rc,"LSM runtime "+action));}
      if(name==cfg.name){
        if(action=="stop")compositor.clear_windows();
        else {
@@ -2024,7 +2296,7 @@ struct Daemon{
      }
      set_display_mode("desktop");
      std::string show;int show_rc=provisioner.reims("show "+cfg.name,&show);
-     if(show_rc!=0){code=409;return err_json("Could not open the macOS desktop for "+cfg.name+": "+failure_detail(show,show_rc,"reims-ctl show"));}
+     if(show_rc!=0){code=409;return err_json("Could not open the macOS desktop for "+cfg.name+": "+failure_detail(show,show_rc,"LSM runtime show"));}
      bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
      bool headless=running&&show.find("running headless")!=std::string::npos;
      auto start_desktop=[&](const std::string& action)->std::string{
@@ -2033,7 +2305,7 @@ struct Daemon{
           code=409;return err_json("Queued SIP settings could not be applied before starting "+cfg.name+": "+sip_err);}}
        std::string ignored;provisioner.reims("set "+cfg.name+" --ssh-port "+std::to_string(cfg.ssh_forward_port),&ignored);
        std::string out;int rc=provisioner.reims("start "+cfg.name,&out);
-       if(rc!=0){code=409;return err_json("Could not start the macOS desktop for "+cfg.name+": "+failure_detail(out,rc,"reims-ctl start"));}
+       if(rc!=0){code=409;return err_json("Could not start the macOS desktop for "+cfg.name+": "+failure_detail(out,rc,"LSM runtime start"));}
        compositor.clear_windows();
        ensure_hostfwds(20);
        return ok_json(true,",\"display_mode\":\"desktop\",\"action\":\""+action+"\"");
@@ -2058,7 +2330,7 @@ struct Daemon{
        return "{\"ok\":false,\"needs_restart\":true,\"display_mode\":\"desktop\",\"error\":\"macOS is running headless; restart it to open the full desktop window.\"}";
      }
      std::string out;int rc=provisioner.reims("stop "+cfg.name,&out);
-     if(rc!=0){code=409;return err_json("Could not stop "+cfg.name+" to open the desktop: "+failure_detail(out,rc,"reims-ctl stop"));}
+     if(rc!=0){code=409;return err_json("Could not stop "+cfg.name+" to open the desktop: "+failure_detail(out,rc,"LSM runtime stop"));}
      for(int i=0;i<100;++i){
        std::string s;provisioner.reims("show "+cfg.name,&s);
        if(s.find("state         running")==std::string::npos&&s.find("state running")==std::string::npos)break;
@@ -2093,7 +2365,7 @@ struct Daemon{
          return ok_json(true,",\"display_mode\":\""+settings.display_mode
            +"\",\"agent_forward\":"+(fwd?"true":"false"));
        }
-       code=409;return err_json("Could not start "+cfg.name+": "+failure_detail(out,rc,"reims-ctl start"));
+       code=409;return err_json("Could not start "+cfg.name+": "+failure_detail(out,rc,"LSM runtime start"));
      }
      std::string err;
      if(vm.start(cfg,err)){compositor.clear_windows();ensure_hostfwds(20);return ok_json(true);}
@@ -2307,36 +2579,10 @@ struct Daemon{
    if(method=="POST"&&path=="/api/diagnostics/export"){
      std::string out=diagnostics();return ok_json(true,",\"path\":\""+esc(out)+"\"");
    }
-   if(path=="/api/usb/devices"){
-     std::ostringstream o;o<<"{\"ok\":true,\"devices\":[";bool first=true;std::error_code ec;
-     for(auto&e:fs::directory_iterator("/sys/bus/usb/devices",ec)){
-       std::string vendor=read_file(e.path()/"idVendor"),product=read_file(e.path()/"idProduct");
-       std::string bus=read_file(e.path()/"busnum"),addr=read_file(e.path()/"devnum");
-       if(vendor.empty()||product.empty()||bus.empty()||addr.empty())continue;
-       try{
-         unsigned v=std::stoul(vendor,nullptr,16),p=std::stoul(product,nullptr,16),b=std::stoul(bus),a=std::stoul(addr);
-         if(v!=0x05ac)continue;
-         std::string id=std::to_string(b)+"-"+std::to_string(a)+"-"+std::to_string(p);
-         if(!first)o<<',';first=false;
-         o<<"{\"bus\":"<<b<<",\"address\":"<<a<<",\"product\":"<<p<<",\"vendor\":"<<v
-          <<",\"kind\":\"apple\",\"attached\":"<<(attached_usb.count(id)?"true":"false")<<"}";
-       }catch(...){}
-     }
-     o<<"]}";return o.str();
-   }
-   if(method=="POST"&&(path=="/api/usb/attach"||path=="/api/usb/detach")){
-     unsigned bus=0,addr=0,product=0,vendor=0x05ac;std::istringstream in(body);
-     if(!(in>>bus>>addr>>product)){code=400;return err_json("expected '<bus> <address> <product> [vendor]'");}
-     in>>vendor;bool attach=path=="/api/usb/attach";
-     std::string qid="lsmusb_"+std::to_string(bus)+"_"+std::to_string(addr)+"_"+std::to_string(product);
-     std::string id=std::to_string(bus)+"-"+std::to_string(addr)+"-"+std::to_string(product);
-     std::string cmd=attach?
-       "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\""+qid+"\",\"hostbus\":"+std::to_string(bus)+",\"hostaddr\":"+std::to_string(addr)+",\"vendorid\":"+std::to_string(vendor)+",\"productid\":"+std::to_string(product)+"}}":
-       "{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+qid+"\"}}";
-     std::string resp;bool ok=vm.send_qmp_command(cmd,resp);
-     if(ok){if(attach)attached_usb.insert(id);else attached_usb.erase(id);return ok_json(true);}
-     code=409;return err_json("USB QMP operation failed (macOS/QEMU not running, or device permission denied): "+resp);
-   }
+   if(path=="/api/usb/devices")return usb_devices_json();
+   if(method=="POST"&&path=="/api/usb/attach")return usb_attach(body,code);
+   if(method=="POST"&&path=="/api/usb/detach")return usb_detach(body,code);
+   if(method=="POST"&&path=="/api/usb/grant-permission")return usb_grant_permission(code);
    if(method=="POST"&&path=="/api/compositor/test-window"){
      std::string err;if(!compositor.is_running()&&!compositor.start({},err)){code=409;return err_json(err);}
      lsm::proto::WindowDescriptor d{};d.window_id=0x57534d;d.bounds={100,100,640,400};d.visible=1;
@@ -2423,13 +2669,14 @@ struct Daemon{
      if(!lsm::runtime::smbios_read_opencore_qcow2(img,back,err)){code=500;return err_json(err);}
      return "{\"ok\":true,\"backup\":\""+esc(backup)+"\",\"smbios\":"+lsm::runtime::smbios_to_json(back)+"}";
    }
-   if(path=="/api/reims/doctor"||path=="/api/reims/show"||path=="/api/reims/command"||path=="/api/reims/list"){
-     std::string sub=path.substr(std::string("/api/reims/").size());
+   if(path=="/api/runtime/doctor"||path=="/api/runtime/list"||path=="/api/runtime/show"||path=="/api/runtime/command"||
+      path=="/api/reims/doctor"||path=="/api/reims/list"||path=="/api/reims/show"||path=="/api/reims/command"){  // /api/reims/* is a compat alias
+     std::string sub=path.substr(path.rfind('/')+1);
      std::string vm=query_get(query,"vm");if(vm.empty())vm=lsm::core::resolve_vm_name();
      std::string args=sub=="doctor"||sub=="list"?sub:sub+" "+vm;
      std::string out;int rc=provisioner.reims(args,&out);
-     if(rc==127){code=409;return err_json("reims-ctl is not installed; run packaging/linux/install-reims.sh");}
-     return std::string("{\"ok\":")+(rc==0?"true":"false")+",\"exit_code\":"+std::to_string(rc)+",\"output\":\""+esc(out)+"\"}";
+     if(rc==127){code=409;return err_json("The LSM runtime is not installed; run packaging/linux/install-lsm-runtime.sh");}
+     return std::string("{\"ok\":")+(rc==0?"true":"false")+",\"exit_code\":"+std::to_string(rc)+",\"output\":\""+esc(rebrand_display(out))+"\"}";
    }
 
    if(path=="/api/disk/inspect"){
@@ -2660,6 +2907,7 @@ struct Daemon{
      send_capture_density(true,reject_storm);
      if(g_stop)break;
      if(++tick%5==0)csr_restore_tick();
+     if(tick%3==1)usb_tick(); // attach selected USB devices (VM start / replug)
      if(g_stop)break;
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(settings.display_mode!="window")compositor.set_windows_visible(false);

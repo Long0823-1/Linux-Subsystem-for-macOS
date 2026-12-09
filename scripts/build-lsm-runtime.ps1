@@ -1,4 +1,4 @@
-# Builds steelbrain/reims-vgpu (metal2vulkan + reims-graphics-pci QEMU with WHPX)
+# Builds the Linux Subsystem for macOS runtime (Metal-to-Vulkan GPU + custom QEMU with WHPX); upstream source: see THIRD_PARTY_NOTICES.md
 # using the portable MSYS2 CLANG64 toolchain at F:\LSM\toolchains\msys64.
 # Uses --profile minimal for Rust to avoid extracting 55,000+ rust-docs HTML files on HDD.
 
@@ -36,10 +36,10 @@ if (-not $rustcOk) {
     if ($LASTEXITCODE -ne 0) { throw "rustup-init failed with exit code $LASTEXITCODE" }
 }
 
-Write-Host "==> Running reims-vgpu scripts/install-ctl.sh in F:/LSM/upstream/reims-vgpu ..."
+Write-Host "==> Building the LSM runtime ..."
 & $msysBash -lc 'export CARGO_HOME=/f/LSM/cache/cargo RUSTUP_HOME=/f/LSM/cache/rustup XDG_CACHE_HOME=/f/LSM/cache XDG_DATA_HOME=/f/LSM/runtime TMPDIR=/f/LSM/cache/tmp PATH="/f/LSM/cache/cargo/bin:$PATH" && cd /f/LSM/upstream/reims-vgpu && scripts/install-ctl.sh --yes'
 if ($LASTEXITCODE -ne 0) {
-    throw "reims-vgpu build failed with exit code $LASTEXITCODE"
+    throw "LSM runtime build failed with exit code $LASTEXITCODE"
 }
 
-Write-Host "==> reims-vgpu + QEMU WHPX build complete!"
+Write-Host "==> Linux Subsystem for macOS runtime + QEMU WHPX build complete!"

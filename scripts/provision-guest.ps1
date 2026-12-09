@@ -1,5 +1,5 @@
 # LSM One-Click Guest Provisioner
-# Uses the locally built reims-ctl to fetch macOS directly from Apple's servers
+# Uses the locally built LSM runtime control to fetch macOS directly from Apple's servers
 # (no proprietary Apple binaries are redistributed with LSM) onto F:\LSM\runtime\images,
 # and optionally deploys lsm-guest-agent into the running guest over SSH.
 param(
@@ -29,9 +29,9 @@ $reimsCtl = Get-Command reims-ctl -ErrorAction SilentlyContinue
 if (-not $reimsCtl) {
     $candidate = "F:\LSM\cache\cargo\bin\reims-ctl.exe"
     if (Test-Path $candidate) { $reimsCtl = $candidate }
-    else { throw "reims-ctl.exe not found yet. Wait for build-reims-vgpu.ps1 to finish." }
+    else { throw "LSM runtime control not found yet. Wait for build-lsm-runtime.ps1 to finish." }
 }
 
 $env:XDG_DATA_HOME = "F:\LSM\runtime"
-Write-Host "==> Provisioning macOS ($MacOsVersion) VM '$VmName' into F:\LSM\runtime via reims-ctl..."
+Write-Host "==> Provisioning macOS ($MacOsVersion) VM '$VmName' into F:\LSM\runtime via the LSM runtime..."
 & $reimsCtl create $VmName --macos $MacOsVersion --start

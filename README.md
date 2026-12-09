@@ -5,7 +5,7 @@
 > Forked from [WSM](https://github.com/mxhm11cr/WSM)
 > (Windows Subsystem for macOS) by mxhm11cr and contributors.
 > This fork retargets WSM to Linux: macOS runs in a QEMU/KVM x86_64
-> virtual machine with [reims-vgpu](https://github.com/steelbrain/reims-vgpu),
+> virtual machine with the Linux Subsystem for macOS graphics runtime,
 > and macOS apps are presented on the Linux desktop — as a full macOS
 > desktop or individual rootless windows (both verified;
 > see Status).
@@ -26,7 +26,7 @@ Verified on real hardware:
 - Fresh install with pre-entered account/locale settings, running
   headless (no macOS window shown) with progress in the Manager and via
   `lsm setup-progress --watch`, finishing on the macOS desktop.
-- reims-vgpu boot; macOS Tahoe desktop with audio, mouse, keyboard and
+- LSM runtime boot; macOS Tahoe desktop with audio, mouse, keyboard and
   GPU working; Manager/CLI; SMBIOS editing (including directly in the
   OpenCore ESP); disk-image import; variable memory/disk sizing.
 - Metal **compute** in the guest.
@@ -60,8 +60,8 @@ Verified on real hardware:
 - LSM VM import/export: a VM can be exported from VM Settings (or
   `lsm vm export <name> <dest-folder>`) as a portable `<name>.lsm-vm`
   folder — disk copied as-is, never converted, optionally including the
-  reims runtime — and re-imported with the LSM VM folder import. If an
-  import destination is missing reims-ctl/QEMU/prebuilt components,
+  LSM runtime — and re-imported with the LSM VM folder import. If an
+  import destination is missing LSM runtime/QEMU/prebuilt components,
   LSM repairs them automatically (from another LSM root on the machine,
   or by fetching/building them) before VM operations, with progress
   shown in the Manager.
@@ -81,8 +81,8 @@ Do not treat unverified items as finished features.
 
 - **Host**: Linux x86_64 with KVM (`/dev/kvm`). ARM64 guests are out
   of scope; QEMU is x86_64 only.
-- **Graphics**: [reims-vgpu](https://reims-vgpu.com/) custom QEMU and
-  GPU library, driven through `reims-ctl`.
+- **Graphics**: the Linux Subsystem for macOS graphics runtime —
+  a custom QEMU and GPU library, driven through `lsm runtime`.
 - **Boot**: OpenCore + OVMF. SMBIOS identity (product name, serial,
   MLB, UUID, ROM) is freely editable and can be auto-generated per
   Mac model.
@@ -116,7 +116,7 @@ kept; VM disks are not deleted):
 ### Installation requirements
 
 Host: Linux x86_64 with KVM (`/dev/kvm` accessible to your user), a
-Vulkan-capable GPU with a working Vulkan ICD (reims-vgpu renders through
+Vulkan-capable GPU with a working Vulkan ICD (the LSM graphics runtime renders through
 Vulkan), and a graphical session (Wayland/Xwayland or X11) for the
 Manager, full-desktop mode and rootless windows. ARM64 is out of scope;
 QEMU is x86_64 only.
@@ -126,8 +126,8 @@ QEMU is x86_64 only.
 | Software | Used for |
 |---|---|
 | `bash`, `sh`, coreutils, `tar`, `gzip` | installer and packaging scripts; `.img.gz` disk import; supplying QEMU host libraries |
-| `curl` | one-line installer, macOS/reims downloads, automatic repair downloads |
-| `git` | fetching LSM and reims-vgpu sources |
+| `curl` | one-line installer, macOS/runtime downloads, automatic repair downloads |
+| `git` | fetching LSM and LSM runtime sources |
 | C++ compiler (`g++` / GCC) | building LSM (`lsm`, `lsmd`, Manager glue) |
 | **CMake** | full install including the Manager (without it only an explicit CLI-only fallback build is possible) |
 | Qt6 Widgets + Qt6 WebEngine + Qt6 Network (development files) | Manager app and install dialog |
@@ -135,8 +135,8 @@ QEMU is x86_64 only.
 | `qemu-img` | disk-image inspect/import/resize, OpenCore ESP (SMBIOS) editing |
 | `mtools` (`mcopy`) | reading/writing `config.plist` in the OpenCore ESP |
 | `bsdtar` (libarchive) **or** `xorriso` | building the guest-agent ISO (`bsdtar` also extracts `.dmg`/app archives) |
-| QEMU host libraries: SPICE server, libslirp, libcacard | the custom reims QEMU binary links them; on Arch LSM can also supply them user-locally under `<LSM root>/deps` automatically |
-| Vulkan loader + GPU ICD (e.g. Mesa RADV/ANV) | reims-vgpu GPU rendering |
+| QEMU host libraries: SPICE server, libslirp, libcacard | the custom LSM QEMU binary links them; on Arch LSM can also supply them user-locally under `<LSM root>/deps` automatically |
+| Vulkan loader + GPU ICD (e.g. Mesa RADV/ANV) | LSM GPU rendering |
 | `libX11.so.6` (runtime library) | rootless X11/Xwayland backend and X11 clipboard, loaded dynamically |
 | `libwayland-client.so.0` (runtime library) | native Wayland rootless backend (xdg-shell), loaded dynamically; only needed for the Wayland/Auto-in-Wayland backend |
 | `libXrandr.so.2` (runtime library) | per-monitor geometry/DPI detection in the X11 rootless backend, loaded dynamically; without it X11 falls back to the global Xft.dpi scale |
@@ -158,10 +158,10 @@ QEMU is x86_64 only.
 
 #### Fetched / built automatically (not pre-installed by you)
 
-- **reims-vgpu runtime**: `reims-ctl`, the custom QEMU
-  (`qemu-system-x86_64`), GPU library, prebuilt ROM/kexts and ambrosia
-  are built by `packaging/linux/install-reims.sh` (upstream
-  `scripts/install-ctl.sh`, which may itself ask to install distro
+- **Linux Subsystem for macOS runtime**: the runtime control, the
+  custom QEMU (`qemu-system-x86_64`), GPU library, prebuilt ROM/kexts
+  and ambrosia are built by `packaging/linux/install-lsm-runtime.sh`
+  (the upstream build script, which may itself ask to install distro
   packages / Rust via sudo/rustup — Rust/`cargo` is therefore needed
   only for that build, not for LSM itself). If an import destination is
   missing these components, LSM repairs them automatically from another
@@ -215,7 +215,7 @@ without it, only an explicit CLI-only fallback build is possible and the
 Manager app is not installed.
 
 ```sh
-packaging/linux/install-reims.sh   # reims-ctl + custom QEMU/GPU library
+packaging/linux/install-lsm-runtime.sh   # LSM runtime + custom QEMU/GPU library
 packaging/linux/installer.sh       # build, install, isolated instance, setup
 lsm doctor
 lsm setup-progress --watch         # background install stage/elapsed progress
@@ -225,7 +225,7 @@ lsm setup-progress --watch         # background install stage/elapsed progress
 
 `installer.sh` never touches existing VMs/disks. It prepares an
 isolated instance — its own LSM root, VM name and ports — reusing
-already-built reims-vgpu runtime assets read-only via symlinks:
+already-built LSM runtime assets read-only via symlinks:
 
 ```sh
 packaging/linux/installer.sh --isolated NAME           # default: user-verify
@@ -297,7 +297,7 @@ please report Linux-specific problems here, not upstream.
 Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Original WSM code
 and documentation are copyright mxhm11cr and WSM contributors;
-third-party components (QEMU, reims-vgpu, and others) retain their
+third-party components (QEMU and others; see THIRD_PARTY_NOTICES.md) retain their
 own licenses.
 
 ## Support / 開発支援

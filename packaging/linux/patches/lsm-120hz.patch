@@ -12,9 +12,9 @@ measured 41-48 fps presented (Wayland, density 1.0) vs 30-35 at 60 Hz.
 - reims-vgpu: HeadlessScreen honours the set rate too (was window-only),
   so headless starts get the same guest rate.
 
-Applied by packaging/linux/install-reims.sh; set the rate per VM with
-lsmd's guest_refresh_rate setting (120 recommended) or
-`reims-ctl set <vm> --refresh-rate 120`.
+Applied by packaging/linux/install-lsm-runtime.sh; set the rate per
+VM with lsmd's guest_refresh_rate setting (120 recommended) or
+`lsm runtime set <vm> --refresh-rate 120`.
 
 diff --git a/crates/reims-ctl/src/qemu.rs b/crates/reims-ctl/src/qemu.rs
 index dc2ded25a..11ee4af1e 100644

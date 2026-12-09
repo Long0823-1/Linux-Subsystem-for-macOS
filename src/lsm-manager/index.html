@@ -135,7 +135,7 @@
               <option value="balanced">Balanced</option>
               <option value="performance">Performance</option>
             </select></div>
-          <div class="row"><div><div class="row-title">CPU pinning</div><div class="row-sub">Pins each QEMU vCPU thread to its own host core and keeps QEMU/reims helper threads on reserved cores. Raises rootless FPS on many-core hosts. Applies immediately.</div></div>
+          <div class="row"><div><div class="row-title">CPU pinning</div><div class="row-sub">Pins each QEMU vCPU thread to its own host core and keeps QEMU/LSM helper threads on reserved cores. Raises rootless FPS on many-core hosts. Applies immediately.</div></div>
             <select id="vm-cpu-pinning" aria-label="CPU pinning">
               <option value="on">On</option>
               <option value="off">Off</option>
@@ -161,7 +161,7 @@
         <div class="group-card">
           <div class="row"><div><div class="row-title">Export this VM</div><div class="row-sub" id="vm-export-note">Copies the VM folder, disk (as-is, no conversion), OpenCore/SMBIOS, OVMF/NVRAM and settings into a portable folder that LSM VM import can read. The source VM is not modified; stop it first.</div></div>
             <button class="btn primary" id="vm-export">Export VM…</button></div>
-          <div class="row"><div><div class="row-title">Include reims runtime</div><div class="row-sub">Also copy QEMU/reims-ctl/prebuilt components so the export can start without missing pieces.</div></div>
+          <div class="row"><div><div class="row-title">Include LSM runtime</div><div class="row-sub">Also copy the QEMU and LSM runtime components so the export can start without missing pieces.</div></div>
             <input id="vm-export-runtime" type="checkbox" checked></div>
           <div class="row" id="vm-export-progress-row" hidden><div><div class="row-title" id="vm-export-progress-title">Exporting…</div><div class="row-sub" id="vm-export-progress-detail">—</div></div></div>
         </div>
@@ -355,8 +355,8 @@
       <section class="group">
         <h3>USB devices</h3>
         <div class="group-card">
-          <div class="row"><div><div class="row-title">iPhone, iPad and Bluetooth (experimental)</div>
-            <div class="row-sub">Give an iPhone, iPad or a separate USB Bluetooth adapter to macOS. The Linux host can't use the device while it's connected to macOS. macOS works with Apple-compatible (Broadcom) Bluetooth adapters. AirDrop and iPhone Mirroring aren't available.</div></div>
+          <div class="row"><div><div class="row-title">Pass a USB device to macOS</div>
+            <div class="row-sub">Connect a specific USB device — storage, keyboard/mouse, audio, camera, iPhone/iPad, a Bluetooth/Wi-Fi adapter, and so on — to macOS. The selection is remembered and reconnects when macOS starts or the device is replugged; Disconnect returns it to Linux. The Linux host can't use the device while it's connected to macOS, so don't pass through the keyboard/mouse or network adapter you are using. QEMU can't emulate radios: Bluetooth/Wi-Fi pass the real adapter through, and macOS still needs a driver for its chip (Broadcom/CSR Bluetooth works by itself; most USB Wi-Fi chips have no macOS driver). AirDrop/Handoff additionally need AWDL Wi-Fi and the same Apple Account on both devices; iPhone Mirroring isn't available.</div></div>
             <button class="btn" id="usb-refresh">Refresh</button></div>
           <div id="usb-devices" aria-live="polite" class="row-sub"></div>
         </div>

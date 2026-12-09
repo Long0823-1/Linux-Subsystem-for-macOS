@@ -1,0 +1,249 @@
+#pragma once
+// Linux USB passthrough: enumerate host USB devices from sysfs, give a
+// user-selected device (any kind: storage, HID, audio, camera, Apple
+// devices, Bluetooth/Wi-Fi adapters, ...) to the macOS guest. QEMU
+// has no Bluetooth/Wi-Fi emulation, so a real adapter is also the
+// only way to give the guest a radio; whether macOS can drive it
+// depends on the chip (docs/WIRELESS.md). Listing is read-only: it
+// never opens, rebinds or claims a device.
+// user-selected device to the macOS guest through QEMU usb-host
+// (device_add/device_del on the xhci.0 bus), and remember the selection
+// so it is re-attached when the VM starts or the device is replugged.
+//
+// Identity: a device is remembered by vendor:product plus its serial
+// number when it has a meaningful one, otherwise by its physical port
+// path (sysfs name such as "1-8.1.2"). Bus/address numbers change on
+// replug, so they are only used for the immediate device_add.
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+namespace lsm::runtime {
+
+struct UsbHostDevice {
+    unsigned bus = 0, address = 0, vendor = 0, product = 0;
+    unsigned device_class = 0, device_subclass = 0, device_protocol = 0;
+    unsigned interface_class = 0; // first interface class when device class is 0
+    std::string manufacturer, name, serial, speed, sysfs_name;
+    bool bluetooth_interface = false, wifi_interface = false;
+    bool writable = false; // /dev/bus/usb/BBB/DDD openable read-write by this user
+    std::string key;       // persistent identity (see above)
+    std::string qid;       // QEMU device id derived from the key
+    std::string kind;      // apple, bluetooth, hid, storage, audio, video, network, printer, other
+};
+
+inline std::string usb_trim(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+    return s.substr(b);
+}
+inline std::string usb_read(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    return usb_trim(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
+}
+inline unsigned usb_parse_hex(const std::string& s) {
+    try { return s.empty() ? 0 : static_cast<unsigned>(std::stoul(s, nullptr, 16)); } catch (...) { return 0; }
+}
+inline unsigned usb_parse_dec(const std::string& s) {
+    try { return s.empty() ? 0 : static_cast<unsigned>(std::stoul(s, nullptr, 10)); } catch (...) { return 0; }
+}
+inline std::string usb_hex4(unsigned v) {
+    char b[8]; std::snprintf(b, sizeof(b), "%04x", v & 0xffff); return b;
+}
+inline bool usb_serial_meaningful(const std::string& serial) {
+    if (serial.size() < 4) return false;
+    // VIA/Generic hubs and many cheap devices report all-zero serials;
+    // those collide across devices and must not be used as identity.
+    return serial.find_first_not_of('0') != std::string::npos;
+}
+inline std::string usb_device_key(unsigned vendor, unsigned product,
+                                  const std::string& serial, const std::string& sysfs_name) {
+    std::string id = usb_hex4(vendor) + ":" + usb_hex4(product) + ":";
+    if (usb_serial_meaningful(serial)) {
+        std::string s;
+        for (char c : serial) s += (c == '\t' || c == '\n' || c == '\r') ? '_' : c;
+        return id + "s:" + s;
+    }
+    return id + "p:" + sysfs_name;
+}
+inline std::string usb_qid_for_key(const std::string& key) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
+    char b[32]; std::snprintf(b, sizeof(b), "lsmusb_%016llx", static_cast<unsigned long long>(h));
+    return b;
+}
+inline std::string usb_kind(const UsbHostDevice& d) {
+    if (d.vendor == 0x05ac) return "apple";
+    unsigned cls = d.device_class ? d.device_class : d.interface_class;
+    if (d.wifi_interface) return "wifi";
+    if (d.bluetooth_interface ||
+        (cls == 0xe0 && d.device_subclass == 0x01 && d.device_protocol == 0x01)) return "bluetooth";
+    switch (cls) {
+        case 0x01: return "audio";
+        case 0x02: case 0x0a: return "network";
+        case 0x03: return "hid";
+        case 0x07: return "printer";
+        case 0x08: return "storage";
+        case 0x0e: return "video";
+        case 0xe0: return "wireless";
+        default: return "other";
+    }
+}
+
+// All non-hub host USB devices, sorted by bus/address. Hubs (class 09,
+// including root hubs) are never offered: passing a hub through would
+// take every device behind it away from the host at once.
+inline std::vector<UsbHostDevice> enumerate_usb_devices(
+        const std::string& sysfs_root = "/sys/bus/usb/devices",
+        const std::string& dev_root = "/dev/bus/usb") {
+    namespace fs = std::filesystem;
+    std::vector<UsbHostDevice> out;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(sysfs_root, ec)) {
+        std::string vendor = usb_read(e.path() / "idVendor");
+        std::string product = usb_read(e.path() / "idProduct");
+        std::string bus = usb_read(e.path() / "busnum");
+        std::string addr = usb_read(e.path() / "devnum");
+        if (vendor.empty() || product.empty() || bus.empty() || addr.empty()) continue;
+        UsbHostDevice d;
+        d.vendor = usb_parse_hex(vendor); d.product = usb_parse_hex(product);
+        d.bus = usb_parse_dec(bus); d.address = usb_parse_dec(addr);
+        if (!d.vendor || !d.bus || !d.address) continue;
+        d.device_class = usb_parse_hex(usb_read(e.path() / "bDeviceClass"));
+        d.device_subclass = usb_parse_hex(usb_read(e.path() / "bDeviceSubClass"));
+        d.device_protocol = usb_parse_hex(usb_read(e.path() / "bDeviceProtocol"));
+        if (d.device_class == 0x09 || d.vendor == 0x1d6b) continue; // hubs / root hubs
+        d.sysfs_name = e.path().filename().string();
+        d.manufacturer = usb_read(e.path() / "manufacturer");
+        d.name = usb_read(e.path() / "product");
+        d.serial = usb_read(e.path() / "serial");
+        d.speed = usb_read(e.path() / "speed");
+        {
+            // Composite devices report class 0; interface classes
+            // describe them. Bluetooth HCI and Wi-Fi (ieee80211
+            // child) often only appear at interface level.
+            std::error_code iec;
+            for (auto& i : fs::directory_iterator(e.path(), iec)) {
+                if (i.path().filename().string().find(':') == std::string::npos) continue;
+                unsigned ic = usb_parse_hex(usb_read(i.path() / "bInterfaceClass"));
+                unsigned isub = usb_parse_hex(usb_read(i.path() / "bInterfaceSubClass"));
+                unsigned iproto = usb_parse_hex(usb_read(i.path() / "bInterfaceProtocol"));
+                if (ic && !d.interface_class) d.interface_class = ic;
+                if (ic == 0xe0 && isub == 0x01 && iproto == 0x01) d.bluetooth_interface = true;
+                std::error_code wec;
+                if (fs::exists(i.path() / "ieee80211", wec)) d.wifi_interface = true;
+            }
+        }
+        char dev[64];
+        std::snprintf(dev, sizeof(dev), "/%03u/%03u", d.bus, d.address);
+        d.writable = ::access((dev_root + dev).c_str(), R_OK | W_OK) == 0;
+        d.key = usb_device_key(d.vendor, d.product, d.serial, d.sysfs_name);
+        d.qid = usb_qid_for_key(d.key);
+        d.kind = usb_kind(d);
+        out.push_back(d);
+    }
+    std::sort(out.begin(), out.end(), [](const UsbHostDevice& a, const UsbHostDevice& b) {
+        return a.bus != b.bus ? a.bus < b.bus : a.address < b.address;
+    });
+    return out;
+}
+
+// True when a host kernel driver (btusb, hid-generic, usb-storage,
+// ...) is still bound to any interface. QEMU usb-host device_add
+// succeeds even when libusb cannot open/claim the device (it then
+// waits as a dummy 1.5 Mb/s device for a hotplug it can claim), so
+// "device_add returned ok" is not proof the guest has the device.
+// A successful claim detaches the kernel driver, so a still-bound
+// driver means the passthrough did not actually happen.
+inline bool usb_host_driver_bound(const std::string& sysfs_name,
+                                  const std::string& sysfs_root = "/sys/bus/usb/devices") {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (auto& i : fs::directory_iterator(fs::path(sysfs_root) / sysfs_name, ec)) {
+        if (i.path().filename().string().find(':') == std::string::npos) continue;
+        std::error_code lec;
+        auto target = fs::read_symlink(i.path() / "driver", lec);
+        if (!lec && target.filename().string() != "usbfs") return true;
+    }
+    return false;
+}
+
+// Persistent selection file: one "key<TAB>display name" per line.
+// Lines starting with '#' are comments and are preserved by callers
+// only in spirit; the file is owned by LSM.
+inline std::map<std::string, std::string> usb_selection_parse(const std::string& text) {
+    std::map<std::string, std::string> out;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = usb_trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        auto tab = line.find('\t');
+        std::string key = usb_trim(line.substr(0, tab));
+        std::string name = tab == std::string::npos ? "" : usb_trim(line.substr(tab + 1));
+        if (key.size() >= 11 && key[4] == ':' && key[9] == ':') out[key] = name;
+    }
+    return out;
+}
+inline std::string usb_selection_serialize(const std::map<std::string, std::string>& sel) {
+    std::string out = "# LSM USB passthrough selection (key<TAB>name). Managed by LSM Manager / 'lsm usb'.\n";
+    for (auto& [key, name] : sel) out += key + "\t" + name + "\n";
+    return out;
+}
+
+// udev rules granting the logged-in seat user access to exactly the
+// selected vendor:product pairs (TAG+="uaccess" -> logind ACL on
+// /dev/bus/usb/...). Without this QEMU/libusb cannot open the device
+// on a stock Arch install (root:root 0664). Installing the file needs
+// root once (pkexec/sudo); it is never done silently.
+inline std::string usb_udev_rules(const std::map<std::string, std::string>& sel) {
+    std::string out = "# Installed by Linux Subsystem for macOS: let the logged-in user\n"
+                      "# pass the selected USB devices through to the macOS guest.\n";
+    std::vector<std::string> seen;
+    for (auto& [key, name] : sel) {
+        (void)name;
+        if (key.size() < 9) continue;
+        std::string pair = key.substr(0, 9);
+        if (std::find(seen.begin(), seen.end(), pair) != seen.end()) continue;
+        seen.push_back(pair);
+        out += "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTRS{idVendor}==\"" + pair.substr(0, 4) +
+               "\", ATTRS{idProduct}==\"" + pair.substr(5, 4) + "\", TAG+=\"uaccess\"\n";
+    }
+    return out;
+}
+
+
+// Legacy candidate view (Apple / Bluetooth / Wi-Fi only), kept for
+// callers that only care about radios and Apple devices.
+struct UsbPassthroughDevice {
+    unsigned bus = 0, address = 0, vendor = 0, product = 0;
+    std::string kind;  // "apple" | "bluetooth" | "wifi"
+    std::string name;
+};
+inline std::vector<UsbPassthroughDevice> enumerate_usb_passthrough_devices(
+    const std::filesystem::path& sysfs_usb_devices) {
+    std::vector<UsbPassthroughDevice> out;
+    for (auto& d : enumerate_usb_devices(sysfs_usb_devices.string(), "/nonexistent-dev-bus-usb")) {
+        if (d.kind != "apple" && d.kind != "bluetooth" && d.kind != "wifi") continue;
+        UsbPassthroughDevice c;
+        c.bus = d.bus; c.address = d.address; c.vendor = d.vendor; c.product = d.product;
+        c.kind = d.kind;
+        c.name = d.name;
+        if (!d.manufacturer.empty() && c.name.find(d.manufacturer) == std::string::npos)
+            c.name = c.name.empty() ? d.manufacturer : d.manufacturer + " " + c.name;
+        out.push_back(c);
+    }
+    return out;
+}
+
+} // namespace lsm::runtime

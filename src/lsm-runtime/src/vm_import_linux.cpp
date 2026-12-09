@@ -549,7 +549,7 @@ bool vm_export_copy(const std::string& root, const std::string& name,
     if (!f) return fail("could not write export VM registry");
   }
   if (options.include_runtime) {
-    report("Copying reims runtime components into the export");
+    report("Copying LSM runtime components into the export");
     const fs::path assets[] = {
         fs::path("runtime/reims-ctl/qemu"),
         fs::path("runtime/reims-ctl/prebuilt"),
