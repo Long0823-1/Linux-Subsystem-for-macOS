@@ -192,7 +192,7 @@ Debian / Ubuntu:
 ```sh
 sudo apt-get update
 sudo apt-get install -y git curl g++ cmake ninja-build qt6-base-dev \
-  libqt6webenginewidgets6-dev tar openssh-client qemu-utils mtools \
+  qt6-webengine-dev tar openssh-client qemu-utils mtools \
   libarchive-tools libspice-server1 libslirp0 libcacard0 libvulkan1 libx11-6 libxrandr2 libwayland-client0
 # optional: pipewire-bin wl-clipboard xclip zenity 7zip ydotool
 ```
