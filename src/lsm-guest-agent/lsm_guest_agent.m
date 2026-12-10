@@ -33,7 +33,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.30"
+#define LSM_AGENT_VERSION "0.3.31"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -71,6 +71,76 @@ static BOOL lsm_trigger(NSString *name) {
     }
     return v.boolValue;
 }
+// WindowManager (Stage Manager) crash-loop self-heal. Measured on
+// macOS 27.2.1 under hao translation (2026-12-11): WindowManager
+// SIGILLs inside libhao (hao_read_guarded/class_seen), launchd
+// throttles its respawn (minimum runtime 1200 s), and every app's
+// first NSWindow init then blocks in a synchronous XPC
+// -[WMClientWindowManager stages] call until the throttle expires
+// -- Safari/Notes/Music/Preview/Calculator ran for minutes with no
+// window, and AX raise/move/close against a window whose app was
+// parked in that call did nothing. Booting the dead agent out of
+// the GUI domain removes its Mach endpoints, so the stages query
+// fails immediately and window creation proceeds (verified: a
+// hung Calculator launch produced its window at once after
+// bootout; `launchctl disable` does NOT help, the endpoint stays
+// and the sync XPC still queues). Only act when launchd reports a
+// crash loop with no live pid, so a healthy WindowManager (Stage
+// Manager/tiling on a normal guest) is never touched. Bootout is
+// per-login-session; this check runs at agent start and every
+// 60 s, so a fresh login that crash-loops again is healed again.
+static NSString *lsm_launchctl_output(NSArray<NSString *> *args) {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+    task.arguments = args;
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = [NSPipe pipe];
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) return nil;
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+static void lsm_heal_windowmanager_crash_loop(void) {
+    static double lastBootoutAt = 0;
+    NSString *domain = [NSString stringWithFormat:@"gui/%d/com.apple.WindowManager.agent",
+                        (int)getuid()];
+    NSString *out = lsm_launchctl_output(@[@"print", domain]);
+    if (!out.length) return; // already booted out / no such service
+    NSInteger crashes = -1;
+    BOOL running = NO;
+    for (NSString *line in [out componentsSeparatedByString:@"\n"]) {
+        NSString *t = [line stringByTrimmingCharactersInSet:
+                       NSCharacterSet.whitespaceCharacterSet];
+        if ([t hasPrefix:@"successive crashes ="])
+            crashes = [t componentsSeparatedByString:@"="].lastObject.integerValue;
+        if ([t hasPrefix:@"state = running"] || [t hasPrefix:@"pid ="])
+            running = YES;
+    }
+    if (crashes < 3 || running) return;
+    double now = CACurrentMediaTime();
+    if (now - lastBootoutAt < 600.0) return;
+    lastBootoutAt = now;
+    NSLog(@"[lsm-guest-agent] WindowManager crash loop (successive crashes=%ld, "
+          @"not running); booting it out so NSWindow creation does not "
+          @"block on its stages XPC", (long)crashes);
+    lsm_launchctl_output(@[@"bootout", domain]);
+}
+static void lsm_start_windowmanager_watch(void) {
+    static dispatch_source_t timer = nil;
+    if (timer) return;
+    dispatch_queue_t q = dispatch_queue_create("com.lsm.windowmanager-watch",
+                                               DISPATCH_QUEUE_SERIAL);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW,
+                              60 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool { lsm_heal_windowmanager_crash_loop(); }
+    });
+    dispatch_resume(timer);
+}
+
 // Focused-stream minimumFrameInterval rate. 240 Hz is the default
 // (guest display at 240 Hz); the fps-intervalNN triggers probe
 // whether a different capture phase against the app's 60 Hz
@@ -1006,17 +1076,25 @@ static BOOL ax_raise_window(uint64_t wid) {
     NSValue *value = g_window_bounds[@(wid)];
     if (!pidNum || !value) return NO;
     NSRect r = value.rectValue;
+    // ok means a window-level AX operation landed on the matched
+    // window. App-level frontmost/activate returning success is not
+    // enough: when the app's main thread is parked (e.g. in the
+    // WindowManager stages XPC, macOS 27 under hao) those still
+    // report success while the window never comes forward, and
+    // recording it as frontmost then suppressed every later retry.
     BOOL ok = NO;
+    BOOL matched = NO;
     AXUIElementRef app = AXUIElementCreateApplication((pid_t)pidNum.intValue);
     if (app) {
-        if (AXUIElementSetAttributeValue(app, kAXFrontmostAttribute,
-                                         kCFBooleanTrue) == kAXErrorSuccess)
-            ok = YES;
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute,
+                                     kCFBooleanTrue);
         CFTypeRef winsRef = NULL;
-        if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        AXError winsErr = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef);
+        if (winsErr == kAXErrorSuccess && winsRef) {
             for (id wObj in (__bridge NSArray *)winsRef) {
                 AXUIElementRef win = (__bridge AXUIElementRef)wObj;
                 if (!ax_window_matches(win, wid, r)) continue;
+                matched = YES;
                 if (AXUIElementPerformAction(win, kAXRaiseAction) == kAXErrorSuccess)
                     ok = YES;
                 if (AXUIElementSetAttributeValue(win, kAXMainAttribute,
@@ -1028,15 +1106,18 @@ static BOOL ax_raise_window(uint64_t wid) {
                 break;
             }
             CFRelease(winsRef);
+        } else {
+            NSLog(@"[lsm-guest-agent] raise wid=%llu pid=%d windows err=%d",
+                  wid, pidNum.intValue, (int)winsErr);
         }
         CFRelease(app);
     }
     NSRunningApplication *running =
         [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
-    if ([running activateWithOptions:NSApplicationActivateAllWindows])
-        ok = YES;
+    [running activateWithOptions:NSApplicationActivateAllWindows];
     if (ok) g_frontmost_wid = wid;
-    NSLog(@"[lsm-guest-agent] raise wid=%llu pid=%d ok=%d", wid, pidNum.intValue, ok);
+    NSLog(@"[lsm-guest-agent] raise wid=%llu pid=%d ok=%d matched=%d",
+          wid, pidNum.intValue, ok, matched);
     return ok;
 }
 
@@ -1050,22 +1131,57 @@ static BOOL ax_press_window_button(uint64_t wid, NSRect r, CFStringRef attr) {
     if (!app) return NO;
     CFTypeRef winsRef = NULL;
     BOOL done = NO;
-    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+    BOOL matched = NO;
+    AXError winsErr = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef);
+    if (winsErr == kAXErrorSuccess && winsRef) {
         NSArray *wins = (__bridge NSArray *)winsRef;
         for (id wObj in wins) {
             AXUIElementRef win = (__bridge AXUIElementRef)wObj;
             if (!ax_window_matches(win, wid, r)) continue;
+            matched = YES;
             CFTypeRef btnRef = NULL;
-            if (AXUIElementCopyAttributeValue(win, attr, &btnRef) == kAXErrorSuccess && btnRef) {
-                done = AXUIElementPerformAction((AXUIElementRef)btnRef, kAXPressAction) == kAXErrorSuccess;
+            AXError btnErr = AXUIElementCopyAttributeValue(win, attr, &btnRef);
+            if (btnErr == kAXErrorSuccess && btnRef) {
+                AXError pressErr = AXUIElementPerformAction((AXUIElementRef)btnRef, kAXPressAction);
+                done = pressErr == kAXErrorSuccess;
+                if (!done)
+                    NSLog(@"[lsm-guest-agent] ax button press wid=%llu attr=%@ err=%d",
+                          wid, attr, (int)pressErr);
                 CFRelease(btnRef);
+            } else {
+                NSLog(@"[lsm-guest-agent] ax button wid=%llu attr=%@ err=%d",
+                      wid, attr, (int)btnErr);
             }
             break;
         }
         CFRelease(winsRef);
     }
+    if (!done)
+        NSLog(@"[lsm-guest-agent] ax button press failed wid=%llu pid=%d attr=%@ "
+              @"winsErr=%d matched=%d", wid, pidNum.intValue, attr,
+              (int)winsErr, matched);
     CFRelease(app);
     return done;
+}
+
+// Cmd+W / Cmd+M fallback for close/minimize when the AX button
+// press fails. The old fallback clicked a guessed traffic-light
+// coordinate (+16,+16), which misses windows whose buttons sit
+// further in and are not even drawn until hover (macOS 27
+// Calculator: AX close button at +18..+34, nothing visible in the
+// captured frame). The keyboard shortcut needs the window raised
+// first so it lands on the right app.
+static void post_cmd_key(uint64_t wid, CGKeyCode key) {
+    ax_raise_window(wid);
+    usleep(80000);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef ev = CGEventCreateKeyboardEvent(NULL, key, down != 0);
+        if (!ev) continue;
+        CGEventSetFlags(ev, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+        usleep(30000);
+    }
 }
 
 // Exit macOS full-screen Space for a window, if it is in one.
@@ -1236,17 +1352,11 @@ static void inject_window_action(const LsmWindowActionEvent *ev) {
             post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
         }
     } else if (ev->action == 7) { // close
-        if (!ax_press_window_button(ev->window_id, r, kAXCloseButtonAttribute)) {
-            CGPoint pt = CGPointMake(r.origin.x + 16, r.origin.y + 16);
-            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-        }
+        if (!ax_press_window_button(ev->window_id, r, kAXCloseButtonAttribute))
+            post_cmd_key(ev->window_id, 13); // Cmd+W
     } else if (ev->action == 4) { // minimize
-        if (!ax_press_window_button(ev->window_id, r, kAXMinimizeButtonAttribute)) {
-            CGPoint pt = CGPointMake(r.origin.x + 36, r.origin.y + 16);
-            post_mouse(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-            post_mouse(kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-        }
+        if (!ax_press_window_button(ev->window_id, r, kAXMinimizeButtonAttribute))
+            post_cmd_key(ev->window_id, 46); // Cmd+M
     } else if (ev->action == 6 && ax_unminimize_window(ev->window_id)) {
         // Host taskbar click restored a guest-minimized window.
         NSLog(@"[lsm-guest-agent] unminimized wid=%llu", ev->window_id);
@@ -3110,6 +3220,7 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         int port = 4445;
         if (argc >= 2) port = atoi(argv[1]);
+        lsm_start_windowmanager_watch();
 
         int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
         int opt = 1;
