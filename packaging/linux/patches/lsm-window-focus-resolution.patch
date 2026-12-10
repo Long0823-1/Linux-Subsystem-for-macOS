@@ -1,0 +1,340 @@
+LSM patch for steelbrain/reims-vgpu (base 43208fdfd, applied after
+lsm-120hz.patch): window title, focus and GoldenGate auto-resolution.
+
+- Title: "Linux Subsystem for macOS - <VM name>" (reims-ctl passes
+  LSM_VM_NAME per VM). Two VMs running at once (Tahoe beside
+  GoldenGate) used to share the caption "Reims vGPU", so neither
+  the person nor LSM's window switching could tell them apart.
+- No focus steal: the SDL window is created not-focusable, shown,
+  then made focusable, so appearing never takes the keyboard; the
+  keyboard grab is asked for only while the window actually has
+  the keyboard (asking at open grabbed every key on X11), and is
+  let go on focus loss. Clicking the window, or LSM's explicit
+  macOS Desktop press, is what focuses it.
+- Auto-resolution, GoldenGate only: reims-ctl sets
+  LSM_AUTO_RESOLUTION=1 for the VM named GoldenGate and explicitly
+  unsets it for every other VM (Tahoe keeps its existing display
+  behaviour, e.g. 960x1052@240Hz, exactly). With it, a window move
+  re-lays out (screen/DPI change) and DISPLAY_CHANGED to the guest
+  is debounced until the offered modes are stable for 400 ms
+  (never held over 2 s), so a drag does not thrash WindowServer
+  with a mode change per refresh.
+
+Applied by packaging/linux/install-lsm-runtime.sh.
+
+diff --git a/crates/reims-ctl/src/qemu.rs b/crates/reims-ctl/src/qemu.rs
+index dc2ded25a..b69b6ea93 100644
+--- a/crates/reims-ctl/src/qemu.rs
++++ b/crates/reims-ctl/src/qemu.rs
+@@ -310,8 +310,24 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
+     if library && c.display.borderless {
+         env.push(("REIMS_VGPU_WINDOW_BORDERLESS".into(), "1".into()));
+     }
++    if library {
++        // LSM patch: the window title names the VM, and the
++        // GoldenGate VM alone gets debounced auto-resolution on
++        // window move/resize. Every other VM (Tahoe included)
++        // keeps its existing display behaviour: the variable is
++        // explicitly unset so a stray host value cannot leak in.
++        env.push(("LSM_VM_NAME".into(), c.name.clone()));
++        if c.name == "GoldenGate" {
++            env.push(("LSM_AUTO_RESOLUTION".into(), "1".into()));
++        } else {
++            unset.push("LSM_AUTO_RESOLUTION".into());
++        }
++    }
+     if let Some(hz) = c.display.refresh_rate.filter(|_| library) {
+         env.push(("REIMS_VGPU_WINDOW_REFRESH_RATE".into(), hz.to_string()));
++        // LSM patch: a rate set for the VM stands even above the host
++        // screen's (a 120 Hz guest display on a 60 Hz panel).
++        env.push(("REIMS_VGPU_ALLOW_HIGH_REFRESH".into(), "1".into()));
+     }
+     if library && c.profile.gpu_choice(ctx.host) {
+         let dri_prime = c.gpu.dri_prime()?;
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 2e281806b..2c1692e9e 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2066,6 +2066,12 @@ pub(crate) struct DisplayState {
+     pub(crate) rate_mhz: Option<u32>,
+     /// A `DISPLAY_CHANGED` is owed.
+     changed: bool,
++    /// LSM patch (GoldenGate auto-resolution): modes seen but not
++    /// yet told, and when they were first seen (monotonic ns).
++    /// A window drag changes the offered mode at every refresh;
++    /// telling the guest each one thrashes WindowServer, so the
++    /// change is told once the size has been stable a while.
++    pending_modes: Option<(Vec<Mode>, u64)>,
+     /// The cursor's image as the guest's last `SET_CURSOR` set it, straight RGBA, before its
+     /// colour chain: what a new chain converts again.
+     pub(crate) cursor_image: Option<CursorImage>,
+@@ -2073,6 +2079,22 @@ pub(crate) struct DisplayState {
+     pub(crate) cursor_color: Option<CursorColor>,
+ }
+ 
++/// LSM patch: whether `LSM_AUTO_RESOLUTION` asks for debounced
++/// guest-resolution following. reims-ctl sets it for the
++/// GoldenGate VM only; other VMs (Tahoe) keep the existing
++/// behaviour exactly. Read once.
++fn lsm_auto_resolution() -> bool {
++    use std::sync::OnceLock;
++    static AUTO: OnceLock<bool> = OnceLock::new();
++    *AUTO.get_or_init(|| {
++        std::env::var("LSM_AUTO_RESOLUTION").is_ok_and(|v| {
++            ["1", "true", "yes", "on"]
++                .iter()
++                .any(|w| v.trim().eq_ignore_ascii_case(w))
++        })
++    })
++}
++
+ /// A rate in thousandths of a hertz, in hertz: whole, or with as many decimals as it needs.
+ fn hz(mhz: u32) -> String {
+     if mhz.is_multiple_of(1000) {
+@@ -6323,8 +6345,47 @@ impl Shared {
+             let mut display = display.state.lock();
+             display.refreshes = display.refreshes.wrapping_add(1);
+             if display.told.as_ref().is_some_and(|told| *told != modes) {
+-                display.told = Some(modes);
+-                display.changed = true;
++                if lsm_auto_resolution() {
++                    // Debounce: hold the change until the offered
++                    // modes have been unchanged for 400 ms (a drag
++                    // or a move across screens settles first), and
++                    // never hold one longer than 2 s.
++                    let stable = match &display.pending_modes {
++                        Some((pending, since)) if *pending == modes => {
++                            now.saturating_sub(*since) >= 400_000_000
++                        }
++                        Some((_, since)) => {
++                            now.saturating_sub(*since) >= 2_000_000_000
++                        }
++                        None => false,
++                    };
++                    if stable {
++                        log::info!(
++                            target: "reims_vgpu_graphics",
++                            "display {id}: auto-resolution tells the guest {}x{}",
++                            modes.first().map_or(0, |m| m.width),
++                            modes.first().map_or(0, |m| m.height)
++                        );
++                        display.told = Some(modes);
++                        display.changed = true;
++                        display.pending_modes = None;
++                    } else if display
++                        .pending_modes
++                        .as_ref()
++                        .is_none_or(|(pending, _)| *pending != modes)
++                    {
++                        let since = display
++                            .pending_modes
++                            .as_ref()
++                            .map_or(now, |(_, since)| *since);
++                        display.pending_modes = Some((modes, since));
++                    }
++                } else {
++                    display.told = Some(modes);
++                    display.changed = true;
++                }
++            } else {
++                display.pending_modes = None;
+             }
+             let plugged = connected.load(Ordering::Acquire);
+             (
+diff --git a/crates/reims-vgpu-window/src/env.rs b/crates/reims-vgpu-window/src/env.rs
+index b3da78788..efd6619ae 100644
+--- a/crates/reims-vgpu-window/src/env.rs
++++ b/crates/reims-vgpu-window/src/env.rs
+@@ -38,6 +38,11 @@ pub struct Settings {
+     pub window_impl: WindowImpl,
+     /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
+     pub refresh_mhz: Option<u32>,
++    /// LSM patch: the guest resolution follows the window's move
++    /// and resize, debounced (`LSM_AUTO_RESOLUTION`). Set by
++    /// reims-ctl for the GoldenGate VM only; every other VM keeps
++    /// its existing display behaviour exactly.
++    pub auto_resolution: bool,
+ }
+ 
+ impl Default for Settings {
+@@ -47,6 +52,7 @@ impl Default for Settings {
+             screens: Vec::new(),
+             window_impl: WindowImpl::AppKit,
+             refresh_mhz: None,
++            auto_resolution: false,
+         }
+     }
+ }
+@@ -120,6 +126,8 @@ pub fn settings() -> &'static Settings {
+         Settings {
+             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
++            auto_resolution: var("LSM_AUTO_RESOLUTION")
++                .is_some_and(|v| parse_switch(&v)),
+             ..parse(borderless.as_deref(), screens.as_deref())
+         }
+     })
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+index b6da1278a..828bab1df 100644
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -60,16 +60,28 @@ use crate::screens::HostScreen;
+ /// The next window's id.
+ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ 
+-/// What a window's title starts with.
+-pub const TITLE: &str = "Reims vGPU";
+-
+-/// The title of the window of the display on `port`: [`TITLE`], then " (port N)" for a port N
+-/// other than 0. The display's name is not in it.
++/// What a window's title starts with (LSM patch: the window the
++/// person sees carries the LSM name, not the upstream component's).
++pub const TITLE: &str = "Linux Subsystem for macOS";
++
++/// The title of the window of the display on `port`: [`TITLE`], then
++/// the VM's name where the host named it (`LSM_VM_NAME`, set by
++/// reims-ctl per VM), then " (port N)" for a port N other than 0.
++/// Two VMs running at once (Tahoe beside GoldenGate) used to share
++/// one caption, so neither the person nor LSM's window switching
++/// could tell their windows apart.
+ pub fn title(port: u64) -> String {
+-    if port == 0 {
++    let vm = std::env::var("LSM_VM_NAME").unwrap_or_default();
++    let vm = vm.trim();
++    let base = if vm.is_empty() {
+         TITLE.to_owned()
+     } else {
+-        format!("{TITLE} (port {port})")
++        format!("{TITLE} - {vm}")
++    };
++    if port == 0 {
++        base
++    } else {
++        format!("{base} (port {port})")
+     }
+ }
+ 
+@@ -673,12 +685,12 @@ impl Window {
+ mod tests {
+     use super::*;
+ 
+-    /// "Reims vGPU", then the port when it is not 0
++    /// "Linux Subsystem for macOS", then the port when it is not 0
+     #[test]
+-    fn a_window_s_title_is_reims_vgpu_and_its_port() {
+-        assert_eq!(title(0), "Reims vGPU");
+-        assert_eq!(title(1), "Reims vGPU (port 1)");
+-        assert_eq!(title(7), "Reims vGPU (port 7)");
++    fn a_window_s_title_is_linux_subsystem_for_macos_and_its_port() {
++        assert_eq!(title(0), "Linux Subsystem for macOS");
++        assert_eq!(title(1), "Linux Subsystem for macOS (port 1)");
++        assert_eq!(title(7), "Linux Subsystem for macOS (port 7)");
+     }
+ 
+     /// Events go to the host's callbacks in order while the window lives; its end, inside the
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/input.rs b/crates/reims-vgpu-window/src/native/sdl_thread/input.rs
+index eddc2ef7f..c4cb8ed04 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/input.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/input.rs
+@@ -293,6 +293,12 @@ impl Input {
+         self.grab.holds_keyboard(HOST_OS)
+     }
+ 
++    /// Whether the window has the keyboard now (LSM patch: the
++    /// grab is only asked for while it does).
++    pub(crate) fn focused(&self) -> bool {
++        self.focused
++    }
++
+     /// What the title ends with: the release chord while the window has the keyboard and holds
+     /// its grab, or a game's lock holds the pointer, in the host's OS's names for its keys
+     /// ([`grab::held_suffix`]); nothing otherwise.
+@@ -574,7 +580,9 @@ impl Input {
+         self.let_go_game();
+         self.let_go_away();
+         Reaction {
+-            held_changed: self.holds_keyboard(),
++            // LSM patch: losing the keyboard always lets the grab
++            // go, even where the release chord already had.
++            held_changed: true,
+         }
+     }
+ 
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+index 735f8cd6b..bf804466c 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+@@ -152,6 +152,11 @@ impl Input {
+         self.0.holds_keyboard()
+     }
+ 
++    /// Whether the window has the keyboard now (LSM patch).
++    pub(crate) fn focused(&self) -> bool {
++        self.0.focused()
++    }
++
+     /// What the title ends with: the release chord while something holds
+     /// ([`input::Input::title_suffix`]).
+     pub(crate) fn title_suffix(&self) -> &'static str {
+@@ -223,10 +228,16 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) ->
+     let size = windowed_size(display, mode);
+     let min = units_of(display).min_content();
+     let title = c_string(window.title());
++    // LSM patch: a VM window must not take focus when it appears
++    // (VM start, mode switch, periodic work): it is created not
++    // focusable, shown, and only then made focusable again, so
++    // the person's current window keeps the keyboard until they
++    // click this one (or press macOS Desktop in LSM).
+     let flags = SDL_WINDOW_VULKAN
+         | SDL_WINDOW_HIGH_PIXEL_DENSITY
+         | SDL_WINDOW_RESIZABLE
+-        | SDL_WINDOW_HIDDEN;
++        | SDL_WINDOW_HIDDEN
++        | SDL_WINDOW_NOT_FOCUSABLE;
+     // SAFETY: SDL's video runs on this thread; the title is copied.
+     let sdl = unsafe { SDL_CreateWindow(title.as_ptr(), size.0, size.1, flags) };
+     if sdl.is_null() {
+@@ -242,6 +253,7 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) ->
+             SDL_SetWindowFullscreen(sdl, true);
+         }
+         SDL_ShowWindow(sdl);
++        SDL_SetWindowFocusable(sdl, true);
+     }
+     // SAFETY: `sdl` is the window just made, on this thread; a borderless one is full screen once
+     // shown (SDL applies the full screen asked of a hidden window as it shows it).
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index ae13309a3..93feb6557 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -390,9 +390,17 @@ impl Shell {
+                 }
+                 false
+             }
+-            #[cfg(windows)]
+             k if k == SDL_EVENT_WINDOW_MOVED.0 => {
++                #[cfg(windows)]
+                 os::moved(self);
++                // LSM patch (GoldenGate auto-resolution): a move to
++                // another screen changes the scale the guest is
++                // told, so lay out again there. Other VMs keep the
++                // existing behaviour (no move handling on Linux).
++                if crate::env::settings().auto_resolution {
++                    self.relayout();
++                    self.tell_filled();
++                }
+                 false
+             }
+             k if k == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.0
+@@ -459,7 +467,11 @@ impl Shell {
+     /// chord, and as the window next gains the keyboard), the keys the OS's side acts on itself
+     /// follow ([`os::keys_follow`]), and the title follows.
+     pub(crate) fn held_changed(&mut self) {
+-        let wanted = self.input.holds_keyboard();
++        // LSM patch: the keyboard grab is taken only while the
++        // window actually has the keyboard. Asking at open grabbed
++        // every key on X11 before the person ever clicked the
++        // window, stealing input from whatever they were doing.
++        let wanted = self.input.focused() && self.input.holds_keyboard();
+         if wanted != self.grab_asked {
+             self.grab_asked = wanted;
+             os::grab_keyboard(self, wanted);

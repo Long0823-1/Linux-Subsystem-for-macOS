@@ -601,11 +601,75 @@ struct Daemon{
      (compositor.backend_note().empty()?"":" ("+compositor.backend_note()+")"));
    return true;
  }
+ // A VM window appearing must never take the keyboard from the
+ // person's current window (user instruction 2026-12-10; it
+ // interrupted work on every VM start). The runtime window is
+ // created not-focusable and grabs the keyboard only while
+ // focused (lsm-window-focus-resolution.patch), but KWin still
+ // activates a newly mapped X11 window. This persistent KWin
+ // script remembers the last non-VM window the person activated
+ // and hands activation straight back when a VM window they have
+ // not seen before activates itself. A VM window already known
+ // (the person clicking it, or LSM's explicit macOS Desktop
+ // press) activates normally. Installed once and re-checked on
+ // the tick so a KWin restart gets it back; never reloaded while
+ // loaded, which would forget the person's window.
+ void ensure_no_focus_steal(){
+   const char* qdbus=has_cmd("qdbus6")?"qdbus6":(has_cmd("qdbus")?"qdbus":nullptr);
+   if(!qdbus)return;
+   if(!std::getenv("DBUS_SESSION_BUS_ADDRESS")){
+     std::string bus="unix:path=/run/user/"+
+       std::to_string(static_cast<long long>(::getuid()))+"/bus";
+     ::setenv("DBUS_SESSION_BUS_ADDRESS",bus.c_str(),0);
+   }
+   std::string out;
+   if(run_argv({qdbus,"org.kde.KWin","/Scripting",
+                "org.kde.kwin.Scripting.isScriptLoaded",
+                "lsm-no-focus-steal"},&out)==0&&
+      out.find("true")!=std::string::npos)return;
+   std::error_code ec;
+   fs::path dir=fs::path(root)/"runtime"/"config";
+   fs::create_directories(dir,ec);
+   fs::path script=dir/"lsm-kwin-no-focus-steal.js";
+   {std::ofstream f(script,std::ios::trunc);
+    // A VM window's first activation shortly after it appears is
+    // the compositor handing it the keyboard (X11 activates
+    // before windowAdded, Wayland after it; both measured
+    // 2026-12-10), so hand it back. Later activations -- the
+    // person clicking it, LSM's explicit macOS Desktop press --
+    // are theirs. The explicit press also re-activates after
+    // this window, in case its first activation was the one
+    // handed back (activate_desktop_explicit).
+    f<<"let lsmPrev = null; const lsmAddedAt = new Map();\n"
+     <<"for (const w of workspace.windowList())"
+       " if (w.resourceClass === 'reims-vgpu') lsmAddedAt.set(w, 0);\n"
+     <<"workspace.windowAdded.connect(function(w){"
+       " if (w.resourceClass === 'reims-vgpu' && !lsmAddedAt.has(w))"
+       " lsmAddedAt.set(w, Date.now()); });\n"
+     <<"workspace.windowActivated.connect(function(w){\n"
+     <<"  if (!w) return;\n"
+     <<"  if (w.resourceClass !== 'reims-vgpu') { lsmPrev = w; return; }\n"
+     <<"  const at = lsmAddedAt.get(w);\n"
+     <<"  if (at === undefined || (at > 0 && Date.now() - at < 3000)) {"
+       " lsmAddedAt.set(w, 0);"
+       " if (lsmPrev && !lsmPrev.minimized)"
+       " workspace.activeWindow = lsmPrev; }\n"
+     <<"});\n";}
+   out.clear();
+   if(run_argv({qdbus,"org.kde.KWin","/Scripting",
+                "org.kde.kwin.Scripting.loadScript",
+                script.string(),"lsm-no-focus-steal"},&out)!=0)return;
+   while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'||out.back()==' '))
+     out.pop_back();
+   run_argv({qdbus,"org.kde.KWin","/Scripting/Script"+out,
+             "org.kde.kwin.Script.run"});
+ }
  void start_services(){
    std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
    apps.load();
    std::string err;
    compositor.set_windows_visible(settings.display_mode=="window");
+   ensure_no_focus_steal();
    ensure_compositor();
    clipboard.start([this](const std::string& text){bridge.send_frame(lsm::proto::Channel::Clipboard,lsm::proto::MsgType::ClipboardData,text.data(),static_cast<uint32_t>(text.size()));});
    audio.initialize(48000,2);
@@ -894,18 +958,39 @@ struct Daemon{
    return static_cast<bool>(f);
  }
  // Seamless Desktop/Window switching: the VM always starts with
- // its desktop window (never headless outside fresh
- // install), and mode switches only hide/show host windows --
- // Desktop mode materialises the "Linux Subsystem for macOS"
- // window (unminimize,
- // restore taskbar/pager/switcher presence, activate) and hides
+ // its desktop window (never headless outside fresh install), and
+ // mode switches only hide/show host windows. Desktop mode
+ // materialises the "Linux Subsystem for macOS" window
+ // (unminimize, restore taskbar/pager/switcher presence) and hides
  // rootless windows; Window mode hides the desktop window
- // completely (minimized plus skip-taskbar/pager/switcher, so it
- // does not linger in the taskbar) and shows rootless windows.
- // No VM restart, so guest windows, focus, input and clipboard
- // are preserved. The desktop window only appears when the user
- // asks for the macOS Desktop.
- bool desktop_window_set_visible(bool visible){
+ // completely (minimized plus skip-taskbar/pager/switcher) and
+ // shows rootless windows. No VM restart, so guest windows,
+ // focus, input and clipboard are preserved.
+ //
+ // Focus rule (user instruction 2026-12-10): nothing here may
+ // steal focus. Showing a window never activates it; only an
+ // explicit macOS Desktop press (activate=true, from
+ // /api/desktop/open or a VM "desktop" action) brings it to the
+ // front. Periodic work only re-hides the window in Window mode
+ // and never unminimizes or activates in Desktop mode, so a
+ // window the user minimized stays minimized.
+ //
+ // The window is matched by QEMU pid first: two VMs can run at
+ // once (Tahoe and GoldenGate) and their windows used to share
+ // one caption, so a caption match showed/hid/activated both.
+ // The caption (with the VM name, lsm-window-focus-resolution.patch) is the
+ // fallback where no pid file is readable.
+ long long vm_qemu_pid(const std::string& name){
+   std::string text=read_file(vm_dir_for(name)/"qemu.pid");
+   long long pid=0;
+   if(parse_ll(text.substr(0,text.find_first_of("\r\n")),pid)&&pid>0&&
+      ::kill(static_cast<pid_t>(pid),0)==0)return pid;
+   return 0;
+ }
+ bool desktop_window_set_visible(bool visible,bool activate=false,
+                                 const std::string& vm_name=""){
+   std::string name=vm_name.empty()?cfg.name:vm_name;
+   long long pid=vm_qemu_pid(name);
    // KWin (Wayland) via a one-shot script; X11 tools as fallback.
    const char* qdbus=has_cmd("qdbus6")?"qdbus6":(has_cmd("qdbus")?"qdbus":nullptr);
    if(qdbus){
@@ -914,66 +999,91 @@ struct Daemon{
      fs::create_directories(dir,ec);
      fs::path script=dir/"lsm-kwin-desktop.js";
      {std::ofstream f(script,std::ios::trunc);
-      f<<"for (const w of workspace.windowList()) {\n"
-       // Caption is the LSM window title (lsm-window-title.patch);
-       // the old caption and the internal resource class stay as
-       // matches so an unpatched runtime still switches.
-       <<"  if (w.resourceClass === 'reims-vgpu' || w.caption.startsWith('Linux Subsystem for macOS') || w.caption.startsWith('Reims vGPU')) {\n"
+      f<<"const lsmPid = "<<pid<<";\n"
+       <<"const lsmName = '"<<name<<"';\n"
+       <<"for (const w of workspace.windowList()) {\n"
+       <<"  const lsmCaption = w.caption.startsWith('Linux Subsystem for macOS')"
+         " || w.caption.startsWith('Reims vGPU');\n"
+       <<"  const lsmMatch = lsmPid > 0 ? (w.pid === lsmPid && lsmCaption)\n"
+       <<"    : (lsmCaption && w.caption.includes(lsmName));\n"
+       <<"  if (lsmMatch) {\n"
        <<"    w.skipTaskbar = "<<(visible?"false":"true")<<";\n"
        <<"    w.skipPager = "<<(visible?"false":"true")<<";\n"
-       <<"    w.skipSwitcher = "<<(visible?"false":"true")<<";\n"
-       <<"    w.minimized = "<<(visible?"false":"true")<<";\n";
-      if(visible)f<<"    workspace.activeWindow = w;\n";
+       <<"    w.skipSwitcher = "<<(visible?"false":"true")<<";\n";
+      // Showing without an explicit Desktop press must not raise
+      // or unminimize over the user's work: only restore the
+      // taskbar presence above. Hiding always minimizes.
+      if(!visible||activate)
+        f<<"    w.minimized = "<<(visible?"false":"true")<<";\n";
+      if(visible&&activate)f<<"    workspace.activeWindow = w;\n";
       f<<"  }\n}\n";}
      if(!std::getenv("DBUS_SESSION_BUS_ADDRESS")){
        std::string bus="unix:path=/run/user/"+
          std::to_string(static_cast<long long>(::getuid()))+"/bus";
        ::setenv("DBUS_SESSION_BUS_ADDRESS",bus.c_str(),0);
      }
-     std::string name="lsm-desktop-"+std::to_string(
+     std::string script_name="lsm-desktop-"+std::to_string(
        static_cast<long long>(::getpid()))+"-"+
-       std::to_string(static_cast<long long>(std::time(nullptr)));
+       std::to_string(static_cast<long long>(::time(nullptr)));
      std::string out;
      if(run_argv({qdbus,"org.kde.KWin","/Scripting",
                   "org.kde.kwin.Scripting.loadScript",
-                  script.string(),name},&out)!=0)return false;
+                  script.string(),script_name},&out)!=0)return false;
      while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'||out.back()==' '))
        out.pop_back();
      bool ok=run_argv({qdbus,"org.kde.KWin","/Scripting/Script"+out,
                        "org.kde.kwin.Script.run"})==0;
      run_argv({qdbus,"org.kde.KWin","/Scripting",
-               "org.kde.kwin.Scripting.unloadScript",name});
+               "org.kde.kwin.Scripting.unloadScript",script_name});
      if(ok)return true;
    }
-   // Window title (lsm-window-title.patch); the old title stays in
-   // the pattern so an unpatched runtime still switches.
-   const char* title_re="^(Linux Subsystem for macOS|Reims vGPU)";
+   // X11 fallback, matched by the VM's caption where the runtime
+   // titles it so; the old shared title stays for an unpatched
+   // runtime. Map/unmap only: activation is the explicit press.
+   std::string title_re="^Linux Subsystem for macOS.*"+name;
    if(has_cmd("xdotool")){
-     // X11: unmap hides the window completely (no taskbar entry);
-     // map + activate materialises it again for Desktop mode.
      if(!visible)
        return run_argv({"xdotool","search","--name",title_re,
                         "windowunmap"})==0;
      if(run_argv({"xdotool","search","--name",title_re,
                   "windowmap"})!=0)return false;
+     if(!activate)return true;
      return run_argv({"xdotool","search","--name",title_re,
                       "windowactivate"})==0;
    }
    if(has_cmd("kdotool")){
+     if(!visible)
+       return run_argv({"kdotool","search","--name",title_re,
+                        "windowminimize"})==0;
+     if(!activate)return true; // already mapped; do not raise
      return run_argv({"kdotool","search","--name",title_re,
-                      visible?"windowactivate":"windowminimize"})==0;
+                      "windowactivate"})==0;
    }
    if(has_cmd("wmctrl")){
-     for(const char* title:{"Linux Subsystem for macOS","Reims vGPU"}){
-       if(visible){if(run_argv({"wmctrl","-a",title})==0)return true;}
-       else if(run_argv({"wmctrl","-r",title,"-b",
-                         "add,skip_taskbar,skip_pager,hidden"})==0)return true;
+     std::string title="Linux Subsystem for macOS - "+name;
+     if(visible){
+       if(!activate)
+         return run_argv({"wmctrl","-r",title,"-b",
+                          "remove,skip_taskbar,skip_pager,hidden"})==0;
+       return run_argv({"wmctrl","-a",title})==0;
      }
-     return false;
+     return run_argv({"wmctrl","-r",title,"-b",
+                      "add,skip_taskbar,skip_pager,hidden"})==0;
    }
    return false;
  }
- void set_display_mode(const std::string& mode){
+ // Explicit macOS Desktop press: bring the window forward, and
+ // again after the no-focus-steal window (3 s) in case the first
+ // activation was handed back as an appearance steal.
+ void activate_desktop_explicit(const std::string& vm_name=""){
+   desktop_window_set_visible(true,true,vm_name);
+   std::string name=vm_name;
+   std::thread([this,name]{
+     std::this_thread::sleep_for(std::chrono::seconds(4));
+     desktop_window_set_visible(true,true,name);
+   }).detach();
+ }
+ void set_display_mode(const std::string& mode,bool activate=false){
    // Global settings and the per-VM file must never disagree.
    build_cfg();
    settings.display_mode=mode;save_settings();
@@ -982,10 +1092,11 @@ struct Daemon{
    // keeps running: Desktop mode hides every rootless window and
    // blocks new ones; Window mode re-shows the tracked windows.
    // (The QEMU display itself still switches at next start /
-   // desktop-open, as before.)
+   // desktop-open, as before.) A settings change alone never
+   // activates the desktop window (focus rule above).
    if(mode=="desktop"){
      compositor.set_windows_visible(false);
-     desktop_window_set_visible(true);
+     desktop_window_set_visible(true,activate);
    }else{
      desktop_window_set_visible(false);
      ensure_compositor();
@@ -2088,7 +2199,12 @@ struct Daemon{
          body=kv["restart_if_headless"]=="true"?"{\"restart_if_headless\":true}":"{}";
          return handle("POST","/api/desktop/open","",body,code,type);
        }
-       if(running&&!headless)return ok_json(true,",\"action\":\"already_open\"");
+       if(running&&!headless){
+         // Explicit desktop action for another VM: activation is
+         // allowed here, for that VM's window only.
+         bool raised=desktop_window_set_visible(true,true,name);
+         return ok_json(true,std::string(",\"action\":\"already_open\",\"raised\":")+(raised?"true":"false"));
+       }
        if(running&&headless){
          if(kv["restart_if_headless"]!="true"){code=409;return "{\"ok\":false,\"needs_restart\":true,\"error\":\"VM is running headless; restart it to open the desktop.\"}";}
          rc=provisioner.reims("stop "+name,&out);
@@ -2120,6 +2236,8 @@ struct Daemon{
          }
          send_rootless_visible();
        }
+     }else if(action=="desktop"){
+       activate_desktop_explicit(name);
      }
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
    }
@@ -2294,7 +2412,7 @@ struct Daemon{
      if(!fs::exists(cfg.system_disk)||!fs::exists(cfg.opencore_disk)){
        code=409;return err_json("macOS is not installed yet. Finish setup before opening the desktop.");
      }
-     set_display_mode("desktop");
+     set_display_mode("desktop",true);
      std::string show;int show_rc=provisioner.reims("show "+cfg.name,&show);
      if(show_rc!=0){code=409;return err_json("Could not open the macOS desktop for "+cfg.name+": "+failure_detail(show,show_rc,"LSM runtime show"));}
      bool running=show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
@@ -2308,20 +2426,17 @@ struct Daemon{
        if(rc!=0){code=409;return err_json("Could not start the macOS desktop for "+cfg.name+": "+failure_detail(out,rc,"LSM runtime start"));}
        compositor.clear_windows();
        ensure_hostfwds(20);
+       // The press that started it may bring its window forward;
+       // a plain start never does (focus rule).
+       activate_desktop_explicit();
        return ok_json(true,",\"display_mode\":\"desktop\",\"action\":\""+action+"\"");
      };
      if(!running)return start_desktop("started");
      wake_vm_best_effort();
      if(!headless){
-       bool raised=false;
-       for(const char* tool:{"kdotool","wmctrl","xdotool"}){
-         if(!has_cmd(tool))continue;
-         std::vector<std::string> argv;
-         if(std::string(tool)=="kdotool")argv={tool,"search","--name",cfg.name,"windowactivate"};
-         else if(std::string(tool)=="wmctrl")argv={tool,"-a",cfg.name};
-         else argv={tool,"search","--name",cfg.name,"windowactivate"};
-         if(run_argv(argv)==0){raised=true;break;}
-       }
+       // Explicit macOS Desktop press: the one place activation
+       // is allowed, matched to this VM's window by pid.
+       bool raised=desktop_window_set_visible(true,true);
        return ok_json(true,std::string(",\"display_mode\":\"desktop\",\"action\":\"already_open\",\"raised\":")+(raised?"true":"false"));
      }
      bool restart=body.find("\"restart_if_headless\":true")!=std::string::npos||body.find("restart_if_headless=true")!=std::string::npos;
@@ -2912,10 +3027,13 @@ struct Daemon{
      if(settings.display_mode=="window"&&!compositor.is_running())ensure_compositor();
      if(settings.display_mode!="window")compositor.set_windows_visible(false);
      send_rootless_visible(); // agent restart defaults to visible
+     if(tick%15==3)ensure_no_focus_steal(); // KWin restart loses it
      if(tick%15==7)send_guest_performance(); // agent restart re-applies
      apply_cpu_pinning(); // pin new QEMU/reims threads as they appear
-     if(tick%15==14&&bridge.is_connected())
-       desktop_window_set_visible(settings.display_mode=="desktop");
+     // Periodic re-assert is hide-only: in Desktop mode it must
+     // never unminimize or activate over the user's work.
+     if(tick%15==14&&bridge.is_connected()&&settings.display_mode=="window")
+       desktop_window_set_visible(false);
      if(g_stop)break;
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();
      if(settings.idle_shutdown&&vm.status().pid&&compositor.list_windows().empty()&&

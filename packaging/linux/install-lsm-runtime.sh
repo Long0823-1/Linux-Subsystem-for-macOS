@@ -25,8 +25,10 @@ fi
 
 # LSM patches on the upstream checkout (idempotent): a VM's set
 # refresh rate may stand above the host screen's (120 Hz guest on a
-# 60 Hz panel; rootless presented FPS), and the desktop window is
-# titled "Linux Subsystem for macOS". See each patch.
+# 60 Hz panel; rootless presented FPS); the desktop window is
+# titled "Linux Subsystem for macOS - <VM>", never steals focus
+# when it appears, and the GoldenGate VM alone gets debounced
+# auto-resolution on window move/resize. See each patch.
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 for patch in "$SCRIPT_DIR"/patches/*.patch; do
   [ -f "$patch" ] || continue
@@ -35,23 +37,6 @@ for patch in "$SCRIPT_DIR"/patches/*.patch; do
   elif git -C "$SRC" apply --check "$patch" 2>/dev/null; then
     git -C "$SRC" apply "$patch"
     echo "patch applied: $(basename "$patch")"
-  elif [ "$(basename "$patch")" = lsm-window-title.patch ] &&
-       grep -rq 'pub const TITLE: &str = "Linux Subsystem for macOS"' \
-         "$SRC/crates" 2>/dev/null; then
-    echo "patch already applied: $(basename "$patch")"
-  elif [ "$(basename "$patch")" = lsm-window-title.patch ] &&
-       grep -rlq 'pub const TITLE: &str = "Reims vGPU"' \
-         "$SRC/crates" 2>/dev/null; then
-    # Older upstream checkout whose surrounding test code differs:
-    # retitle the constant directly (that is the whole user-visible
-    # change; the patch's test updates are not needed to build).
-    grep -rl 'pub const TITLE: &str = "Reims vGPU"' "$SRC/crates" |
-      while IFS= read -r f; do
-        sed -i 's/pub const TITLE: &str = "Reims vGPU";/pub const TITLE: \&str = "Linux Subsystem for macOS";/' "$f"
-      done
-    grep -rq 'pub const TITLE: &str = "Linux Subsystem for macOS"' \
-      "$SRC/crates"
-    echo "patch applied (title constant): $(basename "$patch")"
   else
     echo "error: $patch neither applies nor is already applied in $SRC" >&2
     echo "upstream moved; refresh the patch, or set LSM_RUNTIME_SRC to a checkout it fits" >&2

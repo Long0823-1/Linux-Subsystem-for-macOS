@@ -296,13 +296,28 @@ lsm display-mode desktop    # or: window
 The mode is saved in `runtime/config/linux-settings.txt`
 (`display_mode=`) and exposed at `GET/POST /api/settings/display-mode`.
 Switching while the VM runs is seamless and needs no VM restart:
-the VM always starts with its desktop window, Desktop mode
-unminimizes/activates that window and hides rootless windows
-(guest capture stops), Window mode minimizes the desktop window
-and re-shows rootless windows. Guest windows, focus, input and
-clipboard are preserved across the switch. Only a VM started
-headless by an older version (or fresh install) still needs one
-restart to gain the desktop window.
+the VM always starts with its desktop window, Desktop mode shows
+that window and hides rootless windows (guest capture stops),
+Window mode minimizes the desktop window and re-shows rootless
+windows. Guest windows, focus, input and clipboard are preserved
+across the switch. Only a VM started headless by an older version
+(or fresh install) still needs one restart to gain the desktop
+window.
+
+A VM window never steals focus: it appears without taking the
+keyboard (created not-focusable, keyboard grab only while
+focused, and a KWin script hands activation back when a new VM
+window activates itself), periodic work never unminimizes or
+activates it, and a settings change alone does not raise it.
+Only clicking the window, or pressing macOS Desktop explicitly,
+brings it to the front. Each VM window is titled
+"Linux Subsystem for macOS - <VM name>", so two running VMs are
+told apart (window switching matches by QEMU pid). The
+GoldenGate VM alone gets debounced auto-resolution: moving or
+resizing its window re-lays out for the new screen/DPI and the
+guest mode change is told once the size is stable (400 ms), so a
+drag does not thrash WindowServer. Every other VM keeps its
+existing display behaviour exactly.
 
 ## Variable disk size and memory
 - Memory/CPUs: Manager settings or `POST /api/settings/resources`
