@@ -1259,6 +1259,17 @@ int main(){
    CHECK(!dup.ok&&dup.error.find("already exists")!=std::string::npos);
    auto small=check_vm_install(VmOsKind::GoldenGate,"",existing,10*gib);
    CHECK(!small.ok&&small.error.find("Not enough free space")!=std::string::npos);
+   // Effective Golden Gate capacity: prepared installer + offloaded
+   // work disk needs only the target disk on the root filesystem.
+   CHECK(goldengate_required_bytes(root.string(),77*gib)==160*gib);
+   fs::create_directories(root/"goldengate");
+   {std::ofstream(root/"goldengate"/"installer-fresh.img")<<"x";}
+   setenv("LSM_GG_WORK_DIR","/mnt/ntfs-sda1/lsm-gg-work",1);
+   CHECK(goldengate_required_bytes(root.string(),77*gib)==60*gib);
+   auto gg_ok=check_vm_install(VmOsKind::GoldenGate,"",existing,77*gib,
+                               goldengate_required_bytes(root.string(),77*gib));
+   CHECK(gg_ok.ok&&gg_ok.vm_name=="GoldenGate-2");
+   unsetenv("LSM_GG_WORK_DIR");
    auto planned=check_vm_install(VmOsKind::Mojave,"",existing,500*gib);
    CHECK(!planned.ok&&planned.error.find("cannot be installed")!=std::string::npos);
    // Legacy profiles: defined for every planned kind, none for modern.

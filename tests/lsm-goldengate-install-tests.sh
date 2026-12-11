@@ -37,6 +37,26 @@ buf = io.BytesIO(); buf.truncate(300000 * 512)
 gg._write_gpt(buf, 300000, 2048, 2048 + 260063 - 1)
 parts = gg._gpt_partitions(buf.getvalue()[:34 * 512])
 assert parts == [(gg.ESP_GUID, 2048, 2048 + 260063 - 1)], parts
+# QEMU args: installer image read-only via snapshot, work disk
+# locking off for NTFS secondary mounts.
+class A: pass
+a = A(); a.root = "/r"; a.disk = "/r/vms/X/disk.qcow2"
+a.work = "/mnt/ntfs-sda1/lsm-gg-work/X/work.qcow2"
+a.installer = "/r/goldengate/installer-fresh.img"; a.check = False
+import tempfile, pathlib
+with tempfile.TemporaryDirectory() as td:
+    a.disk = str(pathlib.Path(td) / "disk.qcow2")
+    drv = gg.Driver.__new__(gg.Driver)
+    drv.args = a; drv.root = pathlib.Path("/r")
+    drv.disk = pathlib.Path(a.disk); drv.work = pathlib.Path(a.work)
+    drv.installer = pathlib.Path(a.installer)
+    drv.vm_dir = drv.disk.parent; drv.state = drv.vm_dir
+    drv.mon_sock = drv.vm_dir / "monitor.sock"
+    drv.qmp_sock = drv.vm_dir / "qmp.sock"
+    drv.qemu = pathlib.Path("/r/qemu")
+    joined = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+    assert "snapshot=on" in joined, joined
+    assert "file.locking=off" in joined, joined
 print("driver unit checks OK")
 PY
 
@@ -105,6 +125,10 @@ grep -q 'ssh_port = 2223' "$VM_DIR/vm.toml" || fail "ssh_port not deconflicted"
 grep -q 'disk = "disk.qcow2"' "$VM_DIR/vm.toml" || fail "disk not relative"
 grep -q 'name = "GoldenGate-9"' "$TMP/config/reims-ctl/vms.toml" \
   || fail "vms.toml registration missing"
+# lsmd runs reims-ctl with XDG_CONFIG_HOME=$ROOT/xdg-config; the VM
+# must be registered there too or Manager never lists it.
+grep -q 'name = "GoldenGate-9"' "$ROOT/xdg-config/reims-ctl/vms.toml" \
+  || fail "root xdg-config vms.toml registration missing"
 [ ! -e "$TMP/workarea/GoldenGate-9/work.qcow2" ] \
   || fail "work.qcow2 not cleaned after success"
 grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \

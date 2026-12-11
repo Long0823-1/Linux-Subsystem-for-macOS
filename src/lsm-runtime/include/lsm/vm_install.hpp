@@ -70,6 +70,17 @@ std::string unique_vm_name(const std::string& base,
 // Free bytes that must be available before starting an install.
 uint64_t vm_install_required_bytes(VmOsKind kind);
 
+// Effective Golden Gate requirement on the LSM root filesystem. The
+// generic 160 GiB covers preparing kit+installer image and keeping
+// the ~160G-virtual work disk on the root. When the installer image
+// is already prepared under <root>/goldengate (or LSM_GG_INSTALLER_IMG)
+// and goldengate-install.sh will place the work disk on a large
+// secondary mount (LSM_GG_WORK_DIR, or /mnt/ntfs-sda1 with >200 GiB
+// free while the root has <200 GiB free), only the assembled target
+// disk (~45 GiB measured) lands on the root, so 60 GiB suffices.
+uint64_t goldengate_required_bytes(const std::string& root,
+                                   uint64_t root_free_bytes);
+
 struct VmInstallCheck {
     bool ok = false;
     std::string vm_name;      // resolved (unique) name when ok
@@ -82,9 +93,13 @@ struct VmInstallCheck {
 // that already exists is refused -- existing VMs are never reused or
 // overwritten. Planned OS kinds are refused with the reason. Capacity
 // is checked against `free_bytes`.
+// `required_override` (when non-zero) replaces the generic
+// vm_install_required_bytes(kind) capacity requirement, e.g. the
+// effective Golden Gate figure from goldengate_required_bytes().
 VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name,
                                 const std::vector<std::string>& existing,
-                                uint64_t free_bytes);
+                                uint64_t free_bytes,
+                                uint64_t required_override = 0);
 
 // Legacy (planned) macOS profile: everything LSM needs to promote a
 // planned release to experimental, in one auditable place. Defining a

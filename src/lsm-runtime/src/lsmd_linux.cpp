@@ -1634,7 +1634,9 @@ struct Daemon{
       <<"\",\"support\":\""<<lsm::runtime::vm_os_support_id(os.support)
       <<"\",\"installable\":"<<(os.support!=lsm::runtime::VmOsSupport::Planned?"true":"false")
       <<",\"suggested_name\":\""<<esc(suggested)
-      <<"\",\"required_bytes\":"<<lsm::runtime::vm_install_required_bytes(os.kind)
+      <<"\",\"required_bytes\":"<<(os.kind==lsm::runtime::VmOsKind::GoldenGate
+          ?lsm::runtime::goldengate_required_bytes(root,info.free_bytes)
+          :lsm::runtime::vm_install_required_bytes(os.kind))
       <<",\"smbios\":\""<<esc(os.smbios)<<"\",\"cpu\":\""<<esc(os.cpu)
       <<"\",\"gpu\":\""<<esc(os.gpu)<<"\",\"guest_agent\":\""<<esc(os.guest_agent)
       <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)
@@ -1685,7 +1687,9 @@ struct Daemon{
    if(!lsm::runtime::inspect_storage_path(root,info,serr)){
      error="Storage location cannot be used: "+serr;return false;}
    auto check=lsm::runtime::check_vm_install(
-       kind,json_string(body,"vm_name"),vm_names(),info.free_bytes);
+       kind,json_string(body,"vm_name"),vm_names(),info.free_bytes,
+       kind==lsm::runtime::VmOsKind::GoldenGate
+           ?lsm::runtime::goldengate_required_bytes(root,info.free_bytes):0);
    if(!check.ok){error=check.error;return false;}
    vm_name_out=check.vm_name;
    if(kind==lsm::runtime::VmOsKind::Tahoe){

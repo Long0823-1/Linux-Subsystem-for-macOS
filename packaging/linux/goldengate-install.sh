@@ -42,14 +42,16 @@ VM="${VM:-GoldenGate}"
 DISK="${DISK:-$ROOT/runtime/reims-ctl/vms/$VM/disk.qcow2}"
 VM_DIR=$(dirname "$DISK")
 # work.qcow2 grows to ~160G virtual / well over 100G real during
-# assembly. Keep it off a nearly-full root filesystem: LSM_GG_WORK_DIR
+# assembly, on top of the ~45G assembled target disk. Keep it off the
+# root filesystem unless that has room for both: LSM_GG_WORK_DIR
 # wins, else fall back to a large secondary mount when the VM folder's
-# filesystem has <80G free. Removed after a successful assembly
+# filesystem has <200G free. Removed after a successful assembly
 # (LSM_GG_KEEP_WORK=1 keeps it); kept on failure for diagnosis.
+# Keep this threshold in sync with goldengate_required_bytes().
 free_gb() { d="$1"; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; df -Pk "$d" 2>/dev/null | awk 'NR==2 {print int($4/1048576)}'; }
 if [ -n "${LSM_GG_WORK_DIR:-}" ]; then
   WORK_DIR="$LSM_GG_WORK_DIR/$VM"
-elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 80 ] \
+elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 200 ] \
      && [ -d /mnt/ntfs-sda1 ] && [ -w /mnt/ntfs-sda1 ] \
      && [ "$(free_gb /mnt/ntfs-sda1 || echo 0)" -gt 200 ]; then
   WORK_DIR="/mnt/ntfs-sda1/lsm-gg-work/$VM"
@@ -206,13 +208,17 @@ else
   echo "warning: bundled driver missing, opencore.qcow2 not extracted" >&2
 fi
 # Register in reims-ctl vms.toml so lsmd/Manager list the new VM.
-REGISTRY="${XDG_CONFIG_HOME:-$HOME/.config}/reims-ctl/vms.toml"
-mkdir -p "$(dirname "$REGISTRY")"
-if ! grep -qs "^name = \"$VM\"" "$REGISTRY" 2>/dev/null; then
-  [ -f "$REGISTRY" ] && cp "$REGISTRY" "$REGISTRY.bak-goldengate"
-  printf '\n[[vm]]\nname = "%s"\ndir = "%s"\n' "$VM" "$VM_DIR" >> "$REGISTRY"
-  echo "Registered $VM in $REGISTRY"
-fi
+# lsmd runs reims-ctl with XDG_CONFIG_HOME=$ROOT/xdg-config, while a
+# standalone reims-ctl reads ~/.config; register in both (deduped).
+for REGISTRY in "$ROOT/xdg-config/reims-ctl/vms.toml" \
+                "${XDG_CONFIG_HOME:-$HOME/.config}/reims-ctl/vms.toml"; do
+  mkdir -p "$(dirname "$REGISTRY")"
+  if ! grep -qs "^name = \"$VM\"" "$REGISTRY" 2>/dev/null; then
+    [ -f "$REGISTRY" ] && cp "$REGISTRY" "$REGISTRY.bak-goldengate"
+    printf '\n[[vm]]\nname = "%s"\ndir = "%s"\n' "$VM" "$VM_DIR" >> "$REGISTRY"
+    echo "Registered $VM in $REGISTRY"
+  fi
+done
 if [ "${LSM_GG_KEEP_WORK:-0}" != 1 ] && [ "$WORK" != "$DISK" ]; then
   rm -f "$WORK"
 fi

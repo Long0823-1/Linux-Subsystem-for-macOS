@@ -387,11 +387,41 @@ uint64_t vm_install_required_bytes(VmOsKind kind) {
         default: return 100 * gib;
     }
 }
+uint64_t goldengate_required_bytes(const std::string& root,
+                                   uint64_t root_free_bytes) {
+    const uint64_t gib = 1024ull * 1024 * 1024;
+    std::error_code ec;
+    bool installer = false;
+    if (const char* env = std::getenv("LSM_GG_INSTALLER_IMG");
+        env && *env && fs::is_regular_file(env, ec))
+        installer = true;
+    for (const char* name : {"installer.img", "installer-fresh.img"})
+        if (fs::is_regular_file(fs::path(root) / "goldengate" / name, ec))
+            installer = true;
+    if (!installer) return vm_install_required_bytes(VmOsKind::GoldenGate);
+    // Work-disk placement must match goldengate-install.sh: explicit
+    // LSM_GG_WORK_DIR always wins; otherwise the script offloads to
+    // /mnt/ntfs-sda1 when the VM folder filesystem has <200 GiB free
+    // and that mount has >200 GiB free.
+    bool offload = false;
+    if (const char* env = std::getenv("LSM_GG_WORK_DIR"); env && *env)
+        offload = true;
+    else if (root_free_bytes < 200 * gib) {
+        auto space = fs::space("/mnt/ntfs-sda1", ec);
+        if (!ec && space.available > 200 * gib) offload = true;
+    }
+    if (!offload) return vm_install_required_bytes(VmOsKind::GoldenGate);
+    // Only the assembled target (~45 GiB) + opencore lands on root.
+    return 60 * gib;
+}
 VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name,
                                 const std::vector<std::string>& existing,
-                                uint64_t free_bytes) {
+                                uint64_t free_bytes,
+                                uint64_t required_override) {
     VmInstallCheck check;
-    check.required_bytes = vm_install_required_bytes(kind);
+    check.required_bytes = required_override
+                               ? required_override
+                               : vm_install_required_bytes(kind);
     const VmOsInfo& info = vm_os_info(kind);
     if (info.support == VmOsSupport::Planned) {
         check.error = std::string(info.label) + " (" + info.version +

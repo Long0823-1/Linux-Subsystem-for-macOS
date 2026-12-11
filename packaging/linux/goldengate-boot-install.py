@@ -172,11 +172,18 @@ class Driver:
             "-smp", os.environ.get("LSM_GG_CPUS", "8"),
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={vars_}",
-            "-drive", f"file={self.installer},format=raw,if=none,id=inst",
+            # snapshot=on: the packed installer image is a shared,
+            # reusable input; Recovery must never write into it.
+            "-drive", f"file={self.installer},format=raw,snapshot=on,"
+                      "if=none,id=inst",
             "-device", "nvme,drive=inst,serial=GGINST,bootindex=1",
             "-drive", f"file={self.disk},format=qcow2,if=none,id=tgt",
             "-device", "nvme,drive=tgt,serial=GGTARGET",
-            "-drive", f"file={self.work},format=qcow2,if=none,id=wrk",
+            # file.locking=off: the work disk usually lives on an
+            # NTFS (fuseblk) secondary mount where qcow2 fcntl
+            # locking fails; it is exclusively this driver's disk.
+            "-drive", f"file={self.work},format=qcow2,if=none,id=wrk,"
+                      "file.locking=off",
             "-device", "nvme,drive=wrk,serial=GGWORKDISK",
             "-device", "isa-applesmc,osk=ourhardworkbythesewordsguarded"
                        "pleasedontsteal(c)AppleComputerInc",
@@ -320,7 +327,8 @@ class Driver:
                 self.wait(min(120 * scale, max(1, deadline - time.time())))
                 shot = self.shot(f"i{i:02d}")
                 self.type_text(
-                    "grep -E 'RESULT|FIXUP_DONE' /Volumes/GGWORK/install.log; "
+                    "clear; grep -E 'RESULT|FIXUP_DONE' "
+                    "/Volumes/GGWORK/install.log; "
                     "tail -5 /Volumes/GGWORK/install.log\n")
                 self.wait(4 * scale)
                 shot = self.shot(f"j{i:02d}")
@@ -482,8 +490,10 @@ def main(argv=None):
     p.add_argument("--finalize", action="store_true",
                    help="only build opencore.qcow2 from --disk ESP "
                         "into the disk's folder")
+    # Measured assembly was ~2h52m with the work disk on NTFS; a
+    # timeout quits QEMU mid-assembly, so default well above that.
     p.add_argument("--timeout", type=int,
-                   default=int(os.environ.get("LSM_GG_TIMEOUT_SECS", "14400")))
+                   default=int(os.environ.get("LSM_GG_TIMEOUT_SECS", "28800")))
     args = p.parse_args(argv)
     if args.finalize:
         return finalize_opencore(args.disk, Path(args.disk).parent)
