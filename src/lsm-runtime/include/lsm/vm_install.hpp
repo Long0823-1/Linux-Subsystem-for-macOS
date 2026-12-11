@@ -12,6 +12,10 @@
 namespace lsm::runtime {
 
 enum class VmOsKind {
+    Lion,        // 10.7
+    MountainLion,// 10.8
+    Mavericks,   // 10.9
+    Yosemite,    // 10.10
     ElCapitan,   // 10.11
     Sierra,      // 10.12
     HighSierra,  // 10.13
@@ -89,9 +93,11 @@ VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name
 // on real hardware and the catalog support level is raised deliberately.
 // Design rationale: docs/LEGACY_MACOS.md.
 enum class LegacyInstallerRoute {
-    DirectDmg,  // Apple Support .dmg on Apple's CDN (10.11/10.12)
-    AppStore,   // Mac App Store link from Apple Support (10.13..15)
-    None,       // supported/experimental kinds have no legacy profile
+    MacRecovery, // OpenCorePkg macrecovery.py -> Apple recovery image
+                 // (Lion..Tahoe; online installer, needs guest network)
+    DirectDmg,   // Apple Support .dmg on Apple's CDN (10.11/10.12)
+    AppStore,    // Mac App Store link from Apple Support (10.13..15)
+    None,        // supported/experimental kinds have no legacy profile
 };
 
 struct LegacyProfile {
@@ -129,6 +135,13 @@ struct LegacyInstallerPlan {
 // must not invent a mirror URL for them.
 LegacyInstallerPlan legacy_installer_plan(VmOsKind kind,
                                           const std::string& dest_dir);
+
+// macrecovery.py download command for this kind (OpenCorePkg 1.0.8
+// Utilities/macrecovery/recovery_urls.txt values, user-supplied
+// 2026-12-11). Empty for Golden Gate (no Apple recovery image).
+// The recovery image is an online installer: the guest needs network
+// during installation. Tahoe uses "-os latest".
+std::string macrecovery_command(VmOsKind kind);
 
 // Unmet conditions that keep this kind planned. Empty only once the
 // kind has been verified end to end and promoted in the catalog.

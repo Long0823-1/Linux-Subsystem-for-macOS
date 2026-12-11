@@ -1,6 +1,7 @@
 #include "lsm/vm_install.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 
@@ -53,69 +54,94 @@ void replace_all(std::string& text, const std::string& from, const std::string& 
 //   12.3+). Older guests cannot run the current agent; apps-sync and
 //   rootless windows would need a legacy agent build.
 const std::vector<VmOsInfo> kCatalog = {
+    {VmOsKind::Lion, "lion", "OS X Lion", "10.7",
+     VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
+     "No reims-vgpu driver; basic framebuffer / software rendering",
+     "No ScreenCaptureKit; current guest agent cannot run",
+     "OpenCorePkg macrecovery.py recovery image (online installer)",
+     "Recovery download route exists; OpenCore profile, provisioning "
+     "and legacy guest agent unverified in LSM."},
+    {VmOsKind::MountainLion, "mountainlion", "OS X Mountain Lion", "10.8",
+     VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
+     "No reims-vgpu driver; basic framebuffer / software rendering",
+     "No ScreenCaptureKit; current guest agent cannot run",
+     "OpenCorePkg macrecovery.py recovery image (online installer)",
+     "Same gaps as Lion."},
+    {VmOsKind::Mavericks, "mavericks", "OS X Mavericks", "10.9",
+     VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
+     "No reims-vgpu driver; basic framebuffer / software rendering",
+     "No ScreenCaptureKit; current guest agent cannot run",
+     "OpenCorePkg macrecovery.py recovery image (online installer)",
+     "Same gaps as Lion."},
+    {VmOsKind::Yosemite, "yosemite", "OS X Yosemite", "10.10",
+     VmOsSupport::Planned, "MacPro5,1", "Penryn/Skylake-class",
+     "No reims-vgpu driver; basic framebuffer / software rendering",
+     "No ScreenCaptureKit; current guest agent cannot run",
+     "OpenCorePkg macrecovery.py recovery image (online installer)",
+     "Same gaps as Lion."},
     {VmOsKind::ElCapitan, "elcapitan", "OS X El Capitan", "10.11",
      VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (Penryn-class also works)",
      "No reims-vgpu driver; basic framebuffer / software rendering",
      "No ScreenCaptureKit; current guest agent cannot run",
-     "Apple Support direct download (InstallMacOSX.dmg)",
+     "macrecovery.py recovery image; Apple Support InstallMacOSX.dmg also available",
      "Installer route exists, but LSM has no verified OpenCore profile, "
      "offline provisioning or legacy guest agent for 10.11 yet."},
     {VmOsKind::Sierra, "sierra", "macOS Sierra", "10.12",
      VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (SSE4.1 required)",
      "No reims-vgpu driver; basic framebuffer / software rendering",
      "No ScreenCaptureKit; current guest agent cannot run",
-     "Apple Support direct download (InstallOS.dmg)",
+     "macrecovery.py recovery image; Apple Support InstallOS.dmg also available",
      "Same gaps as El Capitan: OpenCore profile and legacy agent unverified."},
     {VmOsKind::HighSierra, "highsierra", "macOS High Sierra", "10.13",
      VmOsSupport::Planned, "iMac18,3", "Skylake-Client",
      "No reims-vgpu driver; basic framebuffer / software rendering",
      "No ScreenCaptureKit; current guest agent cannot run",
-     "Mac App Store (Apple Support link)",
+     "macrecovery.py recovery image (online installer)",
      "QEMU/OpenCore installs are known to work, but LSM provisioning "
      "and the guest agent are not verified for 10.13."},
     {VmOsKind::Mojave, "mojave", "macOS Mojave", "10.14",
      VmOsSupport::Planned, "iMac18,3", "Skylake-Client (AVX2 required)",
      "No reims-vgpu driver; Metal needs a supported GPU passthrough",
      "No ScreenCaptureKit; current guest agent cannot run",
-     "Mac App Store (Apple Support link)",
+     "macrecovery.py recovery image (online installer)",
      "32-bit app support ends here, which is why Mojave is wanted; "
      "LSM still needs a verified OpenCore profile and legacy agent."},
     {VmOsKind::Catalina, "catalina", "macOS Catalina", "10.15",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
      "No reims-vgpu driver verified; software rendering expected",
      "No ScreenCaptureKit; current guest agent cannot run",
-     "Mac App Store (Apple Support link)",
+     "macrecovery.py recovery image (online installer)",
      "Modern SMBIOS fits, but installer download, provisioning and "
      "agent compatibility are unverified in LSM."},
     {VmOsKind::BigSur, "bigsur", "macOS Big Sur", "11",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 11; software rendering expected",
      "No ScreenCaptureKit (needs 12.3+); agent unverified",
-     "Mac App Store / softwareupdate --fetch-full-installer",
+     "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Closest legacy candidate: needs installer-route and agent checks."},
     {VmOsKind::Monterey, "monterey", "macOS Monterey", "12",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 12",
      "ScreenCaptureKit from 12.3; agent plausible, unverified",
-     "Mac App Store / softwareupdate --fetch-full-installer",
+     "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Ventura, "ventura", "macOS Ventura", "13",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
      "reims-vgpu unverified on 13",
      "ScreenCaptureKit available; agent plausible, unverified",
-     "Mac App Store / softwareupdate --fetch-full-installer",
+     "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Sonoma, "sonoma", "macOS Sonoma", "14",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 14",
      "ScreenCaptureKit available; agent plausible, unverified",
-     "Mac App Store / softwareupdate --fetch-full-installer",
+     "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Sequoia, "sequoia", "macOS Sequoia", "15",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 15",
      "ScreenCaptureKit available; agent plausible, unverified",
-     "Mac App Store / softwareupdate --fetch-full-installer",
+     "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Nearest to Tahoe; first candidate to promote after verification."},
     {VmOsKind::Tahoe, "tahoe", "macOS Tahoe", "26",
      VmOsSupport::Supported, "iMac20,1", "Skylake-Client",
@@ -153,6 +179,38 @@ const char* kLegacyAgent =
     "capture via CGWindowListCreateImage/screencapture (no "
     "ScreenCaptureKit), apps-sync via NSWorkspace";
 const std::vector<LegacyProfile> kLegacyProfiles = {
+    {VmOsKind::Lion, LegacyInstallerRoute::MacRecovery, "", "",
+     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
+     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
+     "none with Penryn", "e1000-82545em", "VGA,vgamem_mb=64",
+     "ich9-usb-ehci (10.7 has no xHCI driver)", "HFS+ only",
+     "HfsPlus/OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; "
+     "Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)", kLegacyAgent},
+    {VmOsKind::MountainLion, LegacyInstallerRoute::MacRecovery, "", "",
+     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
+     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
+     "none with Penryn", "e1000-82545em", "VGA,vgamem_mb=64",
+     "ich9-usb-ehci (10.8 xHCI support is partial)", "HFS+ only",
+     "HfsPlus/OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; "
+     "Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)", kLegacyAgent},
+    {VmOsKind::Mavericks, LegacyInstallerRoute::MacRecovery, "", "",
+     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
+     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
+     "none with Penryn", "e1000-82545em", "VGA,vgamem_mb=64",
+     "qemu-xhci", "HFS+ only",
+     "HfsPlus/OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; "
+     "Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)", kLegacyAgent},
+    {VmOsKind::Yosemite, LegacyInstallerRoute::MacRecovery, "", "",
+     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
+     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
+     "none with Penryn", "e1000-82545em", "VGA,vgamem_mb=64",
+     "qemu-xhci", "HFS+ only",
+     "HfsPlus/OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; "
+     "Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)", kLegacyAgent},
     {VmOsKind::ElCapitan, LegacyInstallerRoute::DirectDmg,
      "http://updates-http.cdn-apple.com/2019/cert/"
      "061-41424-20191024-218af9ec-cf50-4516-9011-228c78eda3d2/"
@@ -279,6 +337,10 @@ const char* vm_os_support_id(VmOsSupport support) {
 }
 std::string vm_os_default_name(VmOsKind kind) {
     switch (kind) {
+        case VmOsKind::Lion: return "Lion";
+        case VmOsKind::MountainLion: return "MountainLion";
+        case VmOsKind::Mavericks: return "Mavericks";
+        case VmOsKind::Yosemite: return "Yosemite";
         case VmOsKind::ElCapitan: return "ElCapitan";
         case VmOsKind::Sierra: return "Sierra";
         case VmOsKind::HighSierra: return "HighSierra";
@@ -314,6 +376,10 @@ uint64_t vm_install_required_bytes(VmOsKind kind) {
         case VmOsKind::GoldenGate: return 160 * gib;
         case VmOsKind::Tahoe: return 140 * gib;  // matches Provisioner::plan
         // Legacy installers are far smaller; budget disk + installer.
+        case VmOsKind::Lion:
+        case VmOsKind::MountainLion:
+        case VmOsKind::Mavericks:
+        case VmOsKind::Yosemite:
         case VmOsKind::ElCapitan:
         case VmOsKind::Sierra:
         case VmOsKind::HighSierra:
@@ -348,7 +414,12 @@ VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name
         }
     }
     if (free_bytes < check.required_bytes) {
-        auto gib = [](uint64_t b) { return std::to_string(b / (1024ull * 1024 * 1024)); };
+        auto gib = [](uint64_t b) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%.1f",
+                          b / (1024.0 * 1024.0 * 1024.0));
+            return std::string(buf);
+        };
         check.error = std::string("Not enough free space to install ") + info.label +
                       ": needs about " + gib(check.required_bytes) +
                       " GiB free, only " + gib(free_bytes) +
@@ -415,7 +486,13 @@ std::vector<std::string> legacy_promotion_blockers(VmOsKind kind) {
     // untouched) before the catalog level is raised. See
     // docs/LEGACY_MACOS.md for the checklist behind each line.
     std::vector<std::string> blockers;
-    if (profile->installer_route == LegacyInstallerRoute::DirectDmg)
+    if (profile->installer_route == LegacyInstallerRoute::MacRecovery ||
+        !macrecovery_command(kind).empty())
+        blockers.push_back(
+            "recovery image downloaded via OpenCorePkg macrecovery.py "
+            "and chunklist verified; guest network works in Recovery "
+            "(online installer)");
+    else if (profile->installer_route == LegacyInstallerRoute::DirectDmg)
         blockers.push_back(
             "installer .dmg downloaded from Apple CDN and package "
             "signature verified (pkgutil --check-signature in a guest)");
@@ -431,6 +508,38 @@ std::vector<std::string> legacy_promotion_blockers(VmOsKind kind) {
     blockers.push_back("reboot persistence and existing-VM isolation re-checked");
     return blockers;
 }
+
+// board-id/MLB pairs from OpenCorePkg 1.0.8
+// Utilities/macrecovery/recovery_urls.txt (user-supplied 2026-12-11;
+// cross-checked against Dortania's mac-install-recovery list).
+// macrecovery.py downloads the recovery image straight from Apple;
+// it is an online installer, so the guest needs network in Recovery.
+std::string macrecovery_command(VmOsKind kind) {
+    struct Entry { VmOsKind kind; const char* board; const char* mlb; bool latest; };
+    static const Entry kEntries[] = {
+        {VmOsKind::Lion, "Mac-C3EC7CD22292981F", "00000000000F0HM00", false},
+        {VmOsKind::MountainLion, "Mac-7DF2A3B5E5D671ED", "00000000000F65100", false},
+        {VmOsKind::Mavericks, "Mac-F60DEB81FF30ACF6", "00000000000FNN100", false},
+        {VmOsKind::Yosemite, "Mac-E43C1C25D4880AD6", "00000000000GDVW00", false},
+        {VmOsKind::ElCapitan, "Mac-FFE5EF870D7BA81A", "00000000000GQRX00", false},
+        {VmOsKind::Sierra, "Mac-77F17D7DA9285301", "00000000000J0DX00", false},
+        {VmOsKind::HighSierra, "Mac-7BA5B2D9E42DDD94", "00000000000J80300", false},
+        {VmOsKind::Mojave, "Mac-7BA5B2DFE22DDD8C", "00000000000KXPG00", false},
+        {VmOsKind::Catalina, "Mac-CFF7D910A743CAAF", "00000000000PHCD00", false},
+        {VmOsKind::BigSur, "Mac-2BD1B31983FE1663", "00000000000000000", false},
+        {VmOsKind::Monterey, "Mac-E43C1C25D4880AD6", "00000000000000000", false},
+        {VmOsKind::Ventura, "Mac-B4831CEBD52A0C4C", "00000000000000000", false},
+        {VmOsKind::Sonoma, "Mac-827FAC58A8FDFA22", "00000000000000000", false},
+        {VmOsKind::Sequoia, "Mac-7BA5B2D9E42DDD94", "00000000000000000", false},
+        {VmOsKind::Tahoe, "Mac-CFF7D910A743CAAF", "00000000000000000", true},
+    };
+    for (const auto& e : kEntries) {
+        if (e.kind != kind) continue;
+        return std::string("python3 ./macrecovery.py -b ") + e.board +
+               " -m " + e.mlb + (e.latest ? " -os latest" : "") + " download";
+    }
+    return {};
+}
 std::string goldengate_install_command(const std::string& root,
                                        const std::string& exe_dir,
                                        const std::string& vm_name,
@@ -442,7 +551,10 @@ std::string goldengate_install_command(const std::string& root,
         std::error_code ec;
         for (const fs::path& candidate :
              {fs::path(root) / "share" / "lsm" / "goldengate-install.sh",
-              fs::path(exe_dir) / ".." / "share" / "lsm" / "goldengate-install.sh"}) {
+              fs::path(exe_dir) / ".." / "share" / "lsm" / "goldengate-install.sh",
+              // Source-tree runs (dev/test): the bundled standard script.
+              fs::path(exe_dir) / ".." / ".." / "packaging" / "linux" /
+                  "goldengate-install.sh"}) {
             if (fs::is_regular_file(candidate, ec)) {
                 cmd = "sh " + shell_quote(candidate.string()) +
                       " --vm {vm} --root {root} --disk {disk}";

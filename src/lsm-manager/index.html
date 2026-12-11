@@ -111,8 +111,12 @@
                 <div class="row-sub">Used for auto-login; never stored by LSM.</div></div>
                 <input id="vm-add-password" type="password" autocomplete="new-password" /></div>
             </div>
+            <div class="row"><div><div class="row-title">Apple license</div>
+              <div class="row-sub">macOS is Apple's software. Install only if you accept Apple's license terms for the version you selected.</div></div>
+              <label class="check"><input type="checkbox" id="vm-add-license" /> I accept</label></div>
             <div class="row"><div><div class="row-title">Install</div>
-              <div class="row-sub" id="vm-add-progress">Progress appears here; installation runs in the background.</div></div>
+              <div class="row-sub" id="vm-add-progress">Progress appears here; installation runs in the background.</div>
+              <div class="vm-add-bar" id="vm-add-bar" hidden><div class="vm-add-bar-fill" id="vm-add-bar-fill"></div></div></div>
               <button class="btn primary" id="vm-add-install">Install VM</button></div>
           </div>
         </div>

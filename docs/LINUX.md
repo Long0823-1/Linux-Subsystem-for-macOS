@@ -414,7 +414,7 @@ Support levels are honest, not aspirational:
 | macOS | Level | Notes |
 |---|---|---|
 | Tahoe 26 | supported | Existing fresh-install route, reims-vgpu + guest agent verified |
-| Golden Gate 27 | experimental | Self-installer from the ARM-Support repo, launched via `LSM_GOLDENGATE_INSTALL_CMD` template (`{vm}` `{root}` `{disk}`) or `share/lsm/goldengate-install.sh` |
+| Golden Gate 27 | experimental | Bundled `share/lsm/goldengate-install.sh` standard entry (preflight + missing-input list + VM/disk preparation + progress); assembly inputs from the ARM-Support repo, see below |
 | Sequoia 15 .. Big Sur 11 | planned | Apple routes exist (App Store / `softwareupdate --fetch-full-installer`); installer route, reims-vgpu and agent unverified in LSM |
 | Catalina 10.15 .. High Sierra 10.13 | planned | App Store route; no ScreenCaptureKit, so the current guest agent/rootless cannot run |
 | Sierra 10.12, El Capitan 10.11 | planned | Apple Support direct `.dmg` download; needs a verified OpenCore profile (MacPro5,1-class SMBIOS), software rendering only, legacy guest agent |
@@ -424,6 +424,24 @@ the legacy guest-agent design) and the promotion gates that keep
 these versions planned are documented in
 [LEGACY_MACOS.md](LEGACY_MACOS.md); `lsm vm catalog` prints each
 profile and its unmet blocker count.
+
+Golden Gate preparation: the bundled installer script checks its
+inputs first and lists every missing piece with its preparation step
+(`goldengate-install.sh --check --root <lsm-root>`). It needs a packed
+installer image (`$LSM_GG_INSTALLER_IMG` or
+`<root>/goldengate/installer.img`; prepared in the
+Linux-Subsystem-for-macOS-ARM-Support repo via fetch-inputs, hao-kit
+staging in a Tahoe guest, `build-installer-kit.py --recovery-only`,
+`pack-installer-image.py --split-oversize`) and an assembly boot
+driver (`$LSM_GG_BOOT_CMD` template with `{vm}` `{root}` `{disk}`
+`{installer}` `{work}`, or executable
+`<root>/goldengate/boot-install.sh`) that boots the installer image
+with the target+work disks and runs `gg-run.sh` in Tahoe Recovery.
+Progress lines `LSM_PROGRESS <percent> <stage> <detail>` from the
+script/driver appear in Manager and `lsm setup-progress`. Missing
+inputs stop the install before any VM is created. The Manager Add VM
+panel shows free space up front and requires explicit Apple license
+acceptance before Install is enabled.
 
 Planned versions appear in the Manager catalog with their SMBIOS/CPU/
 GPU/guest-agent notes and the missing pieces, and are refused with

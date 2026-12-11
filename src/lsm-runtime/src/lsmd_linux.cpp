@@ -31,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -130,6 +131,30 @@ int run_argv(const std::vector<std::string>& argv,std::string* out=nullptr){
  if(out){::close(pipefd[1]);char buf[4096];ssize_t n;out->clear();while((n=::read(pipefd[0],buf,sizeof(buf)))>0)out->append(buf,static_cast<size_t>(n));::close(pipefd[0]);}
  int st=0;::waitpid(pid,&st,0);return WIFEXITED(st)?WEXITSTATUS(st):1;
 }
+// Like run_argv, but invokes on_line for each output line as it
+// arrives (installer progress markers) while still capturing all
+// output for the failure tail.
+int run_argv_stream(const std::vector<std::string>& argv,std::string* out,
+                    const std::function<void(const std::string&)>& on_line){
+ int pipefd[2]={-1,-1};if(::pipe(pipefd)!=0)return 127;
+ pid_t pid=::fork();if(pid<0)return 127;
+ if(pid==0){::dup2(pipefd[1],STDOUT_FILENO);::dup2(pipefd[1],STDERR_FILENO);
+  ::close(pipefd[0]);::close(pipefd[1]);
+  std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);
+  ::execvp(a[0],a.data());::_exit(127);}
+ ::close(pipefd[1]);char buf[4096];ssize_t n;std::string pending;
+ if(out)out->clear();
+ while((n=::read(pipefd[0],buf,sizeof(buf)))>0){
+  if(out)out->append(buf,static_cast<size_t>(n));
+  pending.append(buf,static_cast<size_t>(n));
+  size_t pos;while((pos=pending.find('\n'))!=std::string::npos){
+   std::string line=pending.substr(0,pos);pending.erase(0,pos+1);
+   if(!line.empty()&&line.back()=='\r')line.pop_back();
+   on_line(line);}}
+ if(!pending.empty())on_line(pending);
+ ::close(pipefd[0]);int st=0;::waitpid(pid,&st,0);
+ return WIFEXITED(st)?WEXITSTATUS(st):1;
+}
 void spawn_detached(const std::vector<std::string>& argv){
  pid_t pid=::fork();if(pid!=0)return;::setsid();pid_t p2=::fork();if(p2!=0)_exit(0);
  std::vector<char*> a;for(auto&s:argv)a.push_back(const_cast<char*>(s.c_str()));a.push_back(nullptr);::execvp(a[0],a.data());::_exit(127);
@@ -169,7 +194,7 @@ struct ExportJob{
 };
 struct ImportJob{
  std::mutex mu;bool active=false,running=false,failed=false,ready=false,resumable=false;
- int stage_index=1;int64_t started=0,stage_started=0;
+ int stage_index=1;int percent=-1;int64_t started=0,stage_started=0;
  std::string state="idle",stage="preflight",title,detail,error,vm_name,dest_dir,source_kind;
 };
 struct Daemon{
@@ -1438,11 +1463,12 @@ struct Daemon{
    lsm::runtime::TemporaryCsrState cst;
    bool pending=lsm::runtime::load_temporary_csr_state(root,cst)&&cst.temporary;
    std::ostringstream o;
+   int pct=import_job.ready?100:import_job.percent;
    o<<"{\"state\":\""<<import_job.state<<"\",\"percent\":"
-    <<(import_job.ready?100:-1)
+    <<pct
     <<",\"stage\":\""<<import_job.stage<<"\",\"stage_index\":"<<import_job.stage_index
-    <<",\"stage_count\":10,\"stage_percent\":"<<(import_job.ready?100:-1)
-    <<",\"indeterminate\":"<<(import_job.ready?"false":"true")
+    <<",\"stage_count\":10,\"stage_percent\":"<<pct
+    <<",\"indeterminate\":"<<(pct>=0?"false":"true")
     <<",\"bytes_done\":"<<bytes
     <<",\"elapsed_sec\":"<<(import_job.started?std::max<int64_t>(0,now-import_job.started):0)
     <<",\"stage_elapsed_sec\":"<<(import_job.stage_started?std::max<int64_t>(0,now-import_job.stage_started):0)
@@ -1518,7 +1544,7 @@ struct Daemon{
    {
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.active=true;import_job.failed=false;import_job.ready=false;
-     import_job.resumable=false;import_job.stage_index=1;import_job.state="preparing";
+     import_job.resumable=false;import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.error.clear();import_job.running=true;import_job.source_kind="vm";
      import_job.vm_name=name;import_job.dest_dir=vm_dir_for(name).string();
      import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
@@ -1611,7 +1637,9 @@ struct Daemon{
       <<"\",\"required_bytes\":"<<lsm::runtime::vm_install_required_bytes(os.kind)
       <<",\"smbios\":\""<<esc(os.smbios)<<"\",\"cpu\":\""<<esc(os.cpu)
       <<"\",\"gpu\":\""<<esc(os.gpu)<<"\",\"guest_agent\":\""<<esc(os.guest_agent)
-      <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)<<"\"";
+      <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)
+      <<"\",\"macrecovery_command\":\""
+      <<esc(lsm::runtime::macrecovery_command(os.kind))<<"\"";
      if(auto*profile=lsm::runtime::vm_legacy_profile(os.kind)){
        auto plan=lsm::runtime::legacy_installer_plan(os.kind,".");
        o<<",\"legacy_profile\":{\"qemu_cpu\":\""<<esc(profile->qemu_cpu)
@@ -1687,7 +1715,7 @@ struct Daemon{
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.active=true;import_job.failed=false;import_job.ready=false;
      import_job.resumable=true;import_job.running=true;
-     import_job.stage_index=1;import_job.state="preparing";
+     import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.source_kind="goldengate";
      import_job.vm_name=check.vm_name;
      import_job.dest_dir=vm_dir_for(check.vm_name).string();
@@ -1702,7 +1730,22 @@ struct Daemon{
      import_set(5,"macos-install","Installing macOS Golden Gate",
                 "Assembly runs in the background; existing VMs keep running");
      std::string out;
-     int rc=run_argv({"/bin/sh","-c",cmd},&out);
+     // Installer progress contract: "LSM_PROGRESS <pct> <stage> <detail>"
+     int rc=run_argv_stream({"/bin/sh","-c",cmd},&out,[this](const std::string& line){
+       const std::string tag="LSM_PROGRESS ";
+       if(line.rfind(tag,0)!=0)return;
+       std::istringstream ss(line.substr(tag.size()));
+       int pct=-1;std::string stage,detail;
+       if(!(ss>>pct>>stage))return;
+       std::getline(ss,detail);
+       if(!detail.empty()&&detail.front()==' ')detail.erase(0,1);
+       std::lock_guard<std::mutex> lk(import_job.mu);
+       if(pct>=0&&pct<=100)import_job.percent=pct;
+       if(import_job.stage!=stage)
+         import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
+       import_job.stage=stage;
+       if(!detail.empty())import_job.detail=detail;
+     });
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.running=false;
      if(rc==0&&fs::exists(vm_dir_for(name)/"disk.qcow2")){
@@ -1768,7 +1811,7 @@ struct Daemon{
    {
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.active=true;import_job.failed=false;import_job.ready=false;
-     import_job.resumable=false;import_job.stage_index=1;import_job.state="preparing";
+     import_job.resumable=false;import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.title.clear();import_job.detail.clear();
      import_job.error.clear();import_job.running=true;import_job.state="preparing";import_job.source_kind="disk";
      import_job.vm_name=name;

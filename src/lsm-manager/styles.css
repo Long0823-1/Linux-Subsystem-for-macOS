@@ -564,7 +564,10 @@ body.dropping .drop-card .arrow { animation: nudge 1.2s var(--ease) infinite; }
 .vm-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 .vm-settings .row .vm-actions { margin-top: 0; max-width: 300px; }
 .vm-settings select,
-.vm-settings input[type="number"] {
+.vm-settings input[type="number"],
+.vm-settings input[type="text"],
+.vm-settings input:not([type]) ,
+.vm-settings input[type="password"] {
   font: inherit; color: var(--ink); background: var(--glass-strong);
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
 }
@@ -578,6 +581,9 @@ body.dropping .drop-card .arrow { animation: nudge 1.2s var(--ease) infinite; }
 .vm-settings .password-settings .row-sub { max-width: none; }
 .vm-settings .check { align-items: flex-start; max-width: none; line-height: 1.5; }
 .vm-settings .check input { margin-top: 1px; }
+.vm-add-bar { height: 8px; border-radius: 4px; background: var(--hover); margin-top: 8px; overflow: hidden; max-width: 42ch; }
+.vm-add-bar-fill { height: 100%; width: 0; border-radius: 4px; background: linear-gradient(135deg, var(--brand-1), var(--brand-2)); transition: width .4s ease; }
+.vm-add-bar.indeterminate .vm-add-bar-fill { width: 40%; animation: breathe 1.6s ease-in-out infinite; }
 .vm-settings button[disabled],
 .vm-settings input[disabled] { opacity: .5; }
 @media (max-width: 640px) {

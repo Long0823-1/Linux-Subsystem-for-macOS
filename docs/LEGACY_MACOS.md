@@ -1,4 +1,4 @@
-# Legacy macOS (El Capitan .. Sequoia): design to leave "planned"
+# Legacy macOS (Lion .. Sequoia): design to leave "planned"
 
 Status 2026-12-11: profiles are defined in code
 (`vm_legacy_profile()` in `src/lsm-runtime/src/vm_install.cpp`) and
@@ -6,7 +6,8 @@ shown by `lsm vm catalog` / `GET /api/vm/install/catalog`. **No legacy
 release is installable yet** — every one stays `planned` until the
 promotion gates at the bottom are demonstrated on an isolated VM.
 Priority order: El Capitan 10.11 and Mojave 10.14 first (direct Apple
-download / last 32-bit-capable release), then the rest.
+download / last 32-bit-capable release), then the rest. The catalog
+also lists Lion 10.7 .. Yosemite 10.10 (planned, same gates).
 
 ## 1. Apple-official installer routes (verified 2026-12-11)
 
@@ -20,6 +21,43 @@ Source: Apple Support 102662, "How to download and install macOS"
 | High Sierra 10.13 .. Sequoia 15 | Mac App Store links on the same page | none — Apple gates the download on a compatible Mac |
 | Tahoe 26 / Golden Gate 27 | Software Update / Terminal | existing LSM routes |
 
+### macrecovery route (adopted 2026-12-11, user-supplied)
+
+OpenCorePkg 1.0.8 `Utilities/macrecovery/macrecovery.py` downloads the
+Apple recovery image for Lion..Tahoe directly, given a board-id/MLB
+pair from its `recovery_urls.txt`. This removes the App Store
+compatible-Mac gate (the former main Mojave blocker) without mirrors:
+the image still comes from Apple, and the chunklist is verified by
+macrecovery itself. It is an **online installer** — the guest needs
+working network inside Recovery during installation, so the legacy NIC
+(e1000 up to Catalina) must work there; that is a promotion gate.
+
+| macOS | macrecovery command |
+|---|---|
+| Lion 10.7 | `python3 ./macrecovery.py -b Mac-C3EC7CD22292981F -m 00000000000F0HM00 download` |
+| Mountain Lion 10.8 | `python3 ./macrecovery.py -b Mac-7DF2A3B5E5D671ED -m 00000000000F65100 download` |
+| Mavericks 10.9 | `python3 ./macrecovery.py -b Mac-F60DEB81FF30ACF6 -m 00000000000FNN100 download` |
+| Yosemite 10.10 | `python3 ./macrecovery.py -b Mac-E43C1C25D4880AD6 -m 00000000000GDVW00 download` |
+| El Capitan 10.11 | `python3 ./macrecovery.py -b Mac-FFE5EF870D7BA81A -m 00000000000GQRX00 download` |
+| Sierra 10.12 | `python3 ./macrecovery.py -b Mac-77F17D7DA9285301 -m 00000000000J0DX00 download` |
+| High Sierra 10.13 | `python3 ./macrecovery.py -b Mac-7BA5B2D9E42DDD94 -m 00000000000J80300 download` |
+| Mojave 10.14 | `python3 ./macrecovery.py -b Mac-7BA5B2DFE22DDD8C -m 00000000000KXPG00 download` |
+| Catalina 10.15 | `python3 ./macrecovery.py -b Mac-CFF7D910A743CAAF -m 00000000000PHCD00 download` |
+| Big Sur 11 | `python3 ./macrecovery.py -b Mac-2BD1B31983FE1663 -m 00000000000000000 download` |
+| Monterey 12 | `python3 ./macrecovery.py -b Mac-E43C1C25D4880AD6 -m 00000000000000000 download` |
+| Ventura 13 | `python3 ./macrecovery.py -b Mac-B4831CEBD52A0C4C -m 00000000000000000 download` |
+| Sonoma 14 | `python3 ./macrecovery.py -b Mac-827FAC58A8FDFA22 -m 00000000000000000 download` |
+| Sequoia 15 | `python3 ./macrecovery.py -b Mac-7BA5B2D9E42DDD94 -m 00000000000000000 download` |
+| Tahoe 26 | `python3 ./macrecovery.py -b Mac-CFF7D910A743CAAF -m 00000000000000000 -os latest download` |
+
+`lsm vm catalog` and `GET /api/vm/install/catalog`
+(`macrecovery_command`) print the same command per OS
+(`macrecovery_command()` in vm_install.cpp). The downloaded
+`com.apple.recovery.boot/BaseSystem.dmg` + `.chunklist` go on a FAT32
+GPT image beside the OpenCore ESP, exactly like the Golden Gate
+installer image layout. Download/boot verification in LSM is still
+pending; legacy releases stay `planned` until the gates below pass.
+
 Both `.dmg` links answered HTTP 200 from Apple's CDN on 2026-12-11
 (not downloaded: see "why no test install yet"). The `.dmg` contains a
 `.pkg`; running it on a Mac puts `Install OS X El Capitan.app` /
@@ -32,14 +70,8 @@ Rules LSM follows here:
   (enforced by `apple_official_installer_url()`, exact-host match).
 - No mirrors, no third-party images. App Store releases get **no**
   invented URL: `legacy_installer_plan()` refuses them with the reason.
-- The undocumented Apple endpoints other tools use (sucatalog on
-  `swscan.apple.com`, Internet Recovery on `osrecovery.apple.com`) are
-  Apple servers but not a documented route; using them is a separate
-  decision, not assumed here. This is the main Mojave blocker: a Tahoe
-  guest (iMac20,1) is not Mojave-compatible, so its App Store "Get"
-  is dimmed. Options, in order: (a) download on a real compatible Mac
-  and transfer a `createinstallmedia` image, (b) decide to use the
-  sucatalog route, (c) wait.
+- The macrecovery route above supersedes the former Mojave blocker
+  (App Store compatible-Mac gate). sucatalog mirrors remain unused.
 - Apple publishes no SHA-256 for these installers. Verification is the
   package signature: `pkgutil --check-signature` / `spctl` inside a
   macOS guest before the image is trusted, plus size sanity.

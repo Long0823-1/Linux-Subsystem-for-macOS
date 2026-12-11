@@ -672,6 +672,8 @@ int main(int argc,char** argv){
                   <<"\n    agent: "<<profile->agent_mode;
          auto plan=legacy_installer_plan(os.kind,".");
          if(plan.ok)std::cout<<"\n    installer: "<<plan.url;
+         std::string mr=macrecovery_command(os.kind);
+         if(!mr.empty())std::cout<<"\n    macrecovery: "<<mr;
          std::cout<<"\n    promotion blockers: "
                   <<legacy_promotion_blockers(os.kind).size()<<" unmet (docs/LEGACY_MACOS.md)\n";
        }

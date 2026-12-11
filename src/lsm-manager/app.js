@@ -828,7 +828,8 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
       for (const button of document.querySelectorAll("[data-vm-action]")) button.disabled = true;
       return;
     }
-    const name = list.vms.some((vm) => vm.name === selectedName) ? selectedName : list.current;
+    const name = list.vms.some((vm) => vm.name === selectedName) ? selectedName
+      : list.vms.some((vm) => vm.name === list.current) ? list.current : list.vms[0].name;
     select.value = name;
     const settings = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`);
     if (!settings.ok) throw new Error(settings.error || "VM settings unavailable");
@@ -842,29 +843,38 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
 // ---------- add another VM (Tahoe / Golden Gate / legacy catalog) ----------
 let vmAddCatalog = null;
 let vmAddPoll = null;
+let vmAddNameEdited = false;
 function vmAddSelectedOs() {
   return vmAddCatalog?.os?.find((os) => os.id === $("vm-add-os").value) || null;
 }
+function fmtGiB(bytes) { return `${(bytes / 1073741824).toFixed(1)} GiB`; }
 function renderVmAddOs() {
   const os = vmAddSelectedOs();
   if (!os) return;
-  const gib = Math.round((os.required_bytes || 0) / 1073741824);
+  const free = vmAddCatalog.free_bytes || 0;
+  const enough = free >= (os.required_bytes || 0);
   $("vm-add-os-note").textContent =
-    `${os.label} ${os.version} · ${os.support} · needs about ${gib} GiB free` +
+    `${os.label} ${os.version} · ${os.support} · needs about ${fmtGiB(os.required_bytes || 0)} free` +
+    ` · ${fmtGiB(free)} free on this storage${enough ? "" : " — not enough free space"}` +
     ` · SMBIOS ${os.smbios} · ${os.route}` +
     (os.note ? ` ${os.note}` : "") +
     ` GPU: ${os.gpu}. Guest agent: ${os.guest_agent}.`;
-  $("vm-add-name").value = os.suggested_name || "";
+  // Keep a hand-typed VM name across OS switches.
+  if (!vmAddNameEdited) $("vm-add-name").value = os.suggested_name || "";
   $("vm-add-account").hidden = os.id !== "tahoe";
-  $("vm-add-install").disabled = !os.installable;
-  $("vm-add-install").textContent = os.installable ? "Install VM" : "Not installable yet";
+  const licenseOk = $("vm-add-license").checked;
+  $("vm-add-install").disabled = !os.installable || !enough || !licenseOk;
+  $("vm-add-install").textContent = !os.installable ? "Not installable yet"
+    : !enough ? "Not enough free space"
+    : !licenseOk ? "Accept the license to install" : "Install VM";
 }
-async function loadVmAddCatalog() {
+async function loadVmAddCatalog(keepOs) {
   try {
     const r = await api("/api/vm/install/catalog");
     if (!r.ok || !Array.isArray(r.os)) throw new Error(r.error || "catalog unavailable");
     vmAddCatalog = r;
     const select = $("vm-add-os");
+    const previous = keepOs ? select.value : "";
     select.replaceChildren();
     // Installable first (Tahoe, Golden Gate), then planned legacy.
     const ordered = [...r.os].sort((a, b) =>
@@ -877,21 +887,33 @@ async function loadVmAddCatalog() {
          os.support === "experimental" ? " (experimental)" : " (planned)");
       select.appendChild(option);
     }
-    select.value = "tahoe";
+    select.value = ordered.some((os) => os.id === previous) ? previous : "tahoe";
     renderVmAddOs();
   } catch (e) {
     $("vm-add-os-note").textContent = e.message || "Couldn't load the macOS catalog.";
   }
 }
+function setVmAddBar(percent) {
+  const bar = $("vm-add-bar");
+  bar.hidden = false;
+  bar.classList.toggle("indeterminate", !(percent >= 0));
+  $("vm-add-bar-fill").style.width = percent >= 0 ? `${Math.min(100, percent)}%` : "";
+}
 $("vm-add-toggle").onclick = async () => {
   const panel = $("vm-add-panel");
   panel.hidden = !panel.hidden;
-  if (!panel.hidden && !vmAddCatalog) await loadVmAddCatalog();
+  if (!panel.hidden) await loadVmAddCatalog(true);
 };
 $("vm-add-os").onchange = renderVmAddOs;
+$("vm-add-name").oninput = () => { vmAddNameEdited = true; };
+$("vm-add-license").onchange = renderVmAddOs;
 $("vm-add-install").onclick = async () => {
   const os = vmAddSelectedOs();
   if (!os || !os.installable) return;
+  if (!$("vm-add-license").checked) {
+    toast("Accept Apple's license terms to install macOS.", "bad");
+    return;
+  }
   const body = {
     os: os.id,
     vm_name: $("vm-add-name").value.trim(),
@@ -908,6 +930,7 @@ $("vm-add-install").onclick = async () => {
   }
   $("vm-add-install").disabled = true;
   $("vm-add-progress").textContent = `Starting ${os.label} install…`;
+  setVmAddBar(-1);
   const r = await api("/api/vm/install", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -916,8 +939,9 @@ $("vm-add-install").onclick = async () => {
   $("vm-add-password").value = "";
   if (!r.ok) {
     $("vm-add-progress").textContent = r.error || "Install could not start.";
+    $("vm-add-bar").hidden = true;
     toast(r.error || "Install could not start.", "bad");
-    $("vm-add-install").disabled = false;
+    renderVmAddOs();
     return;
   }
   toast(`Installing ${os.label} as VM “${r.vm_name}”. Existing VMs are untouched.`, "ok");
@@ -926,17 +950,24 @@ $("vm-add-install").onclick = async () => {
     const p = await api("/api/setup/progress").catch(() => null);
     if (!p) return;
     const elapsed = p.elapsed_sec ? ` · ${Math.floor(p.elapsed_sec / 60)} min` : "";
+    const pct = typeof p.percent === "number" && p.percent >= 0 ? ` · ${p.percent}%` : "";
     $("vm-add-progress").textContent =
-      `${p.title || p.state || "Installing"}${p.detail ? ` — ${p.detail}` : ""}${elapsed}`;
+      `${p.title || p.state || "Installing"}${p.detail ? ` — ${p.detail}` : ""}${pct}${elapsed}`;
+    setVmAddBar(p.percent);
     if (p.state === "ready" || p.state === "failed") {
       clearInterval(vmAddPoll);
-      $("vm-add-install").disabled = false;
       if (p.state === "ready") {
-        toast(`VM “${r.vm_name}” is ready. Select it above to use it.`, "ok");
-        vmAddCatalog = null;
+        setVmAddBar(100);
+        toast(`VM “${r.vm_name}” is ready and selected below.`, "ok");
+        // Refresh catalog (free space + suggested names) and clear the
+        // created name so Install cannot be pressed again by accident.
+        vmAddNameEdited = false;
+        await loadVmAddCatalog(true);
         await refreshVmSettings(r.vm_name);
       } else {
+        $("vm-add-bar").hidden = true;
         toast(p.error || "Install failed.", "bad");
+        renderVmAddOs();
       }
     }
   }, 3000);

@@ -1229,7 +1229,7 @@ int main(){
    CHECK(parse_vm_os_kind("mojave",kind)&&kind==VmOsKind::Mojave);
    CHECK(parse_vm_os_kind("high_sierra",kind)&&kind==VmOsKind::HighSierra);
    CHECK(!parse_vm_os_kind("windows",kind));
-   CHECK(vm_os_catalog().size()==12);
+   CHECK(vm_os_catalog().size()==16);
    CHECK(vm_os_info(VmOsKind::Tahoe).support==VmOsSupport::Supported);
    CHECK(vm_os_info(VmOsKind::GoldenGate).support==VmOsSupport::Experimental);
    CHECK(vm_os_info(VmOsKind::ElCapitan).support==VmOsSupport::Planned);
@@ -1263,6 +1263,13 @@ int main(){
    auto mj=legacy_installer_plan(VmOsKind::Mojave,"/tmp/lsm-legacy");
    CHECK(!mj.ok&&mj.url.empty()&&mj.error.find("App Store")!=std::string::npos);
    CHECK(!legacy_installer_plan(VmOsKind::Tahoe,"/tmp").ok);
+   // macrecovery route (OpenCorePkg 1.0.8 board-id/MLB list).
+   CHECK(macrecovery_command(VmOsKind::Mojave).find("-b Mac-7BA5B2DFE22DDD8C -m 00000000000KXPG00")!=std::string::npos);
+   CHECK(macrecovery_command(VmOsKind::ElCapitan).find("-b Mac-FFE5EF870D7BA81A -m 00000000000GQRX00")!=std::string::npos);
+   CHECK(macrecovery_command(VmOsKind::Lion).find("Mac-C3EC7CD22292981F")!=std::string::npos);
+   CHECK(macrecovery_command(VmOsKind::Tahoe).find("-os latest")!=std::string::npos);
+   CHECK(macrecovery_command(VmOsKind::GoldenGate).empty());
+   CHECK(parse_vm_os_kind("mountain-lion",kind)&&kind==VmOsKind::MountainLion);
    // Host allowlist is exact: lookalikes and mirrors are refused.
    CHECK(!apple_official_installer_url("https://updates-http.cdn-apple.com.evil.example/x.dmg"));
    CHECK(!apple_official_installer_url("https://example.com/InstallMacOSX.dmg"));
@@ -1280,6 +1287,12 @@ int main(){
    CHECK(cmd.find("'/r/disk.qcow2'")!=std::string::npos);
    unsetenv("LSM_GOLDENGATE_INSTALL_CMD");
    CHECK(goldengate_install_command(root.string(),root.string(),"X","/d").empty());
+   // Bundled standard script is discovered under share/lsm.
+   fs::create_directories(root/"share"/"lsm");
+   {std::ofstream(root/"share"/"lsm"/"goldengate-install.sh")<<"#!/bin/sh\n";}
+   std::string bundled=goldengate_install_command(root.string(),root.string(),"GoldenGate-2","/r/disk.qcow2");
+   CHECK(bundled.find("goldengate-install.sh")!=std::string::npos);
+   CHECK(bundled.find("--vm 'GoldenGate-2'")!=std::string::npos);
    // Per-VM fresh-install state does not clobber another VM's state.
    FreshInstallState a;a.origin="fresh";a.phase="ready";a.settings.username="alice";
    FreshInstallState b;b.origin="fresh";b.phase="installing";b.settings.username="bob";
