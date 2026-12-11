@@ -41,7 +41,22 @@ ROOT="${ROOT:-${LSM_ROOT:-$HOME/.local/share/lsm}}"
 VM="${VM:-GoldenGate}"
 DISK="${DISK:-$ROOT/runtime/reims-ctl/vms/$VM/disk.qcow2}"
 VM_DIR=$(dirname "$DISK")
-WORK="$VM_DIR/work.qcow2"
+# work.qcow2 grows to ~160G virtual / well over 100G real during
+# assembly. Keep it off a nearly-full root filesystem: LSM_GG_WORK_DIR
+# wins, else fall back to a large secondary mount when the VM folder's
+# filesystem has <80G free. Removed after a successful assembly
+# (LSM_GG_KEEP_WORK=1 keeps it); kept on failure for diagnosis.
+free_gb() { d="$1"; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; df -Pk "$d" 2>/dev/null | awk 'NR==2 {print int($4/1048576)}'; }
+if [ -n "${LSM_GG_WORK_DIR:-}" ]; then
+  WORK_DIR="$LSM_GG_WORK_DIR/$VM"
+elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 80 ] \
+     && [ -d /mnt/ntfs-sda1 ] && [ -w /mnt/ntfs-sda1 ] \
+     && [ "$(free_gb /mnt/ntfs-sda1 || echo 0)" -gt 200 ]; then
+  WORK_DIR="/mnt/ntfs-sda1/lsm-gg-work/$VM"
+else
+  WORK_DIR="$VM_DIR"
+fi
+WORK="$WORK_DIR/work.qcow2"
 
 progress() { echo "LSM_PROGRESS $1 $2 $3"; }
 
@@ -72,6 +87,7 @@ fi
 command -v python3 >/dev/null 2>&1 || add_missing "python3 on PATH (runs the bundled Golden Gate boot driver)."
 [ -x "$QEMU" ] || add_missing "LSM runtime QEMU ($QEMU). Prepare: install/repair the LSM runtime (Manager runtime repair or install-lsm-runtime.sh)."
 command -v qemu-img >/dev/null 2>&1 || add_missing "qemu-img on PATH (Arch: pacman -S qemu-img; Debian: apt install qemu-utils)."
+command -v tesseract >/dev/null 2>&1 || add_missing "tesseract on PATH (boot driver OCRs the Recovery screen for RESULT/FIXUP_DONE; any installed language works, eng not required. Arch: pacman -S tesseract tesseract-data-eng)."
 if [ -n "${LSM_GG_REPO:-}" ] && [ ! -f "$LSM_GG_REPO/scripts/recovery-install.sh" ]; then
   add_missing "ARM-Support repo at LSM_GG_REPO=$LSM_GG_REPO has no scripts/recovery-install.sh; clone https://github.com/Long0823-1/Linux-Subsystem-for-macOS-ARM-Support there."
 fi
@@ -83,6 +99,7 @@ if [ "$CHECK" -eq 1 ]; then
   elif [ -x "$BOOT_SCRIPT" ]; then echo "  boot driver: $BOOT_SCRIPT (override)";
   else echo "  boot driver: ${BUNDLED_DRIVER:-MISSING} (bundled)"; fi
   echo "  qemu: $QEMU"
+  echo "  work disk: $WORK"
   if [ -n "$missing" ]; then
     echo "Missing inputs:$missing"
     exit 3
@@ -103,18 +120,24 @@ if [ -e "$DISK" ]; then
 fi
 
 progress 5 preparing "Preparing VM folder and disks for $VM"
-mkdir -p "$VM_DIR" || exit 1
+mkdir -p "$VM_DIR" "$WORK_DIR" || exit 1
+echo "Golden Gate work disk: $WORK (VM folder free $(free_gb "$VM_DIR")G)"
 # Sizes match gg-run.sh disk selection in Recovery (target 85.9 GB,
 # work 171.8 GB decimal); do not change one without the other.
 qemu-img create -f qcow2 "$DISK" 80G >/dev/null || exit 1
 qemu-img create -f qcow2 "$WORK" 160G >/dev/null || exit 1
 if [ ! -f "$VM_DIR/vm.toml" ]; then
+  SSH_PORT=2222
+  while grep -qs "ssh_port = $SSH_PORT" \
+        "$ROOT"/runtime/reims-ctl/vms/*/vm.toml 2>/dev/null; do
+    SSH_PORT=$((SSH_PORT + 1))
+  done
   cat > "$VM_DIR/vm.toml" <<EOF
 name = "$VM"
 profile = "q35-x86_64"
 cpus = 8
 memory_mib = 16384
-disk = "$DISK"
+disk = "disk.qcow2"
 disk_format = "qcow2"
 stop_timeout_secs = 90
 graphics = "reims-vgpu"
@@ -131,7 +154,7 @@ enabled = true
 
 [network]
 enabled = true
-ssh_port = 2223
+ssh_port = $SSH_PORT
 
 [logs]
 enabled = true
@@ -171,5 +194,27 @@ if [ "$rc" -ne 0 ]; then
 fi
 progress 95 verifying "Verifying installed Golden Gate disk"
 qemu-img check "$DISK" >/dev/null || { echo "installed disk failed qemu-img check: $DISK" >&2; exit 1; }
+# Bootable OpenCore comes from the assembled target ESP (hao OpenCore);
+# a generic reims-ctl opencore.qcow2 has no Golden Gate boot entries.
+progress 96 finalize "Extracting OpenCore from target ESP"
+if [ -n "$BUNDLED_DRIVER" ]; then
+  python3 "$BUNDLED_DRIVER" --finalize --root "$ROOT" --disk "$DISK" \
+    --installer "$INSTALLER" --work "$WORK" || {
+    echo "opencore.qcow2 extraction failed; VM folder kept at $VM_DIR" >&2
+    exit 1; }
+else
+  echo "warning: bundled driver missing, opencore.qcow2 not extracted" >&2
+fi
+# Register in reims-ctl vms.toml so lsmd/Manager list the new VM.
+REGISTRY="${XDG_CONFIG_HOME:-$HOME/.config}/reims-ctl/vms.toml"
+mkdir -p "$(dirname "$REGISTRY")"
+if ! grep -qs "^name = \"$VM\"" "$REGISTRY" 2>/dev/null; then
+  [ -f "$REGISTRY" ] && cp "$REGISTRY" "$REGISTRY.bak-goldengate"
+  printf '\n[[vm]]\nname = "%s"\ndir = "%s"\n' "$VM" "$VM_DIR" >> "$REGISTRY"
+  echo "Registered $VM in $REGISTRY"
+fi
+if [ "${LSM_GG_KEEP_WORK:-0}" != 1 ] && [ "$WORK" != "$DISK" ]; then
+  rm -f "$WORK"
+fi
 progress 100 done "macOS Golden Gate installed as $VM"
 echo "Golden Gate VM '$VM' installed: $DISK"

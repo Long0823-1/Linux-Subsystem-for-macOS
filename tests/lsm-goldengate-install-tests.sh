@@ -1,0 +1,117 @@
+#!/bin/sh
+# goldengate-install.sh + goldengate-boot-install.py: OCR language
+# fallback (no eng traineddata), tolerant RESULT/FIXUP_DONE classify,
+# opencore.qcow2 extraction from target ESP, vms.toml registration,
+# work disk placement. Uses fake qemu/qemu-img/tesseract where needed.
+set -eu
+INSTALL_SH=${1:?usage: lsm-goldengate-install-tests.sh <goldengate-install.sh> <goldengate-boot-install.py>}
+DRIVER=${2:?usage: lsm-goldengate-install-tests.sh <goldengate-install.sh> <goldengate-boot-install.py>}
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+command -v python3 >/dev/null || { echo "SKIP: python3 missing"; exit 0; }
+
+# --- driver unit checks: classify + OCR language selection ---
+python3 - "$DRIVER" <<'PY' || fail "driver unit checks"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("gg", sys.argv[1])
+gg = importlib.util.module_from_spec(spec); spec.loader.exec_module(gg)
+assert gg.classify_screen("RESULT rc=0\nFIXUP_DONE") == "success"
+assert gg.classify_screen("RESULT rc = 0\nFIXUP DONE") == "success"
+assert gg.classify_screen("result rc=0 assembly finished") == "success"
+assert gg.classify_screen("RESULT rc=1") == "failure"
+assert gg.classify_screen("still assembling") is None
+assert gg.classify_screen("") is None
+# afr-only tesseract (Arch default here) must not pick eng
+import subprocess
+orig = gg.subprocess.run
+gg.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(
+    a, 0, stdout='List of available languages in "/usr/share/tessdata/" (2):\nafr\nosd\n')
+gg._OCR_LANG = None
+assert gg.ocr_language("tesseract") == "afr", gg._OCR_LANG
+gg.subprocess.run = orig
+# GPT round-trip
+import io
+buf = io.BytesIO(); buf.truncate(300000 * 512)
+gg._write_gpt(buf, 300000, 2048, 2048 + 260063 - 1)
+parts = gg._gpt_partitions(buf.getvalue()[:34 * 512])
+assert parts == [(gg.ESP_GUID, 2048, 2048 + 260063 - 1)], parts
+print("driver unit checks OK")
+PY
+
+# --- install.sh end-to-end with fakes ---
+ROOT="$TMP/root"; BIN="$TMP/bin"; SHARE="$TMP/share"
+mkdir -p "$ROOT/runtime/reims-ctl/qemu/current/bin" \
+         "$ROOT/runtime/reims-ctl/vms/Existing" "$ROOT/goldengate" \
+         "$BIN" "$SHARE" "$TMP/config/reims-ctl" "$TMP/workarea"
+cp "$INSTALL_SH" "$SHARE/goldengate-install.sh"
+cp "$DRIVER" "$SHARE/goldengate-boot-install.py"
+: > "$ROOT/goldengate/installer.img"
+printf 'name = "Existing"\n[network]\nssh_port = 2222\n' \
+  > "$ROOT/runtime/reims-ctl/vms/Existing/vm.toml"
+printf '[[vm]]\nname = "Existing"\ndir = "%s"\n' \
+  "$ROOT/runtime/reims-ctl/vms/Existing" > "$TMP/config/reims-ctl/vms.toml"
+# fake qemu binary (only existence is checked)
+printf '#!/bin/sh\nexit 0\n' > "$ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
+chmod +x "$ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
+# fake qemu-img: create/check/convert/dd over plain files; dd writes a
+# minimal GPT+ESP head for finalize (count=34) and ESP bytes otherwise.
+cat > "$BIN/qemu-img" <<'EOF'
+#!/bin/sh
+cmd=$1; shift
+case "$cmd" in
+  create) : > "$3" ;;
+  check) [ -f "$1" ] ;;
+  convert) cp "$5" "$6" ;;
+  dd)
+    for a in "$@"; do case "$a" in of=*) out=${a#of=};; count=*) n=${a#count=};; esac; done
+    python3 - "$out" "$n" <<'PY'
+import sys
+out, n = sys.argv[1], int(sys.argv[2])
+data = bytearray(n * 512)
+if n == 34:  # GPT head with one ESP partition at 2048..262110
+    import struct, uuid, zlib
+    data[510:512] = b"\x55\xaa"
+    h = bytearray(512); h[0:8] = b"EFI PART"
+    struct.pack_into("<IIII", h, 8, 0x10000, 92, 0, 0)
+    struct.pack_into("<QQQQ", h, 24, 1, 262143, 34, 262110)
+    h[56:72] = uuid.uuid4().bytes_le
+    struct.pack_into("<QII", h, 72, 2, 128, 128)
+    e = bytearray(128)
+    e[0:16] = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").bytes_le
+    e[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into("<QQQ", e, 32, 2048, 262110, 0)
+    struct.pack_into("<I", h, 88, zlib.crc32(bytes(e) + bytes(127 * 128)))
+    struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])))
+    data[512:1024] = h; data[1024:1152] = e
+open(out, "wb").write(data)
+PY
+    ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$BIN/tesseract"
+chmod +x "$BIN/qemu-img" "$BIN/tesseract"
+
+DISK="$ROOT/runtime/reims-ctl/vms/GoldenGate-9/disk.qcow2"
+PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
+LSM_GG_WORK_DIR="$TMP/workarea" LSM_GG_BOOT_CMD='true' \
+  sh "$SHARE/goldengate-install.sh" --vm GoldenGate-9 --root "$ROOT" \
+     --disk "$DISK" > "$TMP/install.log" 2>&1 \
+  || { cat "$TMP/install.log"; fail "install.sh run"; }
+VM_DIR=$(dirname "$DISK")
+[ -f "$VM_DIR/opencore.qcow2" ] || fail "opencore.qcow2 not extracted"
+grep -q 'ssh_port = 2223' "$VM_DIR/vm.toml" || fail "ssh_port not deconflicted"
+grep -q 'disk = "disk.qcow2"' "$VM_DIR/vm.toml" || fail "disk not relative"
+grep -q 'name = "GoldenGate-9"' "$TMP/config/reims-ctl/vms.toml" \
+  || fail "vms.toml registration missing"
+[ ! -e "$TMP/workarea/GoldenGate-9/work.qcow2" ] \
+  || fail "work.qcow2 not cleaned after success"
+grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \
+  || fail "work disk not placed in LSM_GG_WORK_DIR"
+
+# idempotent registration on re-check
+PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
+  sh "$SHARE/goldengate-install.sh" --check --root "$ROOT" >/dev/null \
+  || fail "--check"
+echo "goldengate install tests OK"

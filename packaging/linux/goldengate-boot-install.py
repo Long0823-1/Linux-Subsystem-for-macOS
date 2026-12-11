@@ -36,15 +36,49 @@ def log(*args):
 
 
 def classify_screen(text):
-    """Return 'success', 'failure', or None from OCR'd install.log tail."""
+    """Return 'success', 'failure', or None from OCR'd install.log tail.
+
+    OCR of a 1280x800 Recovery screen mangles underscores/spacing, so
+    match tolerantly (FIXUP_DONE / FIXUP DONE, RESULT rc = 0)."""
     if not text:
         return None
-    if "FIXUP_DONE" in text and re.search(r"RESULT\s+rc=0\b", text):
+    t = text.upper()
+    ok = re.search(r"RESULT\s+RC\s*=\s*0\b", t)
+    done = re.search(r"FIXUP[ _]*DONE", t) or re.search(
+        r"ASSEMBLY\s+FINISHED", t)
+    if ok and done:
         return "success"
-    m = re.search(r"RESULT\s+rc=([1-9][0-9]*)\b", text)
-    if m:
+    if re.search(r"RESULT\s+RC\s*=\s*[1-9][0-9]*\b", t):
         return "failure"
     return None
+
+
+_OCR_LANG = None
+
+
+def ocr_language(exe):
+    """Pick a tesseract language that is actually installed.
+
+    Arch installs may ship only afr/osd (no eng); calling tesseract
+    with its eng default then fails and OCR is always empty, so the
+    assembly success markers are never seen. Prefer eng, else the
+    first installed non-osd language (afr reads Latin text fine)."""
+    global _OCR_LANG
+    if _OCR_LANG is not None:
+        return _OCR_LANG
+    _OCR_LANG = os.environ.get("LSM_GG_OCR_LANG", "")
+    if not _OCR_LANG:
+        try:
+            out = subprocess.run([exe, "--list-langs"], capture_output=True,
+                                 text=True, timeout=30).stdout
+            langs = [ln.strip() for ln in out.splitlines()[1:] if ln.strip()]
+        except (OSError, subprocess.TimeoutExpired):
+            langs = []
+        if "eng" in langs:
+            _OCR_LANG = "eng"
+        else:
+            _OCR_LANG = next((l for l in langs if l != "osd"), "")
+    return _OCR_LANG
 
 
 KEYMAP = {
@@ -190,9 +224,23 @@ class Driver:
         exe = shutil.which("tesseract")
         if not exe or not path.is_file():
             return ""
+        src = path
         try:
-            out = subprocess.run([exe, str(path), "stdout", "--psm", "6"],
-                                 capture_output=True, text=True, timeout=60)
+            from PIL import Image
+            img = Image.open(path).convert("L")
+            img = img.resize((img.width * 2, img.height * 2),
+                             Image.LANCZOS)
+            src = path.with_suffix(".ocr.png")
+            img.save(src)
+        except Exception:
+            src = path
+        cmd = [exe, str(src), "stdout", "--psm", "6"]
+        lang = ocr_language(exe)
+        if lang:
+            cmd += ["-l", lang]
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=60)
             return out.stdout
         except (OSError, subprocess.TimeoutExpired):
             return ""
@@ -303,6 +351,126 @@ class Driver:
                     self.proc.kill()
 
 
+ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+
+
+def _gpt_partitions(raw):
+    """Parse GPT from the first 34 sectors of a raw disk image."""
+    import struct
+    import uuid
+    if raw[510:512] != b"\x55\xaa" or raw[512:520] != b"EFI PART":
+        raise ValueError("no GPT header")
+    entries_lba, count, size = struct.unpack_from("<QII", raw, 512 + 72)
+    parts = []
+    for i in range(count):
+        off = entries_lba * 512 + i * size
+        guid = str(uuid.UUID(bytes_le=raw[off:off + 16]))
+        first, last = struct.unpack_from("<QQ", raw, off + 32)
+        if first and guid != "00000000-0000-0000-0000-000000000000":
+            parts.append((guid, first, last))
+    return parts
+
+
+def _write_gpt(f, total_sectors, first, last):
+    """Write a one-partition (ESP) GPT, primary+backup."""
+    import struct
+    import uuid
+    import zlib
+
+    def header(current, backup, entries_lba):
+        h = bytearray(512)
+        h[0:8] = b"EFI PART"
+        struct.pack_into("<IIII", h, 8, 0x00010000, 92, 0, 0)
+        struct.pack_into("<QQQQ", h, 24, current, backup, 34,
+                         total_sectors - 34)
+        h[56:72] = uuid.uuid4().bytes_le
+        struct.pack_into("<QII", h, 72, entries_lba, 128, 128)
+        crc = zlib.crc32(bytes(h[:92]))
+        struct.pack_into("<I", h, 16, crc)
+        return h
+
+    entries = bytearray(128 * 128)
+    entries[0:16] = uuid.UUID(ESP_GUID).bytes_le
+    entries[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into("<QQQ", entries, 32, first, last, 0)
+    name = "ESP".encode("utf-16-le")
+    entries[56:56 + len(name)] = name
+    ecrc = zlib.crc32(bytes(entries))
+    for hdr_lba, entries_lba, backup in ((1, 2, total_sectors - 1),
+                                         (total_sectors - 1,
+                                          total_sectors - 33, 1)):
+        h = header(hdr_lba, backup, entries_lba)
+        struct.pack_into("<I", h, 88, ecrc)
+        struct.pack_into("<I", h, 16, 0)
+        struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:92])))
+        f.seek(hdr_lba * 512)
+        f.write(h)
+        f.seek(entries_lba * 512)
+        f.write(entries)
+    f.seek(0)
+    mbr = bytearray(512)
+    mbr[446 + 4] = 0xEE
+    struct.pack_into("<II", mbr, 446 + 8, 1,
+                     min(total_sectors - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xaa"
+    f.write(mbr)
+
+
+def finalize_opencore(disk, vm_dir):
+    """Build opencore.qcow2 from the target disk's ESP.
+
+    The hao OpenCore on the assembled target ESP (AICPM disabled,
+    DummyPowerManagement) is what boots Golden Gate; the generic
+    reims-ctl OpenCore has no boot entries for it. Extract the ESP
+    partition verbatim (FAT preserved) into a small GPT disk."""
+    disk, vm_dir = Path(disk), Path(vm_dir)
+    head = vm_dir / ".esp-head.raw"
+    esp = vm_dir / ".esp.raw"
+    raw = vm_dir / ".opencore.raw"
+    out = vm_dir / "opencore.qcow2"
+    try:
+        subprocess.run(["qemu-img", "dd", "-f", "qcow2", "-O", "raw",
+                        "--force-share", "bs=512", "count=34",
+                        f"if={disk}", f"of={head}"], check=True,
+                       capture_output=True, text=True)
+        parts = _gpt_partitions(head.read_bytes())
+        esp_part = next((p for p in parts if p[0] == ESP_GUID), None)
+        if esp_part is None:
+            raise ValueError(f"no ESP partition on {disk}: {parts}")
+        _, first, last = esp_part
+        count = last - first + 1
+        subprocess.run(["qemu-img", "dd", "-f", "qcow2", "-O", "raw",
+                        "--force-share", "bs=512", f"skip={first}",
+                        f"count={count}", f"if={disk}", f"of={esp}"],
+                       check=True, capture_output=True, text=True)
+        total = 2048 + count + 2048
+        with open(raw, "wb") as f:
+            f.truncate(total * 512)
+            _write_gpt(f, total, 2048, 2048 + count - 1)
+            f.seek(2048 * 512)
+            with open(esp, "rb") as src:
+                shutil.copyfileobj(src, f, 1024 * 1024)
+        tmp_out = vm_dir / ".opencore.qcow2.tmp"
+        subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2",
+                        str(raw), str(tmp_out)], check=True,
+                       capture_output=True, text=True)
+        if out.exists():
+            bak = vm_dir / "opencore.qcow2.bak-generic-reims"
+            if not bak.exists():
+                shutil.copyfile(out, bak)
+        tmp_out.replace(out)
+        log(f"opencore.qcow2 built from target ESP "
+            f"({count * 512 // 1024**2} MiB ESP)")
+        return 0
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        detail = getattr(e, "stderr", "") or ""
+        print(f"finalize failed: {e} {detail}", file=sys.stderr)
+        return 4
+    finally:
+        for p in (head, esp, raw):
+            p.unlink(missing_ok=True)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--vm", default="GoldenGate")
@@ -311,9 +479,14 @@ def main(argv=None):
     p.add_argument("--installer", required=True)
     p.add_argument("--work", required=True)
     p.add_argument("--check", action="store_true")
+    p.add_argument("--finalize", action="store_true",
+                   help="only build opencore.qcow2 from --disk ESP "
+                        "into the disk's folder")
     p.add_argument("--timeout", type=int,
                    default=int(os.environ.get("LSM_GG_TIMEOUT_SECS", "14400")))
     args = p.parse_args(argv)
+    if args.finalize:
+        return finalize_opencore(args.disk, Path(args.disk).parent)
     try:
         return Driver(args).run()
     except (OSError, RuntimeError) as e:
