@@ -169,3 +169,23 @@ confusing the in-flight install's state. The profile/code work above
 is the safe subset. Next step when the host is idle: download the El
 Capitan `.dmg` (Apple CDN), verify its signature in the Tahoe guest,
 build the installer image by route 1, and run gates 2–6.
+
+
+## macrecovery vendoring + first download verification (2026-12-11)
+
+`macrecovery.py`/`boards.json` are vendored unmodified from
+OpenCorePkg 1.0.8 DEBUG (`third_party/macrecovery/`, BSD-3-Clause,
+zip SHA-256 in `README.lsm.md`) and installed to
+`share/lsm/macrecovery/`.
+
+Verified on Arch (user network): El Capitan board
+`Mac-FFE5EF870D7BA81A` / MLB `00000000000GQRX00` download completed,
+`RecoveryImage.dmg` 455.5 MB, chunklist verification passed.
+The same request from a datacenter IP returned HTTP 403 from
+`osrecovery.apple.com`; run macrecovery from the user's network.
+
+Work order (user instruction 2026-12-11): (1) fresh Golden Gate LSM
+integration, (2) test-VM/remnant/sda1 cleanup, (4) Golden Gate
+additional-VM assembly verification, (3) legacy all-OS verification
+(Lion..Sequoia + Tahoe download/Recovery boot/isolated install with
+per-OS result table). Legacy stays `planned` until step (3).

@@ -2,7 +2,8 @@
 # Keep proprietary Apple software, large images, caches, and build artifacts out of git.
 
 upstream/
-third_party/
+third_party/*
+!third_party/macrecovery/
 toolchains/
 cache/
 build/

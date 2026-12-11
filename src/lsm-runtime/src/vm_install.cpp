@@ -535,7 +535,7 @@ std::string macrecovery_command(VmOsKind kind) {
     };
     for (const auto& e : kEntries) {
         if (e.kind != kind) continue;
-        return std::string("python3 ./macrecovery.py -b ") + e.board +
+        return std::string("python3 share/lsm/macrecovery/macrecovery.py -b ") + e.board +
                " -m " + e.mlb + (e.latest ? " -os latest" : "") + " download";
     }
     return {};
