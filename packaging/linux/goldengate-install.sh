@@ -135,6 +135,21 @@ if [ ! -f "$VM_DIR/vm.toml" ]; then
         /mnt/ntfs-sda1/lsm-vms/*/vm.toml 2>/dev/null; do
     SSH_PORT=$((SSH_PORT + 1))
   done
+  # reims-ctl adds x-avx512-xstate=on (Zen 4 op-cache gain via RgfxGate;
+  # unmeasured on Intel). On a Golden Gate guest that widens the signal
+  # mcontext to AVX-512 size while CPUID AVX512BW stays clear, and hao's
+  # user-space signal resume then refuses it (RES_STATE): sandboxed
+  # daemons whose profile denies SYS_sigreturn (sharingd) die with SIGILL
+  # on the first probe fault. Verified 2026-12-12 on an isolated clone:
+  # x-avx512-xstate=off in cpu_flags (applied after reims-ctl's own flag)
+  # keeps sharingd resident with active AirDrop/Handoff endpoints.
+  # Keep it on AMD hosts, where the Zen gain is real and sharingd stays
+  # broken until libhao carries the AVX-512-resume downgrade
+  # (ARM-Support patches/hao-runtime-avx512-resume.patch).
+  CPU_FLAGS="+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"
+  if grep -qs '^vendor_id[[:space:]]*:[[:space:]]*GenuineIntel' /proc/cpuinfo; then
+    CPU_FLAGS="+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,x-avx512-xstate=off,check"
+  fi
   cat > "$VM_DIR/vm.toml" <<EOF
 name = "$VM"
 profile = "q35-x86_64"
@@ -169,7 +184,7 @@ opencore_format = "qcow2"
 firmware_code = "OVMF_CODE.fd"
 firmware_vars = "OVMF_VARS.fd"
 cpu_model = "Skylake-Client-noTSX-IBRS"
-cpu_flags = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"
+cpu_flags = "$CPU_FLAGS"
 disk_controller = "nvme"
 disk_port = 3
 EOF
