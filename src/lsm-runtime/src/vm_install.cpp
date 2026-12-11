@@ -387,18 +387,42 @@ uint64_t vm_install_required_bytes(VmOsKind kind) {
         default: return 100 * gib;
     }
 }
-uint64_t goldengate_required_bytes(const std::string& root,
-                                   uint64_t root_free_bytes) {
-    const uint64_t gib = 1024ull * 1024 * 1024;
+namespace {
+const uint64_t kGiB = 1024ull * 1024 * 1024;
+bool goldengate_installer_present(const std::string& root) {
     std::error_code ec;
-    bool installer = false;
     if (const char* env = std::getenv("LSM_GG_INSTALLER_IMG");
         env && *env && fs::is_regular_file(env, ec))
-        installer = true;
+        return true;
     for (const char* name : {"installer.img", "installer-fresh.img"})
         if (fs::is_regular_file(fs::path(root) / "goldengate" / name, ec))
-            installer = true;
-    if (!installer) return vm_install_required_bytes(VmOsKind::GoldenGate);
+            return true;
+    return false;
+}
+bool goldengate_secondary_available() {
+    std::error_code ec;
+    auto space = fs::space("/mnt/ntfs-sda1", ec);
+    return !ec && space.available > 200 * kGiB;
+}
+}  // namespace
+std::string goldengate_disk_path(const std::string& root,
+                                 const std::string& vm_name,
+                                 uint64_t root_free_bytes) {
+    if (const char* env = std::getenv("LSM_GG_VM_DIR"); env && *env)
+        return (fs::path(env) / vm_name / "disk.qcow2").string();
+    if (root_free_bytes < 60 * kGiB && goldengate_secondary_available())
+        return (fs::path("/mnt/ntfs-sda1/lsm-vms") / vm_name /
+                "disk.qcow2").string();
+    return (fs::path(root) / "runtime" / "reims-ctl" / "vms" / vm_name /
+            "disk.qcow2").string();
+}
+uint64_t goldengate_required_bytes(const std::string& root,
+                                   uint64_t root_free_bytes) {
+    if (!goldengate_installer_present(root))
+        return vm_install_required_bytes(VmOsKind::GoldenGate);
+    // VM folder on the secondary mount: almost nothing lands on root.
+    if (root_free_bytes < 60 * kGiB && goldengate_secondary_available())
+        return 2 * kGiB;
     // Work-disk placement must match goldengate-install.sh: explicit
     // LSM_GG_WORK_DIR always wins; otherwise the script offloads to
     // /mnt/ntfs-sda1 when the VM folder filesystem has <200 GiB free
@@ -406,13 +430,11 @@ uint64_t goldengate_required_bytes(const std::string& root,
     bool offload = false;
     if (const char* env = std::getenv("LSM_GG_WORK_DIR"); env && *env)
         offload = true;
-    else if (root_free_bytes < 200 * gib) {
-        auto space = fs::space("/mnt/ntfs-sda1", ec);
-        if (!ec && space.available > 200 * gib) offload = true;
-    }
+    else if (root_free_bytes < 200 * kGiB)
+        offload = goldengate_secondary_available();
     if (!offload) return vm_install_required_bytes(VmOsKind::GoldenGate);
     // Only the assembled target (~45 GiB) + opencore lands on root.
-    return 60 * gib;
+    return 60 * kGiB;
 }
 VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name,
                                 const std::vector<std::string>& existing,

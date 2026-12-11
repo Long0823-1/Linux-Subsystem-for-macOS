@@ -131,7 +131,8 @@ qemu-img create -f qcow2 "$WORK" 160G >/dev/null || exit 1
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222
   while grep -qs "ssh_port = $SSH_PORT" \
-        "$ROOT"/runtime/reims-ctl/vms/*/vm.toml 2>/dev/null; do
+        "$ROOT"/runtime/reims-ctl/vms/*/vm.toml \
+        /mnt/ntfs-sda1/lsm-vms/*/vm.toml 2>/dev/null; do
     SSH_PORT=$((SSH_PORT + 1))
   done
   cat > "$VM_DIR/vm.toml" <<EOF
@@ -219,6 +220,13 @@ for REGISTRY in "$ROOT/xdg-config/reims-ctl/vms.toml" \
     echo "Registered $VM in $REGISTRY"
   fi
 done
+# VM folder on a secondary mount: link it back into the root vms
+# folder so lsmd/Manager list and operate it like any other VM.
+LINK="$ROOT/runtime/reims-ctl/vms/$VM"
+if [ "$VM_DIR" != "$LINK" ] && [ ! -e "$LINK" ]; then
+  mkdir -p "$(dirname "$LINK")"
+  ln -s "$VM_DIR" "$LINK" && echo "Linked $LINK -> $VM_DIR"
+fi
 if [ "${LSM_GG_KEEP_WORK:-0}" != 1 ] && [ "$WORK" != "$DISK" ]; then
   rm -f "$WORK"
 fi

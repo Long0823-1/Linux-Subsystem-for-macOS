@@ -113,7 +113,9 @@ EOF
 printf '#!/bin/sh\nexit 0\n' > "$BIN/tesseract"
 chmod +x "$BIN/qemu-img" "$BIN/tesseract"
 
-DISK="$ROOT/runtime/reims-ctl/vms/GoldenGate-9/disk.qcow2"
+# VM folder on a secondary mount (capacity placement): the script
+# must link it back into the root vms folder for lsmd/Manager.
+DISK="$TMP/secondary/lsm-vms/GoldenGate-9/disk.qcow2"
 PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
 LSM_GG_WORK_DIR="$TMP/workarea" LSM_GG_BOOT_CMD='true' \
   sh "$SHARE/goldengate-install.sh" --vm GoldenGate-9 --root "$ROOT" \
@@ -133,6 +135,10 @@ grep -q 'name = "GoldenGate-9"' "$ROOT/xdg-config/reims-ctl/vms.toml" \
   || fail "work.qcow2 not cleaned after success"
 grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \
   || fail "work disk not placed in LSM_GG_WORK_DIR"
+[ -L "$ROOT/runtime/reims-ctl/vms/GoldenGate-9" ] \
+  || fail "secondary VM folder not linked into root vms folder"
+[ -f "$ROOT/runtime/reims-ctl/vms/GoldenGate-9/vm.toml" ] \
+  || fail "linked VM folder has no vm.toml"
 
 # idempotent registration on re-check
 PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \

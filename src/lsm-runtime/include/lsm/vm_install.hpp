@@ -81,6 +81,17 @@ uint64_t vm_install_required_bytes(VmOsKind kind);
 uint64_t goldengate_required_bytes(const std::string& root,
                                    uint64_t root_free_bytes);
 
+// Where the new Golden Gate VM's disk.qcow2 will be created. Normally
+// <root>/runtime/reims-ctl/vms/<vm>/disk.qcow2. When the root
+// filesystem cannot hold the assembled target (<60 GiB free) but a
+// large secondary mount (/mnt/ntfs-sda1, >200 GiB free) exists, the
+// VM folder goes to /mnt/ntfs-sda1/lsm-vms/<vm>/ instead and
+// goldengate-install.sh links it back into the root vms folder.
+// LSM_GG_VM_DIR overrides the VM folder parent directory.
+std::string goldengate_disk_path(const std::string& root,
+                                 const std::string& vm_name,
+                                 uint64_t root_free_bytes);
+
 struct VmInstallCheck {
     bool ok = false;
     std::string vm_name;      // resolved (unique) name when ok

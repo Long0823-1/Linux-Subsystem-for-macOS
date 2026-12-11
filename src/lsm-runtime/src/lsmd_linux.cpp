@@ -1307,7 +1307,10 @@ struct Daemon{
    std::vector<std::string> names;std::error_code ec;
    fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
    for(auto& e:fs::directory_iterator(vms,ec)){
-     if(!e.is_directory(ec)||e.is_symlink(ec))continue;
+     if(!e.is_directory(ec))continue;
+     // A VM folder may live on a large secondary mount, linked back
+     // here (Golden Gate capacity placement); require its vm.toml.
+     if(e.is_symlink(ec)&&!fs::exists(e.path()/"vm.toml"))continue;
      std::string name=e.path().filename().string();
      if(valid_vm_name(name))names.push_back(name);
    }
@@ -1704,7 +1707,10 @@ struct Daemon{
                                          csr,allocate_ssh_port(),error);
    }
    // Golden Gate (experimental): launch the configured self-installer.
-   fs::path disk=vm_dir_for(check.vm_name)/"disk.qcow2";
+   // Disk placement follows capacity: root VM folder normally, large
+   // secondary mount when the root cannot hold the assembled target.
+   fs::path disk=lsm::runtime::goldengate_disk_path(
+       root,check.vm_name,info.free_bytes);
    std::string cmd=lsm::runtime::goldengate_install_command(
        root,exe_dir().string(),check.vm_name,disk.string());
    if(cmd.empty()){
@@ -1722,7 +1728,7 @@ struct Daemon{
      import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.source_kind="goldengate";
      import_job.vm_name=check.vm_name;
-     import_job.dest_dir=vm_dir_for(check.vm_name).string();
+     import_job.dest_dir=disk.parent_path().string();
      import_job.started=import_job.stage_started=
          static_cast<int64_t>(std::time(nullptr));
      import_job.title="Installing macOS Golden Gate";
@@ -1730,7 +1736,7 @@ struct Daemon{
      import_job.error.clear();
    }
    std::string name=check.vm_name;
-   import_thread=std::thread([this,cmd,name]{
+   import_thread=std::thread([this,cmd,name,disk]{
      import_set(5,"macos-install","Installing macOS Golden Gate",
                 "Assembly runs in the background; existing VMs keep running");
      std::string out;
@@ -1752,7 +1758,7 @@ struct Daemon{
      });
      std::lock_guard<std::mutex> lk(import_job.mu);
      import_job.running=false;
-     if(rc==0&&fs::exists(vm_dir_for(name)/"disk.qcow2")){
+     if(rc==0&&fs::exists(disk)){
        import_job.ready=true;import_job.state="ready";
        import_job.stage_index=10;import_job.stage="done";
        import_job.title="macOS Golden Gate is ready";

@@ -1270,6 +1270,12 @@ int main(){
                                goldengate_required_bytes(root.string(),77*gib));
    CHECK(gg_ok.ok&&gg_ok.vm_name=="GoldenGate-2");
    unsetenv("LSM_GG_WORK_DIR");
+   CHECK(goldengate_disk_path(root.string(),"GoldenGate-3",77*gib)
+         ==(root/"runtime"/"reims-ctl"/"vms"/"GoldenGate-3"/"disk.qcow2").string());
+   setenv("LSM_GG_VM_DIR","/mnt/ntfs-sda1/lsm-vms",1);
+   CHECK(goldengate_disk_path(root.string(),"GoldenGate-3",32*gib)
+         =="/mnt/ntfs-sda1/lsm-vms/GoldenGate-3/disk.qcow2");
+   unsetenv("LSM_GG_VM_DIR");
    auto planned=check_vm_install(VmOsKind::Mojave,"",existing,500*gib);
    CHECK(!planned.ok&&planned.error.find("cannot be installed")!=std::string::npos);
    // Legacy profiles: defined for every planned kind, none for modern.

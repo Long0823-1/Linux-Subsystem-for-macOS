@@ -177,7 +177,11 @@ class Driver:
             "-drive", f"file={self.installer},format=raw,snapshot=on,"
                       "if=none,id=inst",
             "-device", "nvme,drive=inst,serial=GGINST,bootindex=1",
-            "-drive", f"file={self.disk},format=qcow2,if=none,id=tgt",
+            # Target on an NTFS secondary mount needs locking off
+            # for the same fuseblk reason as the work disk below.
+            "-drive", f"file={self.disk},format=qcow2,if=none,id=tgt"
+                      + (",file.locking=off"
+                         if "/mnt/ntfs-" in str(self.disk) else ""),
             "-device", "nvme,drive=tgt,serial=GGTARGET",
             # file.locking=off: the work disk usually lives on an
             # NTFS (fuseblk) secondary mount where qcow2 fcntl
