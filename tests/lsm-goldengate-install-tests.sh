@@ -40,7 +40,7 @@ assert parts == [(gg.ESP_GUID, 2048, 2048 + 260063 - 1)], parts
 # QEMU args: installer image read-only via snapshot, work disk
 # locking off for NTFS secondary mounts.
 class A: pass
-a = A(); a.root = "/r"; a.disk = "/r/vms/X/disk.qcow2"
+a = A(); a.vm = "X"; a.root = "/r"; a.disk = "/r/vms/X/disk.qcow2"
 a.work = "/mnt/ntfs-sda1/lsm-gg-work/X/work.qcow2"
 a.installer = "/r/goldengate/installer-fresh.img"; a.check = False
 import tempfile, pathlib
@@ -57,6 +57,26 @@ with tempfile.TemporaryDirectory() as td:
     joined = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
     assert "snapshot=on" in joined, joined
     assert "file.locking=off" in joined, joined
+    # Assembly window on the desktop when a session is reachable,
+    # headless otherwise; LSM_GG_DISPLAY overrides.
+    import os
+    saved = {k: os.environ.pop(k, None)
+             for k in ("DISPLAY", "WAYLAND_DISPLAY", "LSM_GG_DISPLAY")}
+    try:
+        assert "-display none" in " ".join(
+            drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        os.environ["WAYLAND_DISPLAY"] = "wayland-1"
+        assert "-display gtk" in " ".join(
+            drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        os.environ["LSM_GG_DISPLAY"] = "none"
+        assert "-display none" in " ".join(
+            drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
 print("driver unit checks OK")
 PY
 

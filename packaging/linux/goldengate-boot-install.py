@@ -163,9 +163,15 @@ class Driver:
         return code, vars_
 
     def qemu_args(self, code, vars_):
-        display = os.environ.get("LSM_GG_DISPLAY", "none")
+        # Show the assembly on the user's desktop when a graphical
+        # session is reachable (lsmd recovers DISPLAY/WAYLAND_DISPLAY
+        # into its environment); LSM_GG_DISPLAY=none forces headless.
+        display = os.environ.get("LSM_GG_DISPLAY") or (
+            "gtk" if (os.environ.get("DISPLAY")
+                      or os.environ.get("WAYLAND_DISPLAY")) else "none")
         return [
-            str(self.qemu), "-machine", "q35,accel=kvm,sata=off",
+            str(self.qemu), "-name", f"{self.args.vm} (Golden Gate assembly)",
+            "-machine", "q35,accel=kvm,sata=off",
             "-cpu", "Skylake-Client-noTSX-IBRS,+ssse3,+sse4.2,+popcnt,"
                     "+avx,+aes,+xsave,+xsaveopt",
             "-m", os.environ.get("LSM_GG_MEMORY_MIB", "16384"),
