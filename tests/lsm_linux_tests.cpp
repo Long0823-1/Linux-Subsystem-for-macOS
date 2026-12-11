@@ -1246,6 +1246,31 @@ int main(){
    CHECK(!small.ok&&small.error.find("Not enough free space")!=std::string::npos);
    auto planned=check_vm_install(VmOsKind::Mojave,"",existing,500*gib);
    CHECK(!planned.ok&&planned.error.find("cannot be installed")!=std::string::npos);
+   // Legacy profiles: defined for every planned kind, none for modern.
+   for(auto&os:vm_os_catalog()){
+     auto*profile=vm_legacy_profile(os.kind);
+     if(os.support==VmOsSupport::Planned){CHECK(profile!=nullptr);
+       CHECK(!legacy_promotion_blockers(os.kind).empty());}
+     else CHECK(profile==nullptr);
+   }
+   // Direct Apple .dmg only for El Capitan/Sierra; App Store kinds
+   // must not get an invented download URL.
+   auto ec=legacy_installer_plan(VmOsKind::ElCapitan,"/tmp/lsm-legacy");
+   CHECK(ec.ok&&ec.destination=="/tmp/lsm-legacy/InstallMacOSX.dmg");
+   CHECK(apple_official_installer_url(ec.url));
+   auto si=legacy_installer_plan(VmOsKind::Sierra,"/tmp/lsm-legacy");
+   CHECK(si.ok&&si.destination=="/tmp/lsm-legacy/InstallOS.dmg");
+   auto mj=legacy_installer_plan(VmOsKind::Mojave,"/tmp/lsm-legacy");
+   CHECK(!mj.ok&&mj.url.empty()&&mj.error.find("App Store")!=std::string::npos);
+   CHECK(!legacy_installer_plan(VmOsKind::Tahoe,"/tmp").ok);
+   // Host allowlist is exact: lookalikes and mirrors are refused.
+   CHECK(!apple_official_installer_url("https://updates-http.cdn-apple.com.evil.example/x.dmg"));
+   CHECK(!apple_official_installer_url("https://example.com/InstallMacOSX.dmg"));
+   CHECK(!apple_official_installer_url("ftp://updates.cdn-apple.com/x.dmg"));
+   CHECK(apple_official_installer_url("https://support.apple.com/en-us/102662"));
+   // Legacy device deltas: e1000 + std VGA, never virtio-net/reims.
+   CHECK(std::string(vm_legacy_profile(VmOsKind::Mojave)->nic_device)=="e1000-82545em");
+   CHECK(std::string(vm_legacy_profile(VmOsKind::ElCapitan)->gpu_device).find("VGA")!=std::string::npos);
    auto bad=check_vm_install(VmOsKind::Tahoe,"../escape",existing,500*gib);
    CHECK(!bad.ok);
    // Golden Gate command template resolution.

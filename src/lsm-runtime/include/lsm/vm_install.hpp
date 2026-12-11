@@ -82,6 +82,58 @@ VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name
                                 const std::vector<std::string>& existing,
                                 uint64_t free_bytes);
 
+// Legacy (planned) macOS profile: everything LSM needs to promote a
+// planned release to experimental, in one auditable place. Defining a
+// profile does NOT make the OS installable; check_vm_install still
+// refuses planned kinds until every promotion blocker below is cleared
+// on real hardware and the catalog support level is raised deliberately.
+// Design rationale: docs/LEGACY_MACOS.md.
+enum class LegacyInstallerRoute {
+    DirectDmg,  // Apple Support .dmg on Apple's CDN (10.11/10.12)
+    AppStore,   // Mac App Store link from Apple Support (10.13..15)
+    None,       // supported/experimental kinds have no legacy profile
+};
+
+struct LegacyProfile {
+    VmOsKind kind;
+    LegacyInstallerRoute installer_route;
+    const char* installer_url;    // direct Apple CDN URL, "" if App Store
+    const char* installer_file;   // expected file name, "" if App Store
+    const char* qemu_cpu;         // -cpu model string for this guest
+    const char* fake_cpuid;       // OpenCore Kernel>Emulate note
+    const char* nic_device;       // QEMU -device for networking
+    const char* gpu_device;       // QEMU -device (never reims-vgpu)
+    const char* usb_device;       // QEMU -device for USB
+    const char* disk_filesystem;  // HFS+ / APFS expectation
+    const char* opencore;         // drivers/quirks/SecureBootModel notes
+    const char* boot_args;        // install-time boot-args
+    const char* agent_mode;       // legacy guest-agent transport/capture
+};
+
+// Profile for planned kinds; nullptr for Tahoe/Golden Gate.
+const LegacyProfile* vm_legacy_profile(VmOsKind kind);
+
+// True only for Apple-owned hosts LSM may fetch an installer from.
+// Anything else (mirrors, file hosts) is refused by design.
+bool apple_official_installer_url(const std::string& url);
+
+struct LegacyInstallerPlan {
+    bool ok = false;
+    std::string url;          // direct download URL when ok
+    std::string destination;  // <dest_dir>/<installer_file>
+    std::string error;        // why no direct plan (e.g. App Store only)
+};
+
+// Direct-download plan for a legacy installer. App Store releases have
+// no direct plan: Apple only offers them to a compatible Mac, so LSM
+// must not invent a mirror URL for them.
+LegacyInstallerPlan legacy_installer_plan(VmOsKind kind,
+                                          const std::string& dest_dir);
+
+// Unmet conditions that keep this kind planned. Empty only once the
+// kind has been verified end to end and promoted in the catalog.
+std::vector<std::string> legacy_promotion_blockers(VmOsKind kind);
+
 // Golden Gate host-side installer command discovery. The Golden Gate
 // assembly itself lives in the separate ARM-Support repository; LSM
 // launches it through a command template so the kit/installer layout

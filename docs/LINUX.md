@@ -419,6 +419,12 @@ Support levels are honest, not aspirational:
 | Catalina 10.15 .. High Sierra 10.13 | planned | App Store route; no ScreenCaptureKit, so the current guest agent/rootless cannot run |
 | Sierra 10.12, El Capitan 10.11 | planned | Apple Support direct `.dmg` download; needs a verified OpenCore profile (MacPro5,1-class SMBIOS), software rendering only, legacy guest agent |
 
+Legacy profiles (installer route, OpenCore/SMBIOS/CPU/QEMU/GPU and
+the legacy guest-agent design) and the promotion gates that keep
+these versions planned are documented in
+[LEGACY_MACOS.md](LEGACY_MACOS.md); `lsm vm catalog` prints each
+profile and its unmet blocker count.
+
 Planned versions appear in the Manager catalog with their SMBIOS/CPU/
 GPU/guest-agent notes and the missing pieces, and are refused with
 that explanation instead of failing mid-install. Legacy guests have

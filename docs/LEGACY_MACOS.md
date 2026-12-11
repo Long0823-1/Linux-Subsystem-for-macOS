@@ -1,0 +1,139 @@
+# Legacy macOS (El Capitan .. Sequoia): design to leave "planned"
+
+Status 2026-12-11: profiles are defined in code
+(`vm_legacy_profile()` in `src/lsm-runtime/src/vm_install.cpp`) and
+shown by `lsm vm catalog` / `GET /api/vm/install/catalog`. **No legacy
+release is installable yet** — every one stays `planned` until the
+promotion gates at the bottom are demonstrated on an isolated VM.
+Priority order: El Capitan 10.11 and Mojave 10.14 first (direct Apple
+download / last 32-bit-capable release), then the rest.
+
+## 1. Apple-official installer routes (verified 2026-12-11)
+
+Source: Apple Support 102662, "How to download and install macOS"
+(published 2026-09-14), https://support.apple.com/en-us/102662
+
+| macOS | Official route | Direct URL |
+|---|---|---|
+| El Capitan 10.11 | browser `.dmg` | `http://updates-http.cdn-apple.com/2019/cert/061-41424-20191024-218af9ec-cf50-4516-9011-228c78eda3d2/InstallMacOSX.dmg` |
+| Sierra 10.12 | browser `.dmg` | `http://updates-http.cdn-apple.com/2019/cert/061-39476-20191023-48f365f4-0015-4c41-9f44-39d3d2aca067/InstallOS.dmg` |
+| High Sierra 10.13 .. Sequoia 15 | Mac App Store links on the same page | none — Apple gates the download on a compatible Mac |
+| Tahoe 26 / Golden Gate 27 | Software Update / Terminal | existing LSM routes |
+
+Both `.dmg` links answered HTTP 200 from Apple's CDN on 2026-12-11
+(not downloaded: see "why no test install yet"). The `.dmg` contains a
+`.pkg`; running it on a Mac puts `Install OS X El Capitan.app` /
+`Install macOS Sierra.app` in `/Applications`.
+
+Rules LSM follows here:
+
+- Only Apple hosts are ever fetched: `updates-http.cdn-apple.com`,
+  `updates.cdn-apple.com`, `support.apple.com`, `apps.apple.com`
+  (enforced by `apple_official_installer_url()`, exact-host match).
+- No mirrors, no third-party images. App Store releases get **no**
+  invented URL: `legacy_installer_plan()` refuses them with the reason.
+- The undocumented Apple endpoints other tools use (sucatalog on
+  `swscan.apple.com`, Internet Recovery on `osrecovery.apple.com`) are
+  Apple servers but not a documented route; using them is a separate
+  decision, not assumed here. This is the main Mojave blocker: a Tahoe
+  guest (iMac20,1) is not Mojave-compatible, so its App Store "Get"
+  is dimmed. Options, in order: (a) download on a real compatible Mac
+  and transfer a `createinstallmedia` image, (b) decide to use the
+  sucatalog route, (c) wait.
+- Apple publishes no SHA-256 for these installers. Verification is the
+  package signature: `pkgutil --check-signature` / `spctl` inside a
+  macOS guest before the image is trusted, plus size sanity.
+
+### From installer to bootable image (to verify)
+
+Two candidate conversions, neither verified in LSM yet:
+
+1. **Modern guest as factory** (preferred): in the existing Tahoe VM,
+   expand the `.pkg`, run `createinstallmedia` onto an attached blank
+   disk image, detach, boot the legacy VM from that image. Touches the
+   running VM only by attaching a scratch disk — schedule it when the
+   guest is idle, never during another install.
+2. **Offline on Linux**: `7z` can open the `.pkg` (xar) and the UDIF
+   `.dmg`; `dmg2img`-class tools convert `InstallESD.dmg` /
+   `BaseSystem.dmg` to raw for direct SATA attach. Faster, but UDIF
+   chunk types and HFS+ extraction need a proof run.
+
+## 2. Per-OS profile (OpenCore / SMBIOS / CPU / QEMU / GPU / agent)
+
+Common deltas from the modern profile (`vm_manager_linux.cpp`):
+legacy guests have no virtio-net driver (AppleVirtIO networking is
+Big Sur+), no reims-vgpu driver and no virtio-sound driver. So:
+`e1000-82545em` (in-box `AppleIntelE1000e`) up to Catalina,
+`virtio-net-pci` from Big Sur, std `VGA,vgamem_mb=64` framebuffer
+(the existing non-reims fallback), no audio device initially.
+`ich9-ahci` SATA disks, `qemu-xhci`, `isa-applesmc`, OVMF and the
+hostfwd SSH/agent ports carry over unchanged. OpenCore:
+`SecureBootModel=Disabled`, `Vault=Optional`, `ScanPolicy=0`,
+VirtualSMC + Lilu + WhateverGreen, install-time boot-args
+`-v keepsyms=1 debug=0x100` (removed after install). SIP stays on;
+nothing in the legacy design needs a kext beyond the above.
+
+| OS | SMBIOS | QEMU CPU | FS | OpenCore extras | GPU | Agent |
+|---|---|---|---|---|---|---|
+| El Capitan 10.11 | MacPro5,1 | Penryn (+invtsc, sse4.2, aes) — matches the SMBIOS era, avoids topology-MSR panics; Skylake is the fallback to test | HFS+ only | HfsPlus/OpenHfsPlus driver mandatory; USB fallback `ich9-usb-ehci` if the 10.11 XHCI stack stalls | std VGA, software rendering | legacy (below) |
+| Sierra 10.12 | MacPro5,1 | Skylake-Client-noTSX-IBRS (current string; SSE4.1+) | HFS+ only | HfsPlus/OpenHfsPlus mandatory | std VGA | legacy |
+| High Sierra 10.13 | iMac18,3 | Skylake-Client | APFS | OpenHfsPlus for the installer volume | std VGA | legacy |
+| Mojave 10.14 | iMac18,3 (avoids `-no_compat_check`) | Skylake-Client (AVX2 required, model provides it) | APFS | OpenHfsPlus | std VGA, **no Metal** — software rendering, some apps refuse; `vmware-svga` + VMware Tools driver is an experiment, not default | legacy |
+| Catalina 10.15 | MacPro7,1 | Skylake-Client (AVX2) | APFS | — | std VGA | legacy |
+| Big Sur 11 | MacPro7,1 | Skylake-Client | APFS sealed | — | std VGA; reims-vgpu unverified | legacy (no ScreenCaptureKit < 12.3) |
+| Monterey 12 .. Sequoia 15 | MacPro7,1 | Skylake-Client (Ventura+ AVX2) | APFS sealed | — | std VGA; reims-vgpu unverified | current agent plausible from 12.3, unverified |
+
+FakeCPUID (`Kernel > Emulate > Cpuid1Data/Mask`): not needed for the
+CPU models above. It becomes required only if a host-passthrough CPU
+newer than the guest supports is exposed — LSM does not do that.
+
+RAM/disk defaults: reuse the catalog budget (60 GiB free for
+10.11–10.14, 100 GiB above); 4 GiB RAM / 4 vCPU is enough for
+10.11–10.14, keep the modern 5 GiB / 6 vCPU above that.
+
+## 3. Legacy guest agent (no ScreenCaptureKit)
+
+ScreenCaptureKit needs macOS 12.3+, so 10.11–11 cannot run the
+current agent. The legacy agent is a separate small build with
+deployment target = guest OS, using only APIs that exist there:
+
+- **Transport**: SSH (Remote Login, already hostfwd'd) for commands
+  and file transfer; Screen Sharing/VNC on 5900 for a full-desktop
+  fallback. Both are built into every release since 10.5.
+- **Window capture**: `CGWindowListCreateImage` /
+  `CGDisplayCreateImage` (10.5+, deprecated later but present) or the
+  `screencapture` CLI. Polling at a few fps, software-encoded — enough
+  for rootless-style windows at legacy resolutions, not for video.
+- **Window list / input**: `CGWindowListCopyWindowInfo`,
+  AXUIElement (Accessibility, 10.9+), `CGEvent` posting. TCC on
+  10.14+ needs the same grant dance as the modern agent; 10.11–10.13
+  predate most TCC prompts.
+- **Apps sync**: `NSWorkspace` + `Info.plist` reading works unchanged
+  back to 10.11; icon rendering via `NSWorkspace` likewise.
+
+Until this agent exists, a legacy VM is usable only as a full-screen
+VNC/SSH guest — which is why agent verification is a promotion gate,
+not an afterthought.
+
+## 4. Promotion gates (planned -> experimental)
+
+`legacy_promotion_blockers()` returns these; all must be shown on an
+isolated VM (existing VMs untouched, capacity checked first) before
+the catalog support level is raised in a deliberate commit:
+
+1. Installer acquired from Apple only; package signature verified.
+2. OpenCore profile boots the installer (picker + verbose log kept).
+3. Install completes to a fresh disk; first boot reaches the desktop.
+4. Network + SSH reachable through the hostfwd ports.
+5. Guest integration verified (legacy agent, or current agent ≥12.3).
+6. Reboot persistence and existing-VM isolation re-checked.
+
+## Why no test install yet (2026-12-11)
+
+The Arch host is mid fresh-GoldenGate install with ~132 GiB free;
+downloading ~6 GiB installers and booting an isolated legacy VM is
+feasible capacity-wise but would compete for CPU/IO and risk
+confusing the in-flight install's state. The profile/code work above
+is the safe subset. Next step when the host is idle: download the El
+Capitan `.dmg` (Apple CDN), verify its signature in the Tahoe guest,
+build the installer image by route 1, and run gates 2–6.

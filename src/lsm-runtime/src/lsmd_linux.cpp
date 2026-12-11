@@ -1611,7 +1611,19 @@ struct Daemon{
       <<"\",\"required_bytes\":"<<lsm::runtime::vm_install_required_bytes(os.kind)
       <<",\"smbios\":\""<<esc(os.smbios)<<"\",\"cpu\":\""<<esc(os.cpu)
       <<"\",\"gpu\":\""<<esc(os.gpu)<<"\",\"guest_agent\":\""<<esc(os.guest_agent)
-      <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)<<"\"}";
+      <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)<<"\"";
+     if(auto*profile=lsm::runtime::vm_legacy_profile(os.kind)){
+       auto plan=lsm::runtime::legacy_installer_plan(os.kind,".");
+       o<<",\"legacy_profile\":{\"qemu_cpu\":\""<<esc(profile->qemu_cpu)
+        <<"\",\"nic\":\""<<esc(profile->nic_device)
+        <<"\",\"gpu\":\""<<esc(profile->gpu_device)
+        <<"\",\"opencore\":\""<<esc(profile->opencore)
+        <<"\",\"agent_mode\":\""<<esc(profile->agent_mode)
+        <<"\",\"installer_url\":\""<<esc(plan.ok?plan.url:"")
+        <<"\",\"promotion_blockers\":"
+        <<lsm::runtime::legacy_promotion_blockers(os.kind).size()<<"}";
+     }
+     o<<"}";
    }
    o<<"]}";
    return o.str();

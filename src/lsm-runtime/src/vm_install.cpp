@@ -131,6 +131,126 @@ const std::vector<VmOsInfo> kCatalog = {
      "Experimental: assembly runs through the configured "
      "goldengate-install command; AirDrop/Handoff do not work."},
 };
+// Legacy profiles (designed 2026-12-11, docs/LEGACY_MACOS.md).
+// Installer URLs are the exact links on Apple Support 102662
+// ("How to download and install macOS", published 2026-09-14);
+// both .dmg links answered HTTP 200 on 2026-12-11. App Store
+// releases (10.13..15) intentionally have no URL here: Apple gates
+// them on a compatible Mac, and LSM does not use mirrors or the
+// undocumented sucatalog/osrecovery endpoints.
+// QEMU deltas vs the modern profile (vm_manager_linux.cpp): legacy
+// guests have no virtio-net driver (AppleVirtIO is Big Sur+), no
+// reims-vgpu driver and no virtio-sound driver, so they get
+// e1000-82545em (in-box AppleIntelE1000e), the existing std-VGA
+// framebuffer fallback and no audio device. SATA (ich9-ahci) and
+// qemu-xhci carry over unchanged.
+const char* kSkylakeCpu =
+    "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,"
+    "vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,"
+    "+xsaveopt,check";
+const char* kLegacyAgent =
+    "legacy agent: SSH (Remote Login) + Screen Sharing/VNC 5900, "
+    "capture via CGWindowListCreateImage/screencapture (no "
+    "ScreenCaptureKit), apps-sync via NSWorkspace";
+const std::vector<LegacyProfile> kLegacyProfiles = {
+    {VmOsKind::ElCapitan, LegacyInstallerRoute::DirectDmg,
+     "http://updates-http.cdn-apple.com/2019/cert/"
+     "061-41424-20191024-218af9ec-cf50-4516-9011-228c78eda3d2/"
+     "InstallMacOSX.dmg",
+     "InstallMacOSX.dmg",
+     // Penryn matches the MacPro5,1 era and avoids topology-MSR
+     // panics; 10.11 needs no AVX. Skylake is the fallback to test.
+     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
+     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
+     "none with Penryn; required if the host CPU model is exposed",
+     "e1000-82545em", "VGA,vgamem_mb=64",
+     "qemu-xhci (fallback: ich9-usb-ehci if 10.11 USB stack stalls)",
+     "HFS+ only (no APFS before 10.13)",
+     "HfsPlus/OpenHfsPlus + OpenRuntime drivers; SecureBootModel "
+     "Disabled; Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+"
+     "WhateverGreen; no reims-vgpu kext",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     kLegacyAgent},
+    {VmOsKind::Sierra, LegacyInstallerRoute::DirectDmg,
+     "http://updates-http.cdn-apple.com/2019/cert/"
+     "061-39476-20191023-48f365f4-0015-4c41-9f44-39d3d2aca067/"
+     "InstallOS.dmg",
+     "InstallOS.dmg", kSkylakeCpu,
+     "none (10.12 supports Skylake natively)",
+     "e1000-82545em", "VGA,vgamem_mb=64", "qemu-xhci",
+     "HFS+ only (no APFS before 10.13)",
+     "HfsPlus/OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; "
+     "Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     kLegacyAgent},
+    {VmOsKind::HighSierra, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none (iMac18,3 is Kaby Lake; Skylake is close)",
+     "e1000-82545em", "VGA,vgamem_mb=64", "qemu-xhci",
+     "APFS (HFS+ still installable)",
+     "OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; Vault "
+     "Optional; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     kLegacyAgent},
+    {VmOsKind::Mojave, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none (AVX2 comes from the Skylake model)",
+     "e1000-82545em", "VGA,vgamem_mb=64 (no Metal: software "
+     "rendering; vmware-svga is an experiment, not the default)",
+     "qemu-xhci",
+     "APFS",
+     "OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; Vault "
+     "Optional; VirtualSMC+Lilu+WhateverGreen; iMac18,3 avoids "
+     "-no_compat_check",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     kLegacyAgent},
+    {VmOsKind::Catalina, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none",
+     "e1000-82545em", "VGA,vgamem_mb=64", "qemu-xhci", "APFS",
+     "OpenRuntime; SecureBootModel Disabled; Vault Optional; "
+     "VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     kLegacyAgent},
+    {VmOsKind::BigSur, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none",
+     "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
+     "qemu-xhci", "APFS (sealed system volume)",
+     "OpenRuntime; SecureBootModel Disabled until reims-vgpu is "
+     "verified; VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     "current agent unverified (no ScreenCaptureKit before 12.3); "
+     "legacy agent as fallback"},
+    {VmOsKind::Monterey, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none",
+     "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
+     "qemu-xhci", "APFS (sealed system volume)",
+     "OpenRuntime; SecureBootModel Disabled until verified; "
+     "VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     "ScreenCaptureKit from 12.3: current agent plausible, unverified"},
+    {VmOsKind::Ventura, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none (AVX2 required, Skylake provides it)",
+     "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
+     "qemu-xhci", "APFS (sealed system volume)",
+     "OpenRuntime; SecureBootModel Disabled until verified; "
+     "VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     "ScreenCaptureKit available: current agent plausible, unverified"},
+    {VmOsKind::Sonoma, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none",
+     "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
+     "qemu-xhci", "APFS (sealed system volume)",
+     "OpenRuntime; SecureBootModel Disabled until verified; "
+     "VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     "ScreenCaptureKit available: current agent plausible, unverified"},
+    {VmOsKind::Sequoia, LegacyInstallerRoute::AppStore, "", "",
+     kSkylakeCpu, "none",
+     "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
+     "qemu-xhci", "APFS (sealed system volume)",
+     "OpenRuntime; SecureBootModel Disabled until verified; "
+     "VirtualSMC+Lilu+WhateverGreen",
+     "-v keepsyms=1 debug=0x100 (install only)",
+     "ScreenCaptureKit available: current agent plausible, unverified"},
+};
 }  // namespace
 
 const std::vector<VmOsInfo>& vm_os_catalog() { return kCatalog; }
@@ -238,6 +358,78 @@ VmInstallCheck check_vm_install(VmOsKind kind, const std::string& requested_name
     check.ok = true;
     check.vm_name = name;
     return check;
+}
+const LegacyProfile* vm_legacy_profile(VmOsKind kind) {
+    for (const auto& profile : kLegacyProfiles)
+        if (profile.kind == kind) return &profile;
+    return nullptr;
+}
+bool apple_official_installer_url(const std::string& url) {
+    // Exact Apple hosts only; a lookalike subdomain must not pass.
+    static const char* kHosts[] = {
+        "updates-http.cdn-apple.com", "updates.cdn-apple.com",
+        "support.apple.com", "apps.apple.com",
+    };
+    std::string rest = url;
+    for (const char* scheme : {"https://", "http://"})
+        if (rest.rfind(scheme, 0) == 0) { rest = rest.substr(std::string(scheme).size()); break; }
+    if (rest == url) return false;  // no http(s) scheme
+    std::string host = rest.substr(0, rest.find_first_of("/:?#"));
+    for (const char* allowed : kHosts)
+        if (host == allowed) return true;
+    return false;
+}
+LegacyInstallerPlan legacy_installer_plan(VmOsKind kind,
+                                          const std::string& dest_dir) {
+    LegacyInstallerPlan plan;
+    const LegacyProfile* profile = vm_legacy_profile(kind);
+    if (!profile) {
+        plan.error = std::string(vm_os_info(kind).label) +
+                     " is not a legacy/planned release.";
+        return plan;
+    }
+    if (profile->installer_route != LegacyInstallerRoute::DirectDmg) {
+        plan.error = std::string(vm_os_info(kind).label) +
+                     " is only offered by Apple through the Mac App "
+                     "Store to a compatible Mac (Apple Support 102662); "
+                     "LSM has no direct-download plan for it and does "
+                     "not use mirrors.";
+        return plan;
+    }
+    if (!apple_official_installer_url(profile->installer_url)) {
+        plan.error = "Refusing non-Apple installer URL for " +
+                     std::string(vm_os_info(kind).label) + ".";
+        return plan;
+    }
+    plan.ok = true;
+    plan.url = profile->installer_url;
+    plan.destination =
+        (fs::path(dest_dir) / profile->installer_file).string();
+    return plan;
+}
+std::vector<std::string> legacy_promotion_blockers(VmOsKind kind) {
+    const LegacyProfile* profile = vm_legacy_profile(kind);
+    if (!profile) return {};
+    if (vm_os_info(kind).support != VmOsSupport::Planned) return {};
+    // Every gate must be demonstrated on an isolated VM (existing VMs
+    // untouched) before the catalog level is raised. See
+    // docs/LEGACY_MACOS.md for the checklist behind each line.
+    std::vector<std::string> blockers;
+    if (profile->installer_route == LegacyInstallerRoute::DirectDmg)
+        blockers.push_back(
+            "installer .dmg downloaded from Apple CDN and package "
+            "signature verified (pkgutil --check-signature in a guest)");
+    else
+        blockers.push_back(
+            "installer obtained via Apple App Store route on a "
+            "compatible Mac/guest and transferred as a "
+            "createinstallmedia image");
+    blockers.push_back("OpenCore profile boots the installer (picker + verbose log)");
+    blockers.push_back("install completes to a fresh disk; first boot reaches desktop");
+    blockers.push_back("network + SSH (Remote Login) reachable through hostfwd");
+    blockers.push_back(std::string("guest integration verified: ") + profile->agent_mode);
+    blockers.push_back("reboot persistence and existing-VM isolation re-checked");
+    return blockers;
 }
 std::string goldengate_install_command(const std::string& root,
                                        const std::string& exe_dir,

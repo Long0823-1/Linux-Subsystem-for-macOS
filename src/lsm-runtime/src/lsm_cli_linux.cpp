@@ -665,6 +665,16 @@ int main(int argc,char** argv){
                 <<"\tSMBIOS "<<os.smbios<<"\t"<<os.route;
        if(os.note&&*os.note)std::cout<<"\t"<<os.note;
        std::cout<<"\n";
+       if(auto*profile=vm_legacy_profile(os.kind)){
+         std::cout<<"  legacy profile: cpu "<<profile->qemu_cpu
+                  <<"\n    nic "<<profile->nic_device<<"  gpu "<<profile->gpu_device
+                  <<"\n    opencore: "<<profile->opencore
+                  <<"\n    agent: "<<profile->agent_mode;
+         auto plan=legacy_installer_plan(os.kind,".");
+         if(plan.ok)std::cout<<"\n    installer: "<<plan.url;
+         std::cout<<"\n    promotion blockers: "
+                  <<legacy_promotion_blockers(os.kind).size()<<" unmet (docs/LEGACY_MACOS.md)\n";
+       }
      }
      return 0;
    }
