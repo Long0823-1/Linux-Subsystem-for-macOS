@@ -381,6 +381,21 @@ int main(){
    CHECK(lsm::compositor::vk_to_mac_keycode(0xf0)==0x66); // eisu
    CHECK(lsm::compositor::vk_to_mac_keycode(0xf1)==0x68); // kana
    CHECK(lsm::compositor::vk_to_mac_keycode(0)==0xFF);    // unmapped sentinel
+   // Numpad VKs (evdev KP keys) map to macOS numpad keycodes instead
+   // of being dropped as unmapped physical keys.
+   CHECK(lsm::compositor::vk_to_mac_keycode(0x60)==0x52); // KP0
+   CHECK(lsm::compositor::vk_to_mac_keycode(0x68)==0x5B); // KP8
+   CHECK(lsm::compositor::vk_to_mac_keycode(0x6b)==0x45); // KP+
+   CHECK(lsm::compositor::vk_to_mac_keycode(0x6e)==0x41); // KP.
+   // Physical-input diagnostics start empty; synthetic input-test
+   // events must not masquerade as physical seat events.
+   auto phys=comp.physical_input_stats();
+   CHECK(phys.wl_pointer_button==0&&phys.wl_keyboard_key==0);
+   CHECK(phys.wl_button_forwarded==0&&phys.wl_key_forwarded==0);
+   CHECK(phys.x11_button==0&&phys.x11_key==0);
+   CHECK(phys.last_unix_ms==0&&phys.last_kind.empty());
+   CHECK(phys.wl_pointer_window==0&&phys.wl_keyboard_window==0);
+   CHECK(!phys.ime_preedit_active);
  }
 
  // Disk image inspect/import (source never modified)

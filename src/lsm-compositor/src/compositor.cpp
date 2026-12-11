@@ -1095,6 +1095,9 @@ bool RootlessCompositor::shift_retained_frame(uint64_t, uint32_t, uint32_t,
 uint64_t RootlessCompositor::presented_total() const { return 0; }
 uint64_t RootlessCompositor::present_rejected_total() const { return 0; }
 bool RootlessCompositor::ime_active() const { return false; }
+PhysicalInputStats RootlessCompositor::physical_input_stats() const {
+    return {}; // physical-input diagnostics are Linux seat counters
+}
 std::vector<WindowSummary> RootlessCompositor::list_windows() const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     std::vector<WindowSummary> out;

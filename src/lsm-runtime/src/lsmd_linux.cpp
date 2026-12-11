@@ -3078,7 +3078,7 @@ struct Daemon{
         std::chrono::duration<double>(now-prev_at).count()>0.2){
        prev_presented=presented;prev_at=now;
      }
-     return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display_mode\":\""+settings.display_mode+"\",\"rootless_visible\":"+(compositor.windows_visible()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"present_rejected_total\":"+std::to_string(compositor.present_rejected_total())+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"wl_buffer_busy_drops_total\":"+std::to_string(compositor.wl_buffer_busy_drops_total())+",\"guest_stream_complete\":"+std::to_string(bridge.guest_stream_complete())+",\"guest_win_complete\":"+std::to_string(bridge.guest_win_complete())+",\"guest_coalesced\":"+std::to_string(bridge.guest_coalesced())+",\"guest_frames_sent\":"+std::to_string(bridge.guest_frames_sent())+",\"guest_dirty_rect_seen\":"+std::to_string(bridge.guest_dirty_rect_seen())+",\"guest_dirty_rect_full\":"+std::to_string(bridge.guest_dirty_rect_full())+",\"guest_dirty_rect_used\":"+std::to_string(bridge.guest_dirty_rect_used())+",\"guest_dirty_rect_rows\":"+std::to_string(bridge.guest_dirty_rect_rows())+",\"guest_dirty_rect_frame_rows\":"+std::to_string(bridge.guest_dirty_rect_frame_rows())+",\"monitors\":"+monitors_json()+"}";}
+     return std::string("{\"guest_connected\":")+(bridge.is_connected()?"true":"false")+",\"compositor_running\":"+(compositor.is_running()?"true":"false")+",\"display_mode\":\""+settings.display_mode+"\",\"rootless_visible\":"+(compositor.windows_visible()?"true":"false")+",\"rootless_backend\":\""+settings.rootless_backend+"\",\"rootless_backend_active\":\""+compositor.active_backend()+"\",\"rootless_backend_note\":\""+esc(compositor.backend_note())+"\",\"rootless_scale\":\""+settings.rootless_scale+"\",\"host_scale\":"+std::to_string(compositor.host_scale())+",\"effective_scale\":"+std::to_string(compositor.effective_scale())+",\"guest_density\":"+std::to_string(compositor.guest_density())+",\"agent_version\":\""+esc(bridge.agent_version())+"\",\"display\":\""+esc(std::getenv("DISPLAY")?std::getenv("DISPLAY"):"")+"\",\"wayland_display\":\""+esc(std::getenv("WAYLAND_DISPLAY")?std::getenv("WAYLAND_DISPLAY"):"")+"\",\"presented_total\":"+std::to_string(presented)+",\"present_rejected_total\":"+std::to_string(compositor.present_rejected_total())+",\"presented_fps\":"+std::to_string(fps)+",\"ime_active\":"+(compositor.ime_active()?"true":"false")+",\"frames_received\":"+std::to_string(bridge.frames_received())+",\"events_sent\":"+std::to_string(bridge.events_sent())+",\"wl_buffer_busy_drops_total\":"+std::to_string(compositor.wl_buffer_busy_drops_total())+",\"guest_stream_complete\":"+std::to_string(bridge.guest_stream_complete())+",\"guest_win_complete\":"+std::to_string(bridge.guest_win_complete())+",\"guest_coalesced\":"+std::to_string(bridge.guest_coalesced())+",\"guest_frames_sent\":"+std::to_string(bridge.guest_frames_sent())+",\"guest_dirty_rect_seen\":"+std::to_string(bridge.guest_dirty_rect_seen())+",\"guest_dirty_rect_full\":"+std::to_string(bridge.guest_dirty_rect_full())+",\"guest_dirty_rect_used\":"+std::to_string(bridge.guest_dirty_rect_used())+",\"guest_dirty_rect_rows\":"+std::to_string(bridge.guest_dirty_rect_rows())+",\"guest_dirty_rect_frame_rows\":"+std::to_string(bridge.guest_dirty_rect_frame_rows())+",\"physical_input\":"+physical_input_json()+",\"monitors\":"+monitors_json()+"}";}
    code=404;return err_json("unknown route: "+method+" "+path);
  }
 
@@ -3181,6 +3181,60 @@ struct Daemon{
       <<",\"primary\":"<<(m.primary?"true":"false")<<"}";
    }
    o<<"]";return o.str();
+ }
+ // Physical seat-input diagnostics: separates "the host compositor
+ // never delivered the click/key" from "LSM consumed/dropped it" from
+ // "it was forwarded to the guest" when input-test (synthetic, bypasses
+ // the seat) works but a person's mouse/keyboard does not.
+ std::string physical_input_json(){
+   auto st=compositor.physical_input_stats();
+   std::ostringstream o;
+   o<<"{\"wl_pointer_enter\":"<<st.wl_pointer_enter
+    <<",\"wl_pointer_leave\":"<<st.wl_pointer_leave
+    <<",\"wl_pointer_motion\":"<<st.wl_pointer_motion
+    <<",\"wl_pointer_button\":"<<st.wl_pointer_button
+    <<",\"wl_pointer_axis\":"<<st.wl_pointer_axis
+    <<",\"wl_keyboard_enter\":"<<st.wl_keyboard_enter
+    <<",\"wl_keyboard_leave\":"<<st.wl_keyboard_leave
+    <<",\"wl_keyboard_key\":"<<st.wl_keyboard_key
+    <<",\"wl_keyboard_modifiers\":"<<st.wl_keyboard_modifiers
+    <<",\"wl_seat_capabilities_events\":"<<st.wl_seat_capabilities_events
+    <<",\"wl_seat_capabilities\":"<<st.wl_seat_capabilities
+    <<",\"wl_pointer_bound\":"<<(st.wl_pointer_bound?"true":"false")
+    <<",\"wl_keyboard_bound\":"<<(st.wl_keyboard_bound?"true":"false")
+    <<",\"wl_button_forwarded\":"<<st.wl_button_forwarded
+    <<",\"wl_button_consumed_traffic_light\":"
+    <<st.wl_button_consumed_traffic_light
+    <<",\"wl_button_consumed_move_resize\":"
+    <<st.wl_button_consumed_move_resize
+    <<",\"wl_button_dropped_no_window\":"<<st.wl_button_dropped_no_window
+    <<",\"wl_button_release_swallowed\":"<<st.wl_button_release_swallowed
+    <<",\"wl_key_forwarded\":"<<st.wl_key_forwarded
+    <<",\"wl_key_dropped_no_window\":"<<st.wl_key_dropped_no_window
+    <<",\"wl_key_dropped_preedit\":"<<st.wl_key_dropped_preedit
+    <<",\"wl_key_dropped_unmapped\":"<<st.wl_key_dropped_unmapped
+    <<",\"wl_key_release_swallowed\":"<<st.wl_key_release_swallowed
+    <<",\"wl_text_commit_forwarded\":"<<st.wl_text_commit_forwarded
+    <<",\"wl_leave_stale_ignored\":"<<st.wl_leave_stale_ignored
+    <<",\"x11_button\":"<<st.x11_button
+    <<",\"x11_key\":"<<st.x11_key
+    <<",\"x11_motion\":"<<st.x11_motion
+    <<",\"x11_focus_in\":"<<st.x11_focus_in
+    <<",\"x11_focus_out\":"<<st.x11_focus_out
+    <<",\"x11_button_forwarded\":"<<st.x11_button_forwarded
+    <<",\"x11_key_forwarded\":"<<st.x11_key_forwarded
+    <<",\"x11_button_consumed_traffic_light\":"
+    <<st.x11_button_consumed_traffic_light
+    <<",\"x11_button_release_swallowed\":"<<st.x11_button_release_swallowed
+    <<",\"x11_key_dropped_unmapped\":"<<st.x11_key_dropped_unmapped
+    <<",\"x11_text_commit_forwarded\":"<<st.x11_text_commit_forwarded
+    <<",\"wl_pointer_window\":"<<st.wl_pointer_window
+    <<",\"wl_keyboard_window\":"<<st.wl_keyboard_window
+    <<",\"ime_preedit_active\":"<<(st.ime_preedit_active?"true":"false")
+    <<",\"last_unix_ms\":"<<st.last_unix_ms
+    <<",\"last_kind\":\""<<esc(st.last_kind)<<"\""
+    <<",\"last_window_id\":"<<st.last_window_id<<"}";
+   return o.str();
  }
  void idle_loop(){
    int tick=0;

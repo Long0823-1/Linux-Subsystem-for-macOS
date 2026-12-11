@@ -347,6 +347,16 @@ uint32_t evdev_to_vk(uint32_t code){
   case 85:case 92:case 90:case 91:case 93:return 0xf1;case 94:return 0xf0;
   case 124:return 0xf2;case 89:return 0xf3; // yen / ro(underscore)
   case 58:return 0x14; // caps lock
+  case 110:return 0x2d; // insert
+  // Numpad: without these, numpad digits/operators returned 0 and
+  // wl_keyboard_key dropped them as unmapped (Calculator numpad dead
+  // while the main row worked).
+  case 82:return 0x60;case 79:return 0x61;case 80:return 0x62;
+  case 81:return 0x63;case 75:return 0x64;case 76:return 0x65;
+  case 77:return 0x66;case 71:return 0x67;case 72:return 0x68;
+  case 73:return 0x69;case 55:return 0x6a;case 78:return 0x6b;
+  case 74:return 0x6d;case 83:return 0x6e;case 98:return 0x6f;
+  case 96:return 0x0d; // numpad enter
   case 59:return 0x70;case 60:return 0x71;case 61:return 0x72;
   case 62:return 0x73;case 63:return 0x74;case 64:return 0x75;
   case 65:return 0x76;case 66:return 0x77;case 67:return 0x78;
@@ -375,6 +385,12 @@ uint32_t vk_to_mac_keycode(uint32_t vk) noexcept {
   case 0xc0:return 0x32;case 0xdc:return 0x2A;case 0xbc:return 0x2B;
   case 0xbe:return 0x2F;case 0xbf:return 0x2C;
   case 0x14:return 0x39; // caps lock
+  case 0x2d:return 0x72; // insert -> help
+  case 0x60:return 0x52;case 0x61:return 0x53;case 0x62:return 0x54;
+  case 0x63:return 0x55;case 0x64:return 0x56;case 0x65:return 0x57;
+  case 0x66:return 0x58;case 0x67:return 0x59;case 0x68:return 0x5B;
+  case 0x69:return 0x5C;case 0x6a:return 0x43;case 0x6b:return 0x45;
+  case 0x6d:return 0x4E;case 0x6e:return 0x41;case 0x6f:return 0x4B;
   case 0x24:return 0x73;case 0x23:return 0x77; // home/end
   case 0x21:return 0x74;case 0x22:return 0x79; // pgup/pgdn
   case 0x70:return 0x7A;case 0x71:return 0x78;case 0x72:return 0x63;
@@ -485,6 +501,10 @@ struct RootlessCompositor::Impl{
    std::chrono::steady_clock::time_point last_press{};int last_press_x=0,last_press_y=0;
    uint32_t last_press_button=99;uint16_t last_click_count=1;
    bool move_pending=false;proto::InputMouseMoveEvent pending_move{};
+   // Button whose press was consumed locally (traffic light / title-bar
+   // drag / edge resize); its release must not reach the guest as a
+   // stray mouse-up. Wayland evdev code (0x110...) or X11 button no.
+   uint32_t consumed_press_button=0;
    std::chrono::steady_clock::time_point move_flushed{};
  };
  InputCallbacks cb; XApi x; XRandRApi xrr; Display* dpy=nullptr; int screen=0;
@@ -589,6 +609,42 @@ struct RootlessCompositor::Impl{
  std::atomic<uint64_t> present_rejected_v{0};
  std::atomic<uint64_t> wl_buffer_busy_drops_v{0};
  std::atomic<bool> ime_active_v{false};
+ // Physical-input diagnostics (see PhysicalInputStats). Atomics so
+ // stream/status can read them without the compositor lock; the
+ // last-event triple is updated under mu by note_physical().
+ struct PhysCounters{
+   std::atomic<uint64_t> wl_pointer_enter{0},wl_pointer_leave{0},
+     wl_pointer_motion{0},wl_pointer_button{0},wl_pointer_axis{0},
+     wl_keyboard_enter{0},wl_keyboard_leave{0},wl_keyboard_key{0},
+     wl_keyboard_modifiers{0},wl_seat_capabilities_events{0},
+     wl_button_forwarded{0},wl_button_consumed_traffic_light{0},
+     wl_button_consumed_move_resize{0},wl_button_dropped_no_window{0},
+     wl_button_release_swallowed{0},wl_key_forwarded{0},
+     wl_key_dropped_no_window{0},wl_key_dropped_preedit{0},
+     wl_key_dropped_unmapped{0},wl_key_release_swallowed{0},
+     wl_text_commit_forwarded{0},wl_leave_stale_ignored{0},
+     x11_button{0},x11_key{0},x11_motion{0},x11_focus_in{0},
+     x11_focus_out{0},x11_button_forwarded{0},x11_key_forwarded{0},
+     x11_button_consumed_traffic_light{0},
+     x11_button_release_swallowed{0},x11_key_dropped_unmapped{0},
+     x11_text_commit_forwarded{0};
+   std::atomic<uint32_t> wl_seat_capabilities{0};
+   std::atomic<uint64_t> last_unix_ms{0},last_window_id{0};
+   std::atomic<int> last_kind{0};
+ };
+ PhysCounters phys;
+ enum PhysKind{PK_NONE=0,PK_WL_POINTER_ENTER,PK_WL_POINTER_LEAVE,
+   PK_WL_POINTER_MOTION,PK_WL_POINTER_BUTTON,PK_WL_POINTER_AXIS,
+   PK_WL_KEYBOARD_ENTER,PK_WL_KEYBOARD_LEAVE,PK_WL_KEYBOARD_KEY,
+   PK_WL_TEXT_COMMIT,PK_X11_BUTTON,PK_X11_KEY,PK_X11_MOTION,
+   PK_X11_FOCUS_IN,PK_X11_FOCUS_OUT,PK_X11_TEXT_COMMIT};
+ void note_physical(int kind,uint64_t window_id){
+   phys.last_kind=kind;phys.last_window_id=window_id;
+   phys.last_unix_ms=static_cast<uint64_t>(
+     std::chrono::duration_cast<std::chrono::milliseconds>(
+       std::chrono::system_clock::now().time_since_epoch()).count());
+ }
+ std::unordered_set<uint32_t> wl_suppressed_keys; // press dropped
  double manual_scale() const {
    if(scale_pref=="auto")return 0;
    double v=std::atof(scale_pref.c_str());
@@ -897,10 +953,19 @@ struct RootlessCompositor::Impl{
  static void wl_ti_done(void* data,WlProxy*,uint32_t){
    auto* self=static_cast<Impl*>(data);
    if(!self->wl_ti_pending_commit.empty()&&self->wl_keyboard_window&&
-      self->cb.on_input_text)
+      self->cb.on_input_text){
+     ++self->phys.wl_text_commit_forwarded;
+     self->note_physical(PK_WL_TEXT_COMMIT,self->wl_keyboard_window);
      self->cb.on_input_text(self->wl_keyboard_window,
                             self->wl_ti_pending_commit);
+   }
+   bool had_commit=!self->wl_ti_pending_commit.empty();
    self->wl_ti_pending_commit.clear();
+   // A commit ends the composition (commit_string replaces the
+   // preedit); do not let a preedit string that was never explicitly
+   // cleared keep swallowing physical keys. A done that only carries
+   // a preedit update must keep it: that is mid-composition.
+   if(had_commit)self->wl_ti_preedit_text.clear();
  }
  static void wl_registry_global(void* data,WlProxy* reg,uint32_t name,
                                 const char* iface,uint32_t version){
@@ -1081,6 +1146,8 @@ struct RootlessCompositor::Impl{
  static void wl_seat_name(void*,WlProxy*,const char*){}
  static void wl_seat_caps(void* data,WlProxy* seat,uint32_t caps){
    auto* self=static_cast<Impl*>(data);
+   ++self->phys.wl_seat_capabilities_events;
+   self->phys.wl_seat_capabilities=caps;
    if((caps&1)&&!self->wl_pointer){
      self->wl_pointer=self->wl_marshal(seat,0,self->wl.pointer_i,self->wl_seat_version);
      static void (*listener[])(void)={
@@ -1189,13 +1256,41 @@ struct RootlessCompositor::Impl{
    auto it=self->by_surface.find(surface);
    self->wl_pointer_window=it==self->by_surface.end()?0:it->second;
    self->wl_pointer_x=x/256.0;self->wl_pointer_y=y/256.0;
+   ++self->phys.wl_pointer_enter;
+   self->note_physical(PK_WL_POINTER_ENTER,self->wl_pointer_window);
+   // Sync the guest pointer on enter, like input-test does before a
+   // click: a click with no preceding motion otherwise hit-tests at
+   // wherever the guest cursor was left.
+   auto wi=self->wins.find(self->wl_pointer_window);
+   if(wi!=self->wins.end()&&self->cb.on_mouse_move){
+     proto::InputMouseMoveEvent me{};me.window_id=self->wl_pointer_window;
+     me.x=wi->second.desc.bounds.x+static_cast<int>(
+       self->wl_pointer_x/self->entry_zoom_x(wi->second));
+     me.y=wi->second.desc.bounds.y+static_cast<int>(
+       self->wl_pointer_y/self->entry_zoom_y(wi->second));
+     me.modifiers=self->wl_mods;
+     self->queue_move_locked(wi->second,me);
+   }
  }
- static void wl_pointer_leave(void* data,WlProxy*,uint32_t serial,WlProxy*){
+ static void wl_pointer_leave(void* data,WlProxy*,uint32_t serial,WlProxy* surface){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
+   ++self->phys.wl_pointer_leave;
+   self->note_physical(PK_WL_POINTER_LEAVE,self->wl_pointer_window);
+   // Only clear when the leave is for the surface we think the
+   // pointer is on: a leave for the previous surface arriving after
+   // enter of the next (focus switch / transient surface) used to
+   // zero the current window and drop every following click.
+   auto it=self->by_surface.find(surface);
+   uint64_t left=it==self->by_surface.end()?0:it->second;
+   if(left&&left!=self->wl_pointer_window){
+     ++self->phys.wl_leave_stale_ignored;return;
+   }
    self->wl_pointer_window=0;
  }
  static void wl_pointer_motion(void* data,WlProxy*,uint32_t,int32_t x,int32_t y){
    auto* self=static_cast<Impl*>(data);
+   ++self->phys.wl_pointer_motion;
+   self->note_physical(PK_WL_POINTER_MOTION,self->wl_pointer_window);
    self->wl_pointer_x=x/256.0;self->wl_pointer_y=y/256.0;
    if(!self->wl_pointer_window||!self->cb.on_mouse_move)return;
    proto::InputMouseMoveEvent me{};me.window_id=self->wl_pointer_window;
@@ -1213,13 +1308,25 @@ struct RootlessCompositor::Impl{
  static void wl_pointer_button(void* data,WlProxy*,uint32_t serial,uint32_t,
                                uint32_t button,uint32_t state){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
-   uint64_t id=self->wl_pointer_window;if(!id)return;
-   auto wi=self->wins.find(id);if(wi==self->wins.end())return;
+   ++self->phys.wl_pointer_button;
+   self->note_physical(PK_WL_POINTER_BUTTON,self->wl_pointer_window);
+   uint64_t id=self->wl_pointer_window;
+   if(!id){++self->phys.wl_button_dropped_no_window;return;}
+   auto wi=self->wins.find(id);
+   if(wi==self->wins.end()){++self->phys.wl_button_dropped_no_window;return;}
    Entry& e=wi->second;
+   if(state==1)e.consumed_press_button=0;
    int lx=static_cast<int>(self->wl_pointer_x),ly=static_cast<int>(self->wl_pointer_y);
    int w=e.client_w>0?e.client_w:e.desc.bounds.width;
    int h=e.client_h>0?e.client_h:e.desc.bounds.height;
-   if(state==1&&button==0x110&&self->send_traffic_light(e,id,lx,ly))return;
+   if(state==0&&e.consumed_press_button==button){
+     e.consumed_press_button=0;
+     ++self->phys.wl_button_release_swallowed;return;
+   }
+   if(state==1&&button==0x110&&self->send_traffic_light(e,id,lx,ly)){
+     e.consumed_press_button=button;
+     ++self->phys.wl_button_consumed_traffic_light;return;
+   }
    if(state==1&&button==0x110&&e.xdg_toplevel&&self->wl_seat&&!(e.desc.style_flags&0x20)){
      // Host move/resize through xdg-shell: title-bar drag (past the macOS
      // traffic lights) moves; a 6px border resizes. Other presses go to
@@ -1227,12 +1334,16 @@ struct RootlessCompositor::Impl{
      uint32_t edge=0;
      if(ly<6)edge|=1; if(ly>h-7)edge|=2; if(lx<6)edge|=4; if(lx>w-7)edge|=8;
      if(edge){
+       e.consumed_press_button=button;
+       ++self->phys.wl_button_consumed_move_resize;
        self->wl.proxy_marshal_flags(e.xdg_toplevel,6,nullptr,self->wl_wm_version,0,
                                     self->wl_seat,serial,edge);
        self->wl.display_flush(self->wl_dpy);return;
      }
      double zoom_x=self->entry_zoom_x(e),zoom_y=self->entry_zoom_y(e);
      if(ly<34*zoom_y&&lx>84*zoom_x&&lx<w-10){
+       e.consumed_press_button=button;
+       ++self->phys.wl_button_consumed_move_resize;
        self->wl.proxy_marshal_flags(e.xdg_toplevel,5,nullptr,self->wl_wm_version,0,
                                     self->wl_seat,serial);
        self->wl.display_flush(self->wl_dpy);return;
@@ -1248,10 +1359,13 @@ struct RootlessCompositor::Impl{
    be.pressed=state==1;be.modifiers=self->wl_mods;
    be.clicks=be.pressed?self->click_count_locked(e,be.button,lx,ly)
                        :self->release_click_count_locked(e,be.button);
+   ++self->phys.wl_button_forwarded;
    self->cb.on_mouse_button(be);
  }
  static void wl_pointer_axis(void* data,WlProxy*,uint32_t,uint32_t axis,int32_t value){
    auto* self=static_cast<Impl*>(data);
+   ++self->phys.wl_pointer_axis;
+   self->note_physical(PK_WL_POINTER_AXIS,self->wl_pointer_window);
    if(!self->wl_pointer_window||!self->cb.on_scroll)return;
    proto::InputScrollEvent se{};se.window_id=self->wl_pointer_window;
    auto wi=self->wins.find(se.window_id);
@@ -1272,6 +1386,12 @@ struct RootlessCompositor::Impl{
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
    auto it=self->by_surface.find(surface);
    self->wl_keyboard_window=it==self->by_surface.end()?0:it->second;
+   ++self->phys.wl_keyboard_enter;
+   self->note_physical(PK_WL_KEYBOARD_ENTER,self->wl_keyboard_window);
+   // Fresh focus: a composition left over from the previous surface
+   // must not swallow keys here (see wl_keyboard_leave).
+   self->wl_ti_preedit_text.clear();
+   self->wl_ti_pending_commit.clear();
    // Never send Focus to a transient surface: the guest implements
    // focus as a title-bar click, which on a context menu selects an
    // item / closes the menu the instant it appears.
@@ -1284,31 +1404,65 @@ struct RootlessCompositor::Impl{
    }
    if(self->wl_keyboard_window)self->wl_ti_set_enabled(true);
  }
- static void wl_keyboard_leave(void* data,WlProxy*,uint32_t serial,WlProxy*){
+ static void wl_keyboard_leave(void* data,WlProxy*,uint32_t serial,WlProxy* surface){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
+   ++self->phys.wl_keyboard_leave;
+   self->note_physical(PK_WL_KEYBOARD_LEAVE,self->wl_keyboard_window);
+   // Same stale-leave guard as the pointer: leaving the previous
+   // surface must not unfocus the surface just entered.
+   auto it=self->by_surface.find(surface);
+   uint64_t left=it==self->by_surface.end()?0:it->second;
+   if(left&&left!=self->wl_keyboard_window){
+     ++self->phys.wl_leave_stale_ignored;return;
+   }
    if(self->wl_keyboard_window&&self->cb.on_focus_lost)
      self->cb.on_focus_lost(self->wl_keyboard_window);
    self->wl_ti_set_enabled(false);
+   // Clear IME composition state with the focus. Previously a
+   // preedit left non-empty here survived into the next focus and
+   // wl_keyboard_key dropped every physical key as "composing"
+   // until some later preedit event happened to clear it.
+   self->wl_ti_preedit_text.clear();
+   self->wl_ti_pending_commit.clear();
    self->wl_keyboard_window=0;self->wl_held_key=0;
  }
  static void wl_keyboard_key(void* data,WlProxy*,uint32_t serial,uint32_t,
                              uint32_t key,uint32_t state){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
-   if(!self->wl_keyboard_window||!self->cb.on_key)return;
+   ++self->phys.wl_keyboard_key;
+   self->note_physical(PK_WL_KEYBOARD_KEY,self->wl_keyboard_window);
+   if(state==0&&self->wl_suppressed_keys.erase(key)){
+     ++self->phys.wl_key_release_swallowed;return;
+   }
+   if(state==1)self->wl_suppressed_keys.erase(key); // stale record
+   if(!self->wl_keyboard_window||!self->cb.on_key){
+     ++self->phys.wl_key_dropped_no_window;
+     if(state==1)self->wl_suppressed_keys.insert(key);
+     return;
+   }
    // Host IME composing: keys belong to the IME (commit arrives via
    // text-input). Forwarding them too double-types romaji in guest.
-   if(!self->wl_ti_preedit_text.empty())return;
+   if(!self->wl_ti_preedit_text.empty()){
+     ++self->phys.wl_key_dropped_preedit;
+     if(state==1)self->wl_suppressed_keys.insert(key);
+     return;
+   }
    auto wi=self->wins.find(self->wl_keyboard_window);
    if(wi!=self->wins.end())self->flush_move_locked(wi->second);
    proto::InputKeyEvent ke{};ke.window_id=self->wl_keyboard_window;
    ke.vk_code=evdev_to_vk(key);ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
-   if(ke.vk_code==0)return; // unmapped physical key: guest would see mac 255
+   if(ke.vk_code==0){ // unmapped physical key: guest would see mac 255
+     ++self->phys.wl_key_dropped_unmapped;
+     if(state==1)self->wl_suppressed_keys.insert(key);
+     return;
+   }
    ke.modifiers=self->wl_mods;ke.pressed=state==1;
    if(ke.pressed){self->wl_held_key=key;
      self->wl_held_since=std::chrono::steady_clock::now();
      self->wl_repeat_at=self->wl_held_since+
        std::chrono::milliseconds(self->wl_repeat_delay>0?self->wl_repeat_delay:500);}
    else if(self->wl_held_key==key)self->wl_held_key=0;
+   ++self->phys.wl_key_forwarded;
    self->cb.on_key(ke);
  }
  static void wl_keyboard_repeat_info(void* data,WlProxy*,int32_t rate,int32_t delay){
@@ -1318,6 +1472,7 @@ struct RootlessCompositor::Impl{
  static void wl_keyboard_modifiers(void* data,WlProxy*,uint32_t serial,
                                    uint32_t depressed,uint32_t,uint32_t,uint32_t){
    auto* self=static_cast<Impl*>(data);self->wl_last_serial=serial;
+   ++self->phys.wl_keyboard_modifiers;
    uint32_t m=0;
    if(depressed&1)m|=1;        // Shift
    if(depressed&4)m|=2;        // Control
@@ -1406,6 +1561,16 @@ struct RootlessCompositor::Impl{
    return true;
  }
  void wl_destroy_window_locked(Entry& e){
+   // Seat focus must not keep pointing at a destroyed surface: the
+   // next physical click/key would be dropped as no-window (or, after
+   // recreation, sent before any enter re-established the mapping).
+   if(wl_pointer_window&&wl_pointer_window==e.desc.window_id)
+     wl_pointer_window=0;
+   if(wl_keyboard_window&&wl_keyboard_window==e.desc.window_id){
+     wl_keyboard_window=0;wl_held_key=0;
+     wl_ti_preedit_text.clear();wl_ti_pending_commit.clear();
+   }
+   e.consumed_press_button=0;
    if(e.wl_fractional){by_fractional.erase(e.wl_fractional);
      wl.proxy_marshal_flags(e.wl_fractional,0,nullptr,1,1);e.wl_fractional=nullptr;}
    if(e.wl_viewport){
@@ -2040,6 +2205,7 @@ struct RootlessCompositor::Impl{
            apply_host_fs_state(e,id,true,e.client_w,e.client_h);
          x_assign_monitors_locked(true);draw_locked(e);}}
        else if(ev.type==KeyPress&&cb.on_input_text&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&wi->second.xic!=nullptr;}()){
+         ++phys.x11_key;note_physical(PK_X11_KEY,id);
          auto wi=wins.find(id);char buf[256];KeySym ks=0;int status=0;
          int n=x.utf8_lookup_string(wi->second.xic,&ev.xkey,buf,sizeof(buf)-1,&ks,&status);
          // XLookupChars=2, XLookupBoth=4: committed text from the IM.
@@ -2047,35 +2213,54 @@ struct RootlessCompositor::Impl{
          if(n>0&&(status==2||status==4)){
            buf[n]=0;bool ascii=n==1&&static_cast<unsigned char>(buf[0])<0x80;
            if(!ascii){x_suppressed_releases.insert(ev.xkey.keycode);
+             ++phys.x11_text_commit_forwarded;
+             note_physical(PK_X11_TEXT_COMMIT,id);
              cb.on_input_text(id,std::string(buf,n));continue;}
          }
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
-         if(ke.vk_code==0){x_suppressed_releases.insert(ev.xkey.keycode);continue;}
+         if(ke.vk_code==0){x_suppressed_releases.insert(ev.xkey.keycode);
+           ++phys.x11_key_dropped_unmapped;continue;}
          x_suppressed_releases.erase(ev.xkey.keycode);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=1;
          ke.repeat=(x_held_keycode==ev.xkey.keycode)?1:0;x_held_keycode=ev.xkey.keycode;
          flush_move_locked(wi->second);
-         if(cb.on_key)cb.on_key(ke);
+         if(cb.on_key){++phys.x11_key_forwarded;cb.on_key(ke);}
        }
        else if((ev.type==KeyPress||ev.type==KeyRelease)&&cb.on_key){
+         ++phys.x11_key;note_physical(PK_X11_KEY,id);
          if(ev.type==KeyRelease&&x_suppressed_releases.erase(ev.xkey.keycode))continue;
          proto::InputKeyEvent ke{};ke.window_id=id;ke.vk_code=keysym_to_vk(x.lookup_keysym(&ev.xkey,0));ke.mac_keycode=vk_to_mac_keycode(ke.vk_code);
-         if(ke.vk_code==0)continue;
+         if(ke.vk_code==0){++phys.x11_key_dropped_unmapped;
+           if(ev.type==KeyPress)x_suppressed_releases.insert(ev.xkey.keycode);
+           continue;}
          if(ev.type==KeyPress)x_suppressed_releases.erase(ev.xkey.keycode);
          ke.modifiers=mods(ev.xkey.state);ke.pressed=ev.type==KeyPress;
          ke.repeat=(ke.pressed&&x_held_keycode==ev.xkey.keycode)?1:0;
          if(ke.pressed)x_held_keycode=ev.xkey.keycode;
          else if(x_held_keycode==ev.xkey.keycode)x_held_keycode=0;
          {auto wi=wins.find(id);if(wi!=wins.end())flush_move_locked(wi->second);}
-         cb.on_key(ke);
+         ++phys.x11_key_forwarded;cb.on_key(ke);
        } else if(ev.type==MotionNotify&&cb.on_mouse_move){
+         ++phys.x11_motion;note_physical(PK_X11_MOTION,id);
          proto::InputMouseMoveEvent me{};me.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;me.x=ox+static_cast<int>((ev.xmotion.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));me.y=oy+static_cast<int>((ev.xmotion.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}me.modifiers=mods(ev.xmotion.state);
          {auto wi=wins.find(id);if(wi!=wins.end())queue_move_locked(wi->second,me);else cb.on_mouse_move(me);}
        } else if((ev.type==ButtonPress||ev.type==ButtonRelease)){
          unsigned b=ev.xbutton.button;
+         ++phys.x11_button;note_physical(PK_X11_BUTTON,id);
+         if(ev.type==ButtonPress){auto wi=wins.find(id);
+           if(wi!=wins.end())wi->second.consumed_press_button=0;}
          if((b==4||b==5)&&ev.type==ButtonPress&&cb.on_scroll){proto::InputScrollEvent se{};se.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;se.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));se.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));}se.delta_y=b==4?1.0f:-1.0f;se.modifiers=mods(ev.xbutton.state);cb.on_scroll(se);}
-         else if(b==1&&ev.type==ButtonPress&&[&]{auto wi=wins.find(id);return wi!=wins.end()&&send_traffic_light(wi->second,id,ev.xbutton.x,ev.xbutton.y);}()){}
-         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);be.clicks=ev.type==ButtonPress?click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y):release_click_count_locked(wi->second,b==1?0:(b==3?1:2));}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);cb.on_mouse_button(be);}
+         else if(ev.type==ButtonRelease&&[&]{auto wi=wins.find(id);
+             if(wi!=wins.end()&&wi->second.consumed_press_button==b){
+               wi->second.consumed_press_button=0;return true;}
+             return false;}()){
+           ++phys.x11_button_release_swallowed;}
+         else if(b==1&&ev.type==ButtonPress&&[&]{auto wi=wins.find(id);
+             if(wi==wins.end()||!send_traffic_light(wi->second,id,ev.xbutton.x,ev.xbutton.y))
+               return false;
+             wi->second.consumed_press_button=b;return true;}()){
+           ++phys.x11_button_consumed_traffic_light;}
+         else if(cb.on_mouse_button){proto::InputMouseButtonEvent be{};be.window_id=id;{auto wi=wins.find(id);int ox=wi==wins.end()?0:wi->second.desc.bounds.x;int oy=wi==wins.end()?0:wi->second.desc.bounds.y;be.x=ox+static_cast<int>((ev.xbutton.x-(wi==wins.end()?0:host_offset_x(wi->second)))/(wi==wins.end()?1.0:entry_zoom_x(wi->second)));be.y=oy+static_cast<int>((ev.xbutton.y-(wi==wins.end()?0:host_offset_y(wi->second)))/(wi==wins.end()?1.0:entry_zoom_y(wi->second)));if(wi!=wins.end()){flush_move_locked(wi->second);be.clicks=ev.type==ButtonPress?click_count_locked(wi->second,b==1?0:(b==3?1:2),ev.xbutton.x,ev.xbutton.y):release_click_count_locked(wi->second,b==1?0:(b==3?1:2));}}be.button=b==1?0:(b==3?1:(b==2?2:static_cast<uint8_t>(b)));be.pressed=ev.type==ButtonPress;be.modifiers=mods(ev.xbutton.state);++phys.x11_button_forwarded;cb.on_mouse_button(be);}
        } else if(ev.type==PropertyNotify){
          // _NET_WM_STATE changes: host maximize/fullscreen (KWin
          // shortcut, taskbar, green button) drives the guest-aspect
@@ -2092,12 +2277,14 @@ struct RootlessCompositor::Impl{
        } else if(ev.type==MapNotify){
          auto wi=wins.find(id);if(wi!=wins.end())note_host_restored_locked(wi->second,id);
        } else if(ev.type==FocusIn){
+         ++phys.x11_focus_in;note_physical(PK_X11_FOCUS_IN,id);
          {auto wi=wins.find(id);if(wi!=wins.end())note_host_restored_locked(wi->second,id);}
          auto wi=wins.find(id);
          if(wi!=wins.end()&&wi->second.xic&&x.set_ic_focus)x.set_ic_focus(wi->second.xic);
          auto fwi=wins.find(id);
          if(cb.on_window_action&&fwi!=wins.end()&&!(fwi->second.desc.style_flags&0x20)){proto::WindowActionEvent ae{};ae.window_id=id;ae.action=static_cast<uint32_t>(proto::WindowActionKind::Focus);cb.on_window_action(ae);}
        } else if(ev.type==FocusOut){
+         ++phys.x11_focus_out;note_physical(PK_X11_FOCUS_OUT,id);
          auto wi=wins.find(id);
          if(wi!=wins.end()&&wi->second.xic&&x.unset_ic_focus)x.unset_ic_focus(wi->second.xic);
          if(cb.on_focus_lost)cb.on_focus_lost(id);
@@ -2262,6 +2449,52 @@ uint64_t RootlessCompositor::presented_total() const {return impl_->presented_to
 uint64_t RootlessCompositor::present_rejected_total() const {return impl_->present_rejected_v.load();}
 uint64_t RootlessCompositor::wl_buffer_busy_drops_total() const {return impl_->wl_buffer_busy_drops_v.load();}
 bool RootlessCompositor::ime_active() const {return impl_->ime_active_v.load();}
+PhysicalInputStats RootlessCompositor::physical_input_stats() const {
+ auto&c=impl_->phys;PhysicalInputStats st;
+ st.wl_pointer_enter=c.wl_pointer_enter;st.wl_pointer_leave=c.wl_pointer_leave;
+ st.wl_pointer_motion=c.wl_pointer_motion;st.wl_pointer_button=c.wl_pointer_button;
+ st.wl_pointer_axis=c.wl_pointer_axis;
+ st.wl_keyboard_enter=c.wl_keyboard_enter;st.wl_keyboard_leave=c.wl_keyboard_leave;
+ st.wl_keyboard_key=c.wl_keyboard_key;st.wl_keyboard_modifiers=c.wl_keyboard_modifiers;
+ st.wl_seat_capabilities_events=c.wl_seat_capabilities_events;
+ st.wl_seat_capabilities=c.wl_seat_capabilities;
+ st.wl_button_forwarded=c.wl_button_forwarded;
+ st.wl_button_consumed_traffic_light=c.wl_button_consumed_traffic_light;
+ st.wl_button_consumed_move_resize=c.wl_button_consumed_move_resize;
+ st.wl_button_dropped_no_window=c.wl_button_dropped_no_window;
+ st.wl_button_release_swallowed=c.wl_button_release_swallowed;
+ st.wl_key_forwarded=c.wl_key_forwarded;
+ st.wl_key_dropped_no_window=c.wl_key_dropped_no_window;
+ st.wl_key_dropped_preedit=c.wl_key_dropped_preedit;
+ st.wl_key_dropped_unmapped=c.wl_key_dropped_unmapped;
+ st.wl_key_release_swallowed=c.wl_key_release_swallowed;
+ st.wl_text_commit_forwarded=c.wl_text_commit_forwarded;
+ st.wl_leave_stale_ignored=c.wl_leave_stale_ignored;
+ st.x11_button=c.x11_button;st.x11_key=c.x11_key;st.x11_motion=c.x11_motion;
+ st.x11_focus_in=c.x11_focus_in;st.x11_focus_out=c.x11_focus_out;
+ st.x11_button_forwarded=c.x11_button_forwarded;
+ st.x11_key_forwarded=c.x11_key_forwarded;
+ st.x11_button_consumed_traffic_light=c.x11_button_consumed_traffic_light;
+ st.x11_button_release_swallowed=c.x11_button_release_swallowed;
+ st.x11_key_dropped_unmapped=c.x11_key_dropped_unmapped;
+ st.x11_text_commit_forwarded=c.x11_text_commit_forwarded;
+ st.last_unix_ms=c.last_unix_ms;st.last_window_id=c.last_window_id;
+ static const char* kinds[]={"","wl_pointer_enter","wl_pointer_leave",
+   "wl_pointer_motion","wl_pointer_button","wl_pointer_axis",
+   "wl_keyboard_enter","wl_keyboard_leave","wl_keyboard_key",
+   "wl_text_commit","x11_button","x11_key","x11_motion",
+   "x11_focus_in","x11_focus_out","x11_text_commit"};
+ int k=c.last_kind.load();
+ st.last_kind=(k>0&&k<static_cast<int>(sizeof(kinds)/sizeof(kinds[0])))
+   ?kinds[k]:"";
+ std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+ st.wl_pointer_bound=impl_->wl_pointer!=nullptr;
+ st.wl_keyboard_bound=impl_->wl_keyboard!=nullptr;
+ st.wl_pointer_window=impl_->wl_pointer_window;
+ st.wl_keyboard_window=impl_->wl_keyboard_window;
+ st.ime_preedit_active=!impl_->wl_ti_preedit_text.empty();
+ return st;
+}
 void RootlessCompositor::refresh_windows(){
  if(!impl_->windows_visible.load())return; // Desktop mode: stay hidden
  struct Existing{proto::WindowDescriptor desc;std::string title,identity;};

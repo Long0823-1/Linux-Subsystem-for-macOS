@@ -30,6 +30,54 @@ struct WindowSummary {
     int32_t frame_height = 0;
 };
 
+// Physical (host seat) input diagnostics. Synthetic input-test events
+// bypass the seat handlers, so when a person reports "clicks/keys do
+// nothing" while input-test works, these counters separate the stages:
+// seat event received -> consumed locally (traffic light / title-bar
+// drag / edge resize / IME preedit) -> dropped (no focused window,
+// unmapped key) -> forwarded to the guest callback. Counts are
+// cumulative since compositor start; last_* describe the most recent
+// physical event (unix ms, kind, target window id, 0 = none).
+struct PhysicalInputStats {
+    // Wayland seat events received.
+    uint64_t wl_pointer_enter = 0, wl_pointer_leave = 0;
+    uint64_t wl_pointer_motion = 0, wl_pointer_button = 0;
+    uint64_t wl_pointer_axis = 0;
+    uint64_t wl_keyboard_enter = 0, wl_keyboard_leave = 0;
+    uint64_t wl_keyboard_key = 0, wl_keyboard_modifiers = 0;
+    uint64_t wl_seat_capabilities_events = 0;
+    uint32_t wl_seat_capabilities = 0;  // last caps bitmask (1=ptr,2=kbd)
+    bool wl_pointer_bound = false, wl_keyboard_bound = false;
+    // Wayland disposition.
+    uint64_t wl_button_forwarded = 0;
+    uint64_t wl_button_consumed_traffic_light = 0;
+    uint64_t wl_button_consumed_move_resize = 0;
+    uint64_t wl_button_dropped_no_window = 0;
+    uint64_t wl_button_release_swallowed = 0;  // press was consumed
+    uint64_t wl_key_forwarded = 0;
+    uint64_t wl_key_dropped_no_window = 0;
+    uint64_t wl_key_dropped_preedit = 0;    // host IME composing
+    uint64_t wl_key_dropped_unmapped = 0;
+    uint64_t wl_key_release_swallowed = 0;  // press was dropped
+    uint64_t wl_text_commit_forwarded = 0;  // IME commit_string
+    uint64_t wl_leave_stale_ignored = 0;    // leave for non-current surface
+    // X11 events received / forwarded.
+    uint64_t x11_button = 0, x11_key = 0, x11_motion = 0;
+    uint64_t x11_focus_in = 0, x11_focus_out = 0;
+    uint64_t x11_button_forwarded = 0, x11_key_forwarded = 0;
+    uint64_t x11_button_consumed_traffic_light = 0;
+    uint64_t x11_button_release_swallowed = 0;
+    uint64_t x11_key_dropped_unmapped = 0;
+    uint64_t x11_text_commit_forwarded = 0;
+    // Current seat focus (0 = none) and IME composition state.
+    uint64_t wl_pointer_window = 0, wl_keyboard_window = 0;
+    bool ime_preedit_active = false;
+    // Most recent physical event.
+    uint64_t last_unix_ms = 0;
+    std::string last_kind;
+    uint64_t last_window_id = 0;
+};
+
 struct MonitorInfo {
     std::string name;
     int32_t x = 0, y = 0, width = 0, height = 0; // host logical (Wayland) or X pixels
@@ -149,6 +197,7 @@ public:
     // not). Always 0 on the X11 backend.
     uint64_t wl_buffer_busy_drops_total() const;
     bool ime_active() const;           // host text-input-v3 bound+enabled
+    PhysicalInputStats physical_input_stats() const;
 
     // Benchmarks real DirectComposition hardware frame submission latency (microseconds)
     struct PerfMetrics {
