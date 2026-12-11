@@ -16,10 +16,10 @@
 #   installer image : $LSM_GG_INSTALLER_IMG
 #                     $ROOT/goldengate/installer.img
 #                     $ROOT/goldengate/installer-fresh.img
-#   boot driver     : $LSM_GG_BOOT_CMD (template, {vm} {root} {disk}
-#                     {installer} {work} placeholders)
-#                     $ROOT/goldengate/boot-install.sh (executable;
-#                     called with --vm/--root/--disk/--installer/--work)
+#   boot driver     : bundled goldengate-boot-install.py beside this
+#                     script (default; no external setup needed)
+#                     $LSM_GG_BOOT_CMD / $ROOT/goldengate/boot-install.sh
+#                     override it when set
 #   ARM-Support repo: $LSM_GG_REPO (only needed to prepare the above)
 #
 # Progress: lines "LSM_PROGRESS <percent> <stage> <detail...>" on stdout
@@ -53,15 +53,23 @@ for c in "${LSM_GG_INSTALLER_IMG:-}" \
 done
 BOOT_CMD="${LSM_GG_BOOT_CMD:-}"
 BOOT_SCRIPT="$ROOT/goldengate/boot-install.sh"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUNDLED_DRIVER=""
+for c in "$SCRIPT_DIR/goldengate-boot-install.py" \
+         "$ROOT/share/lsm/goldengate-boot-install.py" \
+         "$HOME/.local/share/lsm/goldengate-boot-install.py"; do
+  [ -f "$c" ] && { BUNDLED_DRIVER="$c"; break; }
+done
 QEMU="$ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
 
 missing=""
 add_missing() { missing="$missing
   - $1"; }
 [ -n "$INSTALLER" ] || add_missing "installer image (set LSM_GG_INSTALLER_IMG or place $ROOT/goldengate/installer.img). Prepare: in the ARM-Support repo, fetch-inputs.py, stage the hao-kit in a Tahoe guest (golden-run --stage-kit), build-installer-kit.py --recovery-only (records reims kext config-reasons/kext-provenance), then pack-installer-image.py --split-oversize."
-if [ -z "$BOOT_CMD" ] && [ ! -x "$BOOT_SCRIPT" ]; then
-  add_missing "assembly boot driver (set LSM_GG_BOOT_CMD or install executable $BOOT_SCRIPT). It must boot the installer image with the target+work disks, run gg-run.sh in Tahoe Recovery Terminal, and exit 0 only after recovery-install.sh prints RESULT rc=0 and FIXUP_DONE."
+if [ -z "$BOOT_CMD" ] && [ ! -x "$BOOT_SCRIPT" ] && [ -z "$BUNDLED_DRIVER" ]; then
+  add_missing "assembly boot driver (bundled goldengate-boot-install.py not found beside this script; reinstall LSM or set LSM_GG_BOOT_CMD)."
 fi
+command -v python3 >/dev/null 2>&1 || add_missing "python3 on PATH (runs the bundled Golden Gate boot driver)."
 [ -x "$QEMU" ] || add_missing "LSM runtime QEMU ($QEMU). Prepare: install/repair the LSM runtime (Manager runtime repair or install-lsm-runtime.sh)."
 command -v qemu-img >/dev/null 2>&1 || add_missing "qemu-img on PATH (Arch: pacman -S qemu-img; Debian: apt install qemu-utils)."
 if [ -n "${LSM_GG_REPO:-}" ] && [ ! -f "$LSM_GG_REPO/scripts/recovery-install.sh" ]; then
@@ -71,7 +79,9 @@ fi
 if [ "$CHECK" -eq 1 ]; then
   echo "Golden Gate installer check (root=$ROOT vm=$VM)"
   echo "  installer image: ${INSTALLER:-MISSING}"
-  echo "  boot driver: ${BOOT_CMD:-$BOOT_SCRIPT}"
+  if [ -n "$BOOT_CMD" ]; then echo "  boot driver: $BOOT_CMD (override)";
+  elif [ -x "$BOOT_SCRIPT" ]; then echo "  boot driver: $BOOT_SCRIPT (override)";
+  else echo "  boot driver: ${BUNDLED_DRIVER:-MISSING} (bundled)"; fi
   echo "  qemu: $QEMU"
   if [ -n "$missing" ]; then
     echo "Missing inputs:$missing"
@@ -146,8 +156,12 @@ if [ -n "$BOOT_CMD" ]; then
     -e "s|{installer}|$INSTALLER|g" -e "s|{work}|$WORK|g")
   sh -c "$cmd"
   rc=$?
-else
+elif [ -x "$BOOT_SCRIPT" ]; then
   "$BOOT_SCRIPT" --vm "$VM" --root "$ROOT" --disk "$DISK" \
+    --installer "$INSTALLER" --work "$WORK"
+  rc=$?
+else
+  python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
     --installer "$INSTALLER" --work "$WORK"
   rc=$?
 fi

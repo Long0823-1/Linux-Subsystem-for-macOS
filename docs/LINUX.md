@@ -432,11 +432,13 @@ installer image (`$LSM_GG_INSTALLER_IMG` or
 `<root>/goldengate/installer.img`; prepared in the
 Linux-Subsystem-for-macOS-ARM-Support repo via fetch-inputs, hao-kit
 staging in a Tahoe guest, `build-installer-kit.py --recovery-only`,
-`pack-installer-image.py --split-oversize`) and an assembly boot
-driver (`$LSM_GG_BOOT_CMD` template with `{vm}` `{root}` `{disk}`
-`{installer}` `{work}`, or executable
-`<root>/goldengate/boot-install.sh`) that boots the installer image
-with the target+work disks and runs `gg-run.sh` in Tahoe Recovery.
+`pack-installer-image.py --split-oversize`). The assembly boot
+driver is bundled (`share/lsm/goldengate-boot-install.py`): it boots
+the installer image with the target+work disks in the LSM runtime
+QEMU, drives Tahoe Recovery to a Terminal, runs `gg-run.sh`, and
+monitors `install.log` (screendump + OCR) until `RESULT rc=0` and
+`FIXUP_DONE`. `$LSM_GG_BOOT_CMD` or `<root>/goldengate/boot-install.sh`
+override it when set.
 Progress lines `LSM_PROGRESS <percent> <stage> <detail>` from the
 script/driver appear in Manager and `lsm setup-progress`. Missing
 inputs stop the install before any VM is created. The Manager Add VM
