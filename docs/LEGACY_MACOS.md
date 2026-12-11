@@ -189,3 +189,23 @@ integration, (2) test-VM/remnant/sda1 cleanup, (4) Golden Gate
 additional-VM assembly verification, (3) legacy all-OS verification
 (Lion..Sequoia + Tahoe download/Recovery boot/isolated install with
 per-OS result table). Legacy stays `planned` until step (3).
+
+## Verification progress (2026-12-12)
+
+Recovery downloads: all 15 releases Lion..Tahoe downloaded on Arch via
+the vendored macrecovery (board/MLB table above), every one rc=0 with
+chunklist verification passed (442M Lion .. 917M Tahoe), stored under
+`/mnt/ntfs-sda1/lsm-legacy-verify/<os>/` on the Arch host.
+
+Recovery boot (isolated QEMU, esp-tree OpenCore ESP + FAT32
+`com.apple.recovery.boot/BaseSystem.dmg`, std VGA, e1000 up to
+Catalina / virtio-net from Big Sur, 4-6 GiB RAM, blank 40G target):
+
+| macOS | Recovery boot | Notes |
+|---|---|---|
+| Lion 10.7 | FAIL | Penryn CPU: OVMF BdsDxe starts the disk, OpenCore picker never appears (screen frozen at BdsDxe). Retry with Skylake CPU pending. |
+| El Capitan 10.11 | OK | Verbose kernel boot to OS X Utilities GUI (Time Machine / reinstall options visible). |
+| others | pending | Boot sweep running 2026-12-12 (`legacy_boot.py`, per-OS `screen-*.ppm` + `boot-all.log` in the verify dir). |
+
+Actual online install to the blank target (promotion gates 3-6) has
+not been run for any legacy release yet; all stay `planned`.
