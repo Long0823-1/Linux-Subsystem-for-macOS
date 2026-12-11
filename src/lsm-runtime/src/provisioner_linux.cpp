@@ -167,7 +167,7 @@ void Provisioner::refresh_initial_snapshot(){
  std::lock_guard<std::mutex> lk(mu_);
  snap_.stage="preflight";snap_.stage_index=1;snap_.stage_percent=-1;
  snap_.started_epoch=0;snap_.stage_started_epoch=0;snap_.resumable=false;
- if(disk&&load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
+ if(disk&&load_fresh_install_state(root_,vm_,st)&&st.origin=="fresh"&&st.phase!="ready"){
    snap_.state=ProvState::Failed;snap_.percent=90;snap_.title="macOS setup needs your settings again";
    snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
    snap_.error=snap_.detail;snap_.resumable=true;
@@ -246,7 +246,7 @@ void Provisioner::fail(const std::string& why){
 }
 ProvSnapshot Provisioner::snapshot() const {std::lock_guard<std::mutex> lk(mu_);return snap_;}
 std::string Provisioner::to_json() const {
- auto s=snapshot();FreshInstallState st;bool have=load_fresh_install_state(root_,st);
+ auto s=snapshot();FreshInstallState st;bool have=load_fresh_install_state(root_,vm_,st);
  // Measured download bytes: allocated size of the in-progress installer.
  uint64_t bytes=0;
  {
@@ -278,7 +278,7 @@ std::string Provisioner::to_json() const {
   <<",\"vm_exists\":"<<(vm_exists?"true":"false")
   <<",\"platform\":\"linux\",\"reims_ctl\":\""<<esc(reims_ctl_)<<"\",\"vm_dir\":\""<<esc(vm_dir_)
   <<"\",\"origin\":\""<<(have?esc(st.origin):"")<<"\",\"phase\":\""<<(have?esc(st.phase):"")
-  <<"\",\"mode\":\"fresh\",\"csr_pending_restore\":"
+  <<"\",\"mode\":\"fresh\",\"vm_name\":\""<<esc(vm_)<<"\",\"csr_pending_restore\":"
   <<([this]{TemporaryCsrState c;return load_temporary_csr_state(root_,c)&&c.temporary;}()?"true":"false")<<"}";
  return o.str();
 }
@@ -659,7 +659,7 @@ bool Provisioner::boot_into_recovery(){
 bool Provisioner::begin(bool license_accepted,std::string& err){
  if(!license_accepted){err="Apple's license must be accepted before macOS can be installed.";return false;}
  FreshInstallState st;
- if(load_fresh_install_state(root_,st)&&st.origin=="fresh"&&st.phase!="ready"){
+ if(load_fresh_install_state(root_,vm_,st)&&st.origin=="fresh"&&st.phase!="ready"){
    err="Re-enter your macOS account and locale settings to resume setup; the password is not stored.";
    return false;
  }
@@ -676,7 +676,7 @@ bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,std:
 bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,CsrOptions csr,std::string& err){
  if(!license_accepted){settings.wipe_password();err="Apple's license must be accepted before macOS can be installed.";return false;}
  if(!validate_fresh_install_settings(settings,err)){settings.wipe_password();return false;}
- FreshInstallState st;bool have=load_fresh_install_state(root_,st);
+ FreshInstallState st;bool have=load_fresh_install_state(root_,vm_,st);
  bool disk=fs::exists(fs::path(vm_dir_)/"disk.qcow2")&&fs::exists(fs::path(vm_dir_)/"opencore.qcow2");
  if(disk&&(!have||st.origin!="fresh")){
    settings.wipe_password();
@@ -695,6 +695,26 @@ bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,CsrO
  set(ProvState::Preparing,-1,"Checking this PC","KVM, storage and runtime components");
  worker_=std::thread([this]{run();running_=false;});
  return true;
+}
+bool Provisioner::begin_additional(const std::string& vm_name,bool license_accepted,
+                                   FreshInstallSettings settings,CsrOptions csr,
+                                   int ssh_port,std::string& err){
+ if(busy()){settings.wipe_password();err="macOS setup is already running";return false;}
+ if(vm_name.empty()||vm_name.find('/')!=std::string::npos||vm_name=="."||vm_name==".."){
+   settings.wipe_password();err="invalid VM name";return false;}
+ fs::path dir=fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_name;
+ if(fs::exists(dir/"vm.toml")||fs::exists(dir/"disk.qcow2")){
+   settings.wipe_password();
+   err="VM '"+vm_name+"' already exists and was not modified; choose another VM name.";
+   return false;}
+ // Point the provisioner at the new VM. build_cfg() in lsmd calls
+ // set_vm_name(current) on every request, but that is a no-op while
+ // setup is running, so the install keeps its target; afterwards the
+ // provisioner follows the selected current VM again.
+ vm_=vm_name;vm_dir_=dir.string();
+ if(ssh_port>0&&ssh_port<65536)ssh_port_=ssh_port;
+ refresh_initial_snapshot();
+ return begin(license_accepted,std::move(settings),std::move(csr),err);
 }
 namespace {
 int ssh_run(const std::string& root,const std::string& user,int port,
@@ -747,17 +767,17 @@ void Provisioner::run(){
    FreshInstallState st;st.origin="fresh";st.phase=phase;
    if(has_fresh_settings_)st.settings=fresh_settings_;
    st.settings.password.clear();st.last_error=why;st.screen_recording=grant_status;
-   std::string e;save_fresh_install_state(root_,st,e);
+   std::string e;save_fresh_install_state(root_,vm_,st,e);
    fail(why);
  };
  if(!has_fresh_settings_){fail("Fresh-install settings are missing.");return;}
- FreshInstallState prior;bool have_prior=load_fresh_install_state(root_,prior);
+ FreshInstallState prior;bool have_prior=load_fresh_install_state(root_,vm_,prior);
  std::string resume_phase=have_prior?prior.phase:"";
  {
    FreshInstallState st;st.origin="fresh";
    st.phase=resume_phase.empty()?"prepared":resume_phase;
    st.settings=fresh_settings_;st.settings.password.clear();
-   std::string e;if(!save_fresh_install_state(root_,st,e)){finish_fail(e,"failed");return;}
+   std::string e;if(!save_fresh_install_state(root_,vm_,st,e)){finish_fail(e,"failed");return;}
  }
  if(reims_ctl_.empty()){
    finish_fail("Linux Subsystem for macOS runtime components are missing. Run packaging/linux/install-lsm-runtime.sh, then retry.","needs-password");
@@ -848,7 +868,7 @@ void Provisioner::run(){
        {
          FreshInstallState st;st.origin="fresh";st.phase="installing";
          st.settings=fresh_settings_;st.settings.password.clear();
-         std::string e;save_fresh_install_state(root_,st,e);
+         std::string e;save_fresh_install_state(root_,vm_,st,e);
        }
        set(ProvState::Installing,58,"Installing macOS","Account, locale, auto-login and guest integration follow automatically");
        if(!guest_shell(pick_target+" && A=$(cat /tmp/lsm-installer-app 2>/dev/null); "
@@ -898,7 +918,7 @@ void Provisioner::run(){
  {
    FreshInstallState st;st.origin="fresh";st.phase="offline";
    st.settings=fresh_settings_;st.settings.password.clear();
-   std::string e;save_fresh_install_state(root_,st,e);
+   std::string e;save_fresh_install_state(root_,vm_,st,e);
  }
  reims("stop "+vm_+" --force");
  for(int i=0;i<30&&vm_running();++i)sleep_s(1);
@@ -931,7 +951,7 @@ void Provisioner::run(){
  {
    FreshInstallState st;st.origin="fresh";st.phase="first-boot";
    st.settings=fresh_settings_;st.settings.password.clear();
-   std::string e;save_fresh_install_state(root_,st,e);
+   std::string e;save_fresh_install_state(root_,vm_,st,e);
  }
  set(ProvState::FirstBoot,96,"Starting macOS","Auto-login to your desktop");
  if(reims("start --headless "+vm_)!=0){finish_fail("macOS didn't start after setup.","failed");return;}
@@ -1070,21 +1090,21 @@ void Provisioner::run(){
    FreshInstallState st;st.origin="fresh";st.phase="ready";
    st.settings=fresh_settings_;st.settings.password.clear();
    st.screen_recording=grant_status;
-   std::string e;save_fresh_install_state(root_,st,e);
+   std::string e;save_fresh_install_state(root_,vm_,st,e);
  }
  has_fresh_settings_=false;
  set(ProvState::Ready,100,"macOS desktop is ready");
 }
 bool Provisioner::repair_first_boot(const std::string& vm,int ssh_port,std::string& err){
  FreshInstallState st;
- if(load_fresh_install_state(root_,st)&&st.origin=="fresh"){
+ if(load_fresh_install_state(root_,vm_,st)&&st.origin=="fresh"){
    if(st.phase=="ready"){
      if(running_.exchange(true)){err="setup already running";return false;}
      if(worker_.joinable())worker_.join();
      worker_=std::thread([this,vm,ssh_port]{
        set(ProvState::FirstBoot,90,"Checking macOS sign-in");
        std::string out;reims("start --headless "+vm,&out);
-       FreshInstallState s;load_fresh_install_state(root_,s);
+       FreshInstallState s;load_fresh_install_state(root_,vm_,s);
        for(int i=0;i<60;++i){
          if(ssh_desktop_ready(root_,s.settings.username,ssh_port)){
            std::string shortcut,shortcut_err;

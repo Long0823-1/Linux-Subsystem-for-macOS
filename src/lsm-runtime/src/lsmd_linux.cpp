@@ -11,6 +11,7 @@
 #include "lsm/shell_integration.hpp"
 #include "lsm/disk_import.hpp"
 #include "lsm/vm_import.hpp"
+#include "lsm/vm_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
 #include "lsm/setup_options.hpp"
@@ -1582,6 +1583,133 @@ struct Daemon{
    });
    return true;
  }
+
+ // Additional-VM install catalog: every macOS LSM knows about, with
+ // an honest support level. Planned versions are listed (with the
+ // Apple-official route and the missing pieces) but not installable.
+ std::string vm_install_catalog_json(){
+   build_cfg();
+   std::vector<std::string> existing=vm_names();
+   lsm::runtime::StorageInfo info;std::string serr;
+   lsm::runtime::inspect_storage_path(root,info,serr);
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"free_bytes\":"<<info.free_bytes<<",\"storage_path\":\""<<esc(root)
+    <<"\",\"existing_vms\":[";
+   bool first=true;
+   for(auto&n:existing){if(!first)o<<",";first=false;o<<"\""<<esc(n)<<"\"";}
+   o<<"],\"os\":[";
+   first=true;
+   for(auto&os:lsm::runtime::vm_os_catalog()){
+     if(!first)o<<",";first=false;
+     std::string suggested=lsm::runtime::unique_vm_name(
+         lsm::runtime::vm_os_default_name(os.kind),existing);
+     o<<"{\"id\":\""<<os.id<<"\",\"label\":\""<<esc(os.label)
+      <<"\",\"version\":\""<<os.version
+      <<"\",\"support\":\""<<lsm::runtime::vm_os_support_id(os.support)
+      <<"\",\"installable\":"<<(os.support!=lsm::runtime::VmOsSupport::Planned?"true":"false")
+      <<",\"suggested_name\":\""<<esc(suggested)
+      <<"\",\"required_bytes\":"<<lsm::runtime::vm_install_required_bytes(os.kind)
+      <<",\"smbios\":\""<<esc(os.smbios)<<"\",\"cpu\":\""<<esc(os.cpu)
+      <<"\",\"gpu\":\""<<esc(os.gpu)<<"\",\"guest_agent\":\""<<esc(os.guest_agent)
+      <<"\",\"route\":\""<<esc(os.route)<<"\",\"note\":\""<<esc(os.note)<<"\"}";
+   }
+   o<<"]}";
+   return o.str();
+ }
+ int allocate_ssh_port(){
+   std::set<int> used;
+   for(auto&name:vm_names()){
+     std::string toml=read_file(vm_dir_for(name)/"vm.toml");
+     std::string v=toml_value(toml,"ssh_port");
+     try{if(!v.empty())used.insert(std::stoi(v));}catch(...){}
+   }
+   for(int port=2222;port<65536;++port)
+     if(!used.count(port))return port;
+   return 0;
+ }
+ // Start installing an additional VM. Tahoe reuses the fresh-install
+ // provisioner pointed at the new VM; Golden Gate runs the configured
+ // self-installer command as a background job with the same progress
+ // shape. Existing VMs are never modified.
+ bool start_vm_install(const std::string& body,std::string& error,std::string& vm_name_out){
+   build_cfg();
+   std::string os_text=json_string(body,"os");
+   lsm::runtime::VmOsKind kind;
+   if(!lsm::runtime::parse_vm_os_kind(os_text,kind)){
+     error="Choose an OS: tahoe, goldengate, or a catalog id from /api/vm/install/catalog.";
+     return false;}
+   if(provisioner.busy()){error="macOS setup is already running.";return false;}
+   {std::lock_guard<std::mutex> lk(import_job.mu);
+    if(import_job.running){error="An import or install is already running.";return false;}}
+   lsm::runtime::StorageInfo info;std::string serr;
+   if(!lsm::runtime::inspect_storage_path(root,info,serr)){
+     error="Storage location cannot be used: "+serr;return false;}
+   auto check=lsm::runtime::check_vm_install(
+       kind,json_string(body,"vm_name"),vm_names(),info.free_bytes);
+   if(!check.ok){error=check.error;return false;}
+   vm_name_out=check.vm_name;
+   if(kind==lsm::runtime::VmOsKind::Tahoe){
+     bool accepted=body.find("\"license_accepted\":true")!=std::string::npos||
+                   body.find("license_accepted=true")!=std::string::npos;
+     lsm::runtime::FreshInstallSettings fresh;
+     if(!lsm::runtime::parse_fresh_install_settings_json(body,fresh,error))return false;
+     lsm::runtime::CsrOptions csr;
+     if(!lsm::runtime::parse_csr_options_json(body,csr,error)){
+       fresh.wipe_password();return false;}
+     return provisioner.begin_additional(check.vm_name,accepted,std::move(fresh),
+                                         csr,allocate_ssh_port(),error);
+   }
+   // Golden Gate (experimental): launch the configured self-installer.
+   fs::path disk=vm_dir_for(check.vm_name)/"disk.qcow2";
+   std::string cmd=lsm::runtime::goldengate_install_command(
+       root,exe_dir().string(),check.vm_name,disk.string());
+   if(cmd.empty()){
+     error="Golden Gate installer is not configured. Set "
+           "LSM_GOLDENGATE_INSTALL_CMD (template with {vm} {root} {disk}) or "
+           "install share/lsm/goldengate-install.sh from the "
+           "Linux-Subsystem-for-macOS-ARM-Support repository. "
+           "No VM was created and existing VMs were not modified.";
+     return false;}
+   if(import_thread.joinable())import_thread.join();
+   {
+     std::lock_guard<std::mutex> lk(import_job.mu);
+     import_job.active=true;import_job.failed=false;import_job.ready=false;
+     import_job.resumable=true;import_job.running=true;
+     import_job.stage_index=1;import_job.state="preparing";
+     import_job.stage="preflight";import_job.source_kind="goldengate";
+     import_job.vm_name=check.vm_name;
+     import_job.dest_dir=vm_dir_for(check.vm_name).string();
+     import_job.started=import_job.stage_started=
+         static_cast<int64_t>(std::time(nullptr));
+     import_job.title="Installing macOS Golden Gate";
+     import_job.detail="Running the Golden Gate self-installer for '"+check.vm_name+"'";
+     import_job.error.clear();
+   }
+   std::string name=check.vm_name;
+   import_thread=std::thread([this,cmd,name]{
+     import_set(5,"macos-install","Installing macOS Golden Gate",
+                "Assembly runs in the background; existing VMs keep running");
+     std::string out;
+     int rc=run_argv({"/bin/sh","-c",cmd},&out);
+     std::lock_guard<std::mutex> lk(import_job.mu);
+     import_job.running=false;
+     if(rc==0&&fs::exists(vm_dir_for(name)/"disk.qcow2")){
+       import_job.ready=true;import_job.state="ready";
+       import_job.stage_index=10;import_job.stage="done";
+       import_job.title="macOS Golden Gate is ready";
+       import_job.detail="VM '"+name+"' installed. Select it in VM Settings to use it.";
+     }else{
+       import_job.failed=true;import_job.state="failed";
+       import_job.title="Golden Gate install failed";
+       std::string tail=out.size()>2000?out.substr(out.size()-2000):out;
+       import_job.detail="Installer exited with code "+std::to_string(rc)+
+           (tail.empty()?"":": "+tail)+
+           " Existing VMs were not modified; the partial VM folder was kept for diagnosis.";
+       import_job.error=import_job.detail;
+     }
+   });
+   return true;
+ }
  bool start_import(const std::string& body,std::string& error){
    std::string source_kind=json_string(body,"source_kind");
    std::string source_path=json_string(body,"path");
@@ -1940,6 +2068,14 @@ struct Daemon{
        <<",\"agent_version\":\""<<esc(bridge.agent_version())<<"\""
        <<",\"guidance\":\""<<esc(guidance)<<"\"}";
      return o.str();
+   }
+   if(path=="/api/vm/install/catalog"&&method=="GET")return vm_install_catalog_json();
+   if(method=="POST"&&path=="/api/vm/install"){
+     std::string err,vm_name;
+     bool ok=start_vm_install(body,err,vm_name);
+     std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
+     if(!ok){code=400;return err_json(err);}
+     return ok_json(true,",\"vm_name\":\""+esc(vm_name)+"\",\"progress\":\"/api/setup/progress\"");
    }
    if(path=="/api/vms"){
      build_cfg();std::ostringstream o;o<<"{\"ok\":true,\"current\":\""<<esc(cfg.name)<<"\",\"vms\":[";

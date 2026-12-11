@@ -838,6 +838,110 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
   }
 }
 
+
+// ---------- add another VM (Tahoe / Golden Gate / legacy catalog) ----------
+let vmAddCatalog = null;
+let vmAddPoll = null;
+function vmAddSelectedOs() {
+  return vmAddCatalog?.os?.find((os) => os.id === $("vm-add-os").value) || null;
+}
+function renderVmAddOs() {
+  const os = vmAddSelectedOs();
+  if (!os) return;
+  const gib = Math.round((os.required_bytes || 0) / 1073741824);
+  $("vm-add-os-note").textContent =
+    `${os.label} ${os.version} · ${os.support} · needs about ${gib} GiB free` +
+    ` · SMBIOS ${os.smbios} · ${os.route}` +
+    (os.note ? ` ${os.note}` : "") +
+    ` GPU: ${os.gpu}. Guest agent: ${os.guest_agent}.`;
+  $("vm-add-name").value = os.suggested_name || "";
+  $("vm-add-account").hidden = os.id !== "tahoe";
+  $("vm-add-install").disabled = !os.installable;
+  $("vm-add-install").textContent = os.installable ? "Install VM" : "Not installable yet";
+}
+async function loadVmAddCatalog() {
+  try {
+    const r = await api("/api/vm/install/catalog");
+    if (!r.ok || !Array.isArray(r.os)) throw new Error(r.error || "catalog unavailable");
+    vmAddCatalog = r;
+    const select = $("vm-add-os");
+    select.replaceChildren();
+    // Installable first (Tahoe, Golden Gate), then planned legacy.
+    const ordered = [...r.os].sort((a, b) =>
+      (b.installable - a.installable) || 0);
+    for (const os of ordered) {
+      const option = document.createElement("option");
+      option.value = os.id;
+      option.textContent = `${os.label} ${os.version}` +
+        (os.support === "supported" ? "" :
+         os.support === "experimental" ? " (experimental)" : " (planned)");
+      select.appendChild(option);
+    }
+    select.value = "tahoe";
+    renderVmAddOs();
+  } catch (e) {
+    $("vm-add-os-note").textContent = e.message || "Couldn't load the macOS catalog.";
+  }
+}
+$("vm-add-toggle").onclick = async () => {
+  const panel = $("vm-add-panel");
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden && !vmAddCatalog) await loadVmAddCatalog();
+};
+$("vm-add-os").onchange = renderVmAddOs;
+$("vm-add-install").onclick = async () => {
+  const os = vmAddSelectedOs();
+  if (!os || !os.installable) return;
+  const body = {
+    os: os.id,
+    vm_name: $("vm-add-name").value.trim(),
+    license_accepted: true,
+  };
+  if (os.id === "tahoe") {
+    body.username = $("vm-add-username").value.trim();
+    body.display_name = $("vm-add-display-name").value.trim() || body.username;
+    body.password = $("vm-add-password").value;
+    if (!body.username || !body.password) {
+      toast("Enter an account name and password for the new macOS.", "bad");
+      return;
+    }
+  }
+  $("vm-add-install").disabled = true;
+  $("vm-add-progress").textContent = `Starting ${os.label} install…`;
+  const r = await api("/api/vm/install", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => ({ ok: false }));
+  $("vm-add-password").value = "";
+  if (!r.ok) {
+    $("vm-add-progress").textContent = r.error || "Install could not start.";
+    toast(r.error || "Install could not start.", "bad");
+    $("vm-add-install").disabled = false;
+    return;
+  }
+  toast(`Installing ${os.label} as VM “${r.vm_name}”. Existing VMs are untouched.`, "ok");
+  clearInterval(vmAddPoll);
+  vmAddPoll = setInterval(async () => {
+    const p = await api("/api/setup/progress").catch(() => null);
+    if (!p) return;
+    const elapsed = p.elapsed_sec ? ` · ${Math.floor(p.elapsed_sec / 60)} min` : "";
+    $("vm-add-progress").textContent =
+      `${p.title || p.state || "Installing"}${p.detail ? ` — ${p.detail}` : ""}${elapsed}`;
+    if (p.state === "ready" || p.state === "failed") {
+      clearInterval(vmAddPoll);
+      $("vm-add-install").disabled = false;
+      if (p.state === "ready") {
+        toast(`VM “${r.vm_name}” is ready. Select it above to use it.`, "ok");
+        vmAddCatalog = null;
+        await refreshVmSettings(r.vm_name);
+      } else {
+        toast(p.error || "Install failed.", "bad");
+      }
+    }
+  }, 3000);
+};
+
 $("open-vm-settings").onclick = () => setVmSettings(true);
 $("close-vm-settings").onclick = () => setVmSettings(false);
 $("vm-select").onchange = () => refreshVmSettings($("vm-select").value);

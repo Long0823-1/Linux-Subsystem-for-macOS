@@ -84,6 +84,14 @@ public:
     bool begin(bool license_accepted, FreshInstallSettings settings, std::string& err);
     bool begin(bool license_accepted, FreshInstallSettings settings,
                CsrOptions csr, std::string& err);
+    // Install an additional Tahoe VM beside the existing ones. The
+    // target VM must not exist yet; existing VMs are never touched.
+    // ssh_port 0 keeps the configured port (caller allocates a free
+    // per-VM port so two VMs can run at once).
+    bool begin_additional(const std::string& vm_name, bool license_accepted,
+                          FreshInstallSettings settings, CsrOptions csr,
+                          int ssh_port, std::string& err);
+    const std::string& vm_name() const { return vm_; }
     // Storage-location switch before setup starts: re-point the
     // provisioner at the newly selected runtime root (existing data in
     // the old root is kept untouched).

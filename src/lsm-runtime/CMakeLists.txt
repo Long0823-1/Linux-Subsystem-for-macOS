@@ -90,6 +90,7 @@ add_library(lsm-appman STATIC
     src/tcc_grant_linux.cpp
     src/disk_import.cpp
     src/vm_import_linux.cpp
+    src/vm_install.cpp
     src/guest_session_policy_linux.cpp
     src/guest_app_sync_linux.cpp
     src/webdav_server_linux.cpp

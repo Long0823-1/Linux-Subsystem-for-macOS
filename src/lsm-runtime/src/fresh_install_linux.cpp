@@ -246,6 +246,17 @@ std::string fresh_install_settings_json(const FreshInstallSettings& s) {
 std::string fresh_install_state_path(const std::string& root) {
     return (fs::path(root) / "runtime" / "config" / "fresh-install.state").string();
 }
+std::string fresh_install_state_path(const std::string& root, const std::string& vm_name) {
+    // VM names are validated before install; keep the file name safe
+    // regardless so a stray name can never escape the config dir.
+    std::string safe;
+    for (char c : vm_name)
+        safe += (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')
+                    ? c : '_';
+    if (safe.empty()) return fresh_install_state_path(root);
+    return (fs::path(root) / "runtime" / "config" /
+            ("fresh-install-" + safe + ".state")).string();
+}
 std::string fresh_install_ssh_key_path(const std::string& root) {
     return (fs::path(root) / "runtime" / "config" / "guest" / "id_ed25519").string();
 }
@@ -253,8 +264,9 @@ std::string fresh_install_payload_dir(const std::string& root) {
     return (fs::path(root) / "cache" / "tmp" / "lsm-payload").string();
 }
 
-bool load_fresh_install_state(const std::string& root, FreshInstallState& state) {
-    std::ifstream f(fresh_install_state_path(root));
+namespace {
+bool load_state_file(const std::string& path, FreshInstallState& state) {
+    std::ifstream f(path);
     if (!f) return false;
     state = FreshInstallState{};
     std::string line;
@@ -276,9 +288,8 @@ bool load_fresh_install_state(const std::string& root, FreshInstallState& state)
     state.settings.password.clear();  // never persisted
     return !state.origin.empty();
 }
-
-bool save_fresh_install_state(const std::string& root, const FreshInstallState& state,
-                              std::string& error) {
+bool save_state_file(const std::string& path, const FreshInstallState& state,
+                     std::string& error) {
     // Non-secret fields only. Display name may contain '='; keep it last-line
     // safe by rejecting newlines at validation time.
     std::ostringstream o;
@@ -291,11 +302,30 @@ bool save_fresh_install_state(const std::string& root, const FreshInstallState& 
       << "\ntimezone=" << state.settings.timezone
       << "\nlast_error=" << state.last_error
       << "\nscreen_recording=" << state.screen_recording << "\n";
-    if (!write_file(fresh_install_state_path(root), o.str(), 0600)) {
+    if (!write_file(path, o.str(), 0600)) {
         error = "could not write fresh-install state";
         return false;
     }
     return true;
+}
+}  // namespace
+
+bool load_fresh_install_state(const std::string& root, FreshInstallState& state) {
+    return load_state_file(fresh_install_state_path(root), state);
+}
+bool load_fresh_install_state(const std::string& root, const std::string& vm_name,
+                              FreshInstallState& state) {
+    if (load_state_file(fresh_install_state_path(root, vm_name), state)) return true;
+    // Legacy single-VM installs only have the un-suffixed file.
+    return load_state_file(fresh_install_state_path(root), state);
+}
+bool save_fresh_install_state(const std::string& root, const FreshInstallState& state,
+                              std::string& error) {
+    return save_state_file(fresh_install_state_path(root), state, error);
+}
+bool save_fresh_install_state(const std::string& root, const std::string& vm_name,
+                              const FreshInstallState& state, std::string& error) {
+    return save_state_file(fresh_install_state_path(root, vm_name), state, error);
 }
 
 bool mark_imported_install(const std::string& root, std::string& error) {

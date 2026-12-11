@@ -8,6 +8,7 @@
 #include "lsm/shell_integration.hpp"
 #include "lsm/disk_import.hpp"
 #include "lsm/vm_import.hpp"
+#include "lsm/vm_install.hpp"
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
@@ -193,6 +194,10 @@ void usage(){
   <<"  lsm disk import <image> [--name NAME] [--mode auto|system|data|wrap-gpt] [--dest DIR] [--no-agent-iso]\n"
   <<"                          After a system-disk import the guest-agent ISO is built (if stale) and mounted automatically\n"
   <<"  lsm disk resize <image> <size-gib> [--allow-shrink]\n"
+  <<"  lsm vm catalog          List installable macOS versions (Tahoe, Golden Gate, legacy) with support levels\n"
+  <<"  lsm vm install --os tahoe|goldengate [--name NAME] [--username NAME] [--display-name NAME]\n"
+  <<"                          [--language ja-JP] [--region JP] [--keyboard ID] [--timezone Asia/Tokyo] [--accept-license]\n"
+  <<"                          Install an additional VM beside the existing ones (never overwrites)\n"
   <<"  lsm vm inspect <vm-folder-or-lsm-root>  List LSM VMs that can be imported\n"
   <<"  lsm vm import <vm-folder-or-lsm-root> [--source-vm NAME] [--name NAME]\n"
   <<"                          [--cpus N] [--memory-mib N] [--display-mode window|desktop] [--no-agent-iso]\n"
@@ -652,6 +657,78 @@ int main(int argc,char** argv){
    std::string sub=argc>=3?argv[2]:"";
 
 
+
+   if(sub=="catalog"){
+     for(auto&os:vm_os_catalog()){
+       std::cout<<os.id<<"\t"<<os.label<<" "<<os.version<<"\t"
+                <<vm_os_support_id(os.support)
+                <<"\tSMBIOS "<<os.smbios<<"\t"<<os.route;
+       if(os.note&&*os.note)std::cout<<"\t"<<os.note;
+       std::cout<<"\n";
+     }
+     return 0;
+   }
+   if(sub=="install"){
+     std::string os_text,name;
+     FreshInstallSettings settings;bool accepted=false;
+     for(int i=3;i<argc;++i){
+       std::string a=argv[i];auto need=[&](std::string& dst)->bool{
+         if(i+1>=argc){std::cerr<<"Error: "<<a<<" requires a value\n";return false;}dst=argv[++i];return true;};
+       if(a=="--os"){if(!need(os_text))return 2;}
+       else if(a=="--name"){if(!need(name))return 2;}
+       else if(a=="--username"){if(!need(settings.username))return 2;}
+       else if(a=="--display-name"){if(!need(settings.display_name))return 2;}
+       else if(a=="--language"){if(!need(settings.language))return 2;}
+       else if(a=="--region"){if(!need(settings.region))return 2;}
+       else if(a=="--keyboard"){if(!need(settings.keyboard))return 2;}
+       else if(a=="--timezone"){if(!need(settings.timezone))return 2;}
+       else if(a=="--accept-license")accepted=true;
+       else if(a=="--password"){std::cerr<<"Error: --password is not accepted; the password is prompted on the terminal.\n";return 2;}
+       else{std::cerr<<"Error: unknown vm install argument: "<<a<<"\n";return 2;}
+     }
+     VmOsKind kind;
+     if(os_text.empty()||!parse_vm_os_kind(os_text,kind)){
+       std::cerr<<"Error: --os must be a catalog id (see: lsm vm catalog)\n";return 2;}
+     if(vm_os_info(kind).support==VmOsSupport::Planned){
+       std::cerr<<"Error: "<<vm_os_info(kind).label<<" cannot be installed by LSM yet. "
+                <<vm_os_info(kind).note<<" Official route: "<<vm_os_info(kind).route<<"\n";
+       return 1;}
+     if(!accepted){
+       std::cout<<"By continuing you agree to Apple's macOS Software License Agreement (https://www.apple.com/legal/sla/).\nType yes to accept: ";
+       std::string answer;std::getline(std::cin,answer);accepted=(answer=="yes");
+     }
+     if(!accepted){std::cerr<<"Error: Apple's license must be accepted before macOS can be installed.\n";return 1;}
+     if(kind==VmOsKind::Tahoe){
+       if(settings.display_name.empty())settings.display_name=settings.username;
+       std::string pw,pw2;
+       if(!prompt_password("macOS account password: ",pw))return 1;
+       if(!prompt_password("Confirm password: ",pw2)){std::fill(pw.begin(),pw.end(),'\0');return 1;}
+       if(pw!=pw2){std::cerr<<"Error: passwords do not match.\n";
+         std::fill(pw.begin(),pw.end(),'\0');std::fill(pw2.begin(),pw2.end(),'\0');return 2;}
+       settings.password=pw;
+       std::fill(pw.begin(),pw.end(),'\0');std::fill(pw2.begin(),pw2.end(),'\0');
+       std::string err;
+       if(!validate_fresh_install_settings(settings,err)){
+         settings.wipe_password();std::cerr<<"Error: "<<err<<"\n";return 2;}
+     }
+     if(!ensure_daemon()){settings.wipe_password();std::cerr<<"lsmd could not be started\n";return 1;}
+     std::string body="{\"os\":\""+std::string(vm_os_kind_id(kind))
+       +"\",\"vm_name\":\""+json_esc(name)
+       +"\",\"license_accepted\":true,\"username\":\""+json_esc(settings.username)
+       +"\",\"display_name\":\""+json_esc(settings.display_name)
+       +"\",\"password\":\""+json_esc(settings.password)
+       +"\",\"language\":\""+json_esc(settings.language)
+       +"\",\"region\":\""+json_esc(settings.region)
+       +"\",\"keyboard\":\""+json_esc(settings.keyboard)
+       +"\",\"timezone\":\""+json_esc(settings.timezone)+"\"}";
+     settings.wipe_password();
+     std::string resp=http_request("POST","/api/vm/install",body);
+     std::fill(body.begin(),body.end(),'\0');body.clear();body.shrink_to_fit();
+     std::cout<<resp<<"\n";
+     if(resp.find("\"ok\":true")==std::string::npos)return 1;
+     std::cout<<"Install started in the background. Progress: lsm setup-progress --watch\n";
+     return 0;
+   }
    if(sub=="export"&&argc>=5){
      std::string name=argv[3],dest=argv[4];
      VmExportOptions opt;
@@ -936,7 +1013,7 @@ int main(int argc,char** argv){
                             "could not be mounted (rc="<<iso_rc<<"). Retry with: lsm agent-iso mount\n";
      return 0;
    }
-   std::cerr<<"usage: lsm vm inspect|import|export|delete|sip ...\n";return 2;
+   std::cerr<<"usage: lsm vm catalog|install|inspect|import|export|delete|sip ...\n";return 2;
  }
 
  if(cmd=="guest-session"){

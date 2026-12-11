@@ -7,6 +7,7 @@
 #include "lsm/disk_import.hpp"
 #include "lsm/vm_import.hpp"
 #include "lsm/fresh_install.hpp"
+#include "lsm/vm_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
 #include "lsm/setup_options.hpp"
@@ -1216,6 +1217,53 @@ int main(){
     CHECK(lsm::runtime::usb_host_driver_bound("1-8.1.3",sysfs.string()));}
    // Same vendor:product selected twice -> one rule.
    CHECK(rules.find("046d",rules.find("046d")+4)==std::string::npos);
+ }
+
+ // Additional-VM install catalog + checks.
+ {
+   using namespace lsm::runtime;
+   VmOsKind kind;
+   CHECK(parse_vm_os_kind("tahoe",kind)&&kind==VmOsKind::Tahoe);
+   CHECK(parse_vm_os_kind("Golden-Gate",kind)&&kind==VmOsKind::GoldenGate);
+   CHECK(parse_vm_os_kind("el-capitan",kind)&&kind==VmOsKind::ElCapitan);
+   CHECK(parse_vm_os_kind("mojave",kind)&&kind==VmOsKind::Mojave);
+   CHECK(parse_vm_os_kind("high_sierra",kind)&&kind==VmOsKind::HighSierra);
+   CHECK(!parse_vm_os_kind("windows",kind));
+   CHECK(vm_os_catalog().size()==12);
+   CHECK(vm_os_info(VmOsKind::Tahoe).support==VmOsSupport::Supported);
+   CHECK(vm_os_info(VmOsKind::GoldenGate).support==VmOsSupport::Experimental);
+   CHECK(vm_os_info(VmOsKind::ElCapitan).support==VmOsSupport::Planned);
+   CHECK(vm_os_info(VmOsKind::Mojave).support==VmOsSupport::Planned);
+   std::vector<std::string> existing={"Tahoe","GoldenGate","Tahoe-2"};
+   CHECK(unique_vm_name("Tahoe",existing)=="Tahoe-3");
+   CHECK(unique_vm_name("Mojave",existing)=="Mojave");
+   const uint64_t gib=1024ull*1024*1024;
+   auto ok=check_vm_install(VmOsKind::Tahoe,"",existing,500*gib);
+   CHECK(ok.ok&&ok.vm_name=="Tahoe-3");
+   auto dup=check_vm_install(VmOsKind::Tahoe,"Tahoe",existing,500*gib);
+   CHECK(!dup.ok&&dup.error.find("already exists")!=std::string::npos);
+   auto small=check_vm_install(VmOsKind::GoldenGate,"",existing,10*gib);
+   CHECK(!small.ok&&small.error.find("Not enough free space")!=std::string::npos);
+   auto planned=check_vm_install(VmOsKind::Mojave,"",existing,500*gib);
+   CHECK(!planned.ok&&planned.error.find("cannot be installed")!=std::string::npos);
+   auto bad=check_vm_install(VmOsKind::Tahoe,"../escape",existing,500*gib);
+   CHECK(!bad.ok);
+   // Golden Gate command template resolution.
+   setenv("LSM_GOLDENGATE_INSTALL_CMD","run --vm {vm} --root {root} --disk {disk}",1);
+   std::string cmd=goldengate_install_command("/r","/e","GoldenGate-2","/r/disk.qcow2");
+   CHECK(cmd.find("'GoldenGate-2'")!=std::string::npos);
+   CHECK(cmd.find("'/r/disk.qcow2'")!=std::string::npos);
+   unsetenv("LSM_GOLDENGATE_INSTALL_CMD");
+   CHECK(goldengate_install_command(root.string(),root.string(),"X","/d").empty());
+   // Per-VM fresh-install state does not clobber another VM's state.
+   FreshInstallState a;a.origin="fresh";a.phase="ready";a.settings.username="alice";
+   FreshInstallState b;b.origin="fresh";b.phase="installing";b.settings.username="bob";
+   std::string e;
+   CHECK(save_fresh_install_state(root.string(),"Tahoe",a,e));
+   CHECK(save_fresh_install_state(root.string(),"Tahoe-2",b,e));
+   FreshInstallState la,lb;
+   CHECK(load_fresh_install_state(root.string(),"Tahoe",la)&&la.phase=="ready");
+   CHECK(load_fresh_install_state(root.string(),"Tahoe-2",lb)&&lb.phase=="installing");
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

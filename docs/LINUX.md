@@ -389,6 +389,43 @@ app sync still work.
 > Dock visibility and powernap suppression after a subsequent reboot
 > are verified.
 
+
+## Installing additional VMs (Tahoe, Golden Gate, legacy macOS)
+
+After the first VM exists, more VMs can be installed beside it from
+LSM Manager (VM Settings -> Add VM) or the CLI. Existing VMs are
+never overwritten: a taken VM name is refused, a free name is
+suggested (`Tahoe`, `Tahoe-2`, ...), free space is checked before
+anything starts, and progress is the usual setup progress
+(`lsm setup-progress --watch`). Each VM keeps its own install state
+(`runtime/config/fresh-install-<vm>.state`) and SSH port.
+
+```sh
+lsm vm catalog                 # every known macOS + support level
+lsm vm install --os tahoe --username taro
+lsm vm install --os goldengate # experimental, see below
+```
+
+API: `GET /api/vm/install/catalog`, `POST /api/vm/install`
+(`{"os":"tahoe","vm_name":"Tahoe-2","license_accepted":true,...}`).
+
+Support levels are honest, not aspirational:
+
+| macOS | Level | Notes |
+|---|---|---|
+| Tahoe 26 | supported | Existing fresh-install route, reims-vgpu + guest agent verified |
+| Golden Gate 27 | experimental | Self-installer from the ARM-Support repo, launched via `LSM_GOLDENGATE_INSTALL_CMD` template (`{vm}` `{root}` `{disk}`) or `share/lsm/goldengate-install.sh` |
+| Sequoia 15 .. Big Sur 11 | planned | Apple routes exist (App Store / `softwareupdate --fetch-full-installer`); installer route, reims-vgpu and agent unverified in LSM |
+| Catalina 10.15 .. High Sierra 10.13 | planned | App Store route; no ScreenCaptureKit, so the current guest agent/rootless cannot run |
+| Sierra 10.12, El Capitan 10.11 | planned | Apple Support direct `.dmg` download; needs a verified OpenCore profile (MacPro5,1-class SMBIOS), software rendering only, legacy guest agent |
+
+Planned versions appear in the Manager catalog with their SMBIOS/CPU/
+GPU/guest-agent notes and the missing pieces, and are refused with
+that explanation instead of failing mid-install. Legacy guests have
+no reims-vgpu driver (basic framebuffer/software rendering) and no
+ScreenCaptureKit (macOS 12.3+), so rootless windows need a legacy
+agent build before those versions can be promoted.
+
 ## Imported disks: manual guest integration
 
 Only an imported existing disk image needs the manual pass, because its

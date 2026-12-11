@@ -89,6 +89,35 @@
     </header>
     <div class="settings-body">
       <section class="group">
+        <h3>Add a VM</h3>
+        <div class="group-card">
+          <div class="row"><div><div class="row-title">Install another macOS</div>
+            <div class="row-sub">Existing VMs are kept untouched. Planned versions are listed with what is missing; they cannot be installed yet.</div></div>
+            <button class="btn primary" id="vm-add-toggle">Add VM…</button></div>
+          <div id="vm-add-panel" hidden>
+            <div class="row"><div><div class="row-title">macOS version</div>
+              <div class="row-sub" id="vm-add-os-note">—</div></div>
+              <select id="vm-add-os" aria-label="macOS version"></select></div>
+            <div class="row"><div><div class="row-title">VM name</div>
+              <div class="row-sub" id="vm-add-name-note">A free name is suggested; existing names are refused.</div></div>
+              <input id="vm-add-name" autocomplete="off" /></div>
+            <div id="vm-add-account">
+              <div class="row"><div><div class="row-title">Account name</div>
+                <div class="row-sub">For the new macOS account (Tahoe fresh install).</div></div>
+                <input id="vm-add-username" autocomplete="off" /></div>
+              <div class="row"><div><div class="row-title">Display name</div><div class="row-sub">Shown on the login screen.</div></div>
+                <input id="vm-add-display-name" autocomplete="off" /></div>
+              <div class="row"><div><div class="row-title">Password</div>
+                <div class="row-sub">Used for auto-login; never stored by LSM.</div></div>
+                <input id="vm-add-password" type="password" autocomplete="new-password" /></div>
+            </div>
+            <div class="row"><div><div class="row-title">Install</div>
+              <div class="row-sub" id="vm-add-progress">Progress appears here; installation runs in the background.</div></div>
+              <button class="btn primary" id="vm-add-install">Install VM</button></div>
+          </div>
+        </div>
+      </section>
+      <section class="group">
         <h3>Virtual machine</h3>
         <div class="group-card">
           <div class="row"><div><div class="row-title">VM</div><div class="row-sub" id="vm-state">—</div></div>

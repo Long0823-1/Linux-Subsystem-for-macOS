@@ -40,6 +40,14 @@ std::string fresh_install_state_path(const std::string& root);
 bool load_fresh_install_state(const std::string& root, FreshInstallState& state);
 bool save_fresh_install_state(const std::string& root, const FreshInstallState& state,
                               std::string& error);
+// Per-VM state (additional-VM installs must not clobber another VM's
+// install state). Loading a VM with no per-VM file falls back to the
+// legacy single-VM state file so existing installs keep working.
+std::string fresh_install_state_path(const std::string& root, const std::string& vm_name);
+bool load_fresh_install_state(const std::string& root, const std::string& vm_name,
+                              FreshInstallState& state);
+bool save_fresh_install_state(const std::string& root, const std::string& vm_name,
+                              const FreshInstallState& state, std::string& error);
 bool mark_imported_install(const std::string& root, std::string& error);
 
 std::string fresh_install_ssh_key_path(const std::string& root);
