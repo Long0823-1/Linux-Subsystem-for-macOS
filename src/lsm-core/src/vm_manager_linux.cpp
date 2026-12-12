@@ -57,10 +57,17 @@ std::vector<std::string> VmManager::build_qemu_argv(const VmConfig& cfg) const {
  if(cfg.headless||cfg.display_backend=="none"){add("-display");add("none");}
  else if(cfg.display_backend=="vnc"){add("-display");add("vnc=127.0.0.1:15");}
  else {add("-display");add(cfg.display_backend);}
- add("-device");add("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7");
- add("-device");add("usb-kbd,bus=xhci.0");add("-device");add("usb-tablet,bus=xhci.0");
+ if(cfg.usb_controller=="ehci"){
+   // ich9-usb-ehci1 is the QEMU device name for the ICH9 EHCI
+   // function (catalog profile text says ich9-usb-ehci).
+   add("-device");add("ich9-usb-ehci1,id=ehci,addr=0x5");
+   add("-device");add("usb-kbd,bus=ehci.0");add("-device");add("usb-tablet,bus=ehci.0");
+ } else {
+   add("-device");add("qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7");
+   add("-device");add("usb-kbd,bus=xhci.0");add("-device");add("usb-tablet,bus=xhci.0");
+ }
  add("-netdev");add("user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:"+std::to_string(cfg.agent_port)+"-:4445"+",hostfwd=tcp:127.0.0.1:"+std::to_string(cfg.ssh_forward_port)+"-:22");
- add("-device");add("virtio-net-pci,netdev=net0,addr=0x3");
+ add("-device");add(cfg.nic_model+",netdev=net0,addr=0x3");
  if(cfg.audio_backend!="none"&&!cfg.audio_backend.empty()){
    add("-audiodev");add(cfg.audio_backend+",id=snd0");add("-device");add("virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7,streams=1");
  }

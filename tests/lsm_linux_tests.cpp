@@ -160,6 +160,17 @@ int main(){
  CHECK(joined.find("reims-graphics-pci")!=std::string::npos);
  CHECK(joined.find("hostfwd=tcp:127.0.0.1:2222-:22")!=std::string::npos);
  CHECK(vm.build_qemu_command(cfg).find("qemu-system-x86_64")!=std::string::npos);
+ // Legacy hardware profile argv: e1000 + EHCI + std VGA, no virtio/reims.
+ {lsm::core::VmConfig legacy=cfg;legacy.nic_model="e1000-82545em";
+  legacy.usb_controller="ehci";legacy.enable_reims_vgpu=false;
+  std::string lj;for(auto&a:vm.build_qemu_argv(legacy))lj+=a+" ";
+  CHECK(lj.find("e1000-82545em,netdev=net0")!=std::string::npos);
+  CHECK(lj.find("ich9-usb-ehci1,id=ehci")!=std::string::npos);
+  CHECK(lj.find("usb-kbd,bus=ehci.0")!=std::string::npos);
+  CHECK(lj.find("VGA,vgamem_mb=64")!=std::string::npos);
+  CHECK(lj.find("virtio-net-pci")==std::string::npos);
+  CHECK(lj.find("reims-graphics-pci")==std::string::npos);
+  CHECK(lj.find("qemu-xhci")==std::string::npos);}
  // App registry with synthetic .app + Mach-O
  fs::path app=root/"Demo.app";fs::create_directories(app/"Contents"/"MacOS");fs::create_directories(app/"Contents"/"Resources");
  {std::ofstream f(app/"Contents"/"Info.plist");f<<"<plist><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string>"
@@ -1354,6 +1365,27 @@ int main(){
    // Legacy device deltas: e1000 + std VGA, never virtio-net/reims.
    CHECK(std::string(vm_legacy_profile(VmOsKind::Mojave)->nic_device)=="e1000-82545em");
    CHECK(std::string(vm_legacy_profile(VmOsKind::ElCapitan)->gpu_device).find("VGA")!=std::string::npos);
+   // Verified profiles (isolated VMs 2026-12-12/13) supersede the
+   // earlier MacPro7,1/iMac18,3/MacPro5,1 design guesses.
+   CHECK(std::string(vm_os_info(VmOsKind::BigSur).smbios)=="iMac20,1");
+   CHECK(std::string(vm_os_info(VmOsKind::Ventura).smbios)=="iMac20,1");
+   CHECK(std::string(vm_os_info(VmOsKind::Catalina).smbios)=="iMac19,1");
+   CHECK(std::string(vm_os_info(VmOsKind::Mojave).smbios)=="iMac19,1");
+   CHECK(std::string(vm_os_info(VmOsKind::ElCapitan).smbios)=="iMac15,1");
+   CHECK(std::string(vm_legacy_profile(VmOsKind::ElCapitan)->qemu_cpu).find("Skylake")!=std::string::npos);
+   CHECK(std::string(vm_legacy_profile(VmOsKind::Mojave)->usb_device).find("ehci")!=std::string::npos);
+   CHECK(std::string(vm_legacy_profile(VmOsKind::Catalina)->usb_device).find("ehci")!=std::string::npos);
+   CHECK(std::string(vm_legacy_profile(VmOsKind::BigSur)->nic_device)=="virtio-net-pci");
+   // Frame-proven releases list only remaining blockers (LSM-side
+   // install/registration), not the demonstrated install gates.
+   for(auto k:{VmOsKind::BigSur,VmOsKind::Mojave,VmOsKind::ElCapitan}){
+     auto b=legacy_promotion_blockers(k);
+     CHECK(b.size()==3);
+     bool lsm_side=false;for(auto&x:b)if(x.find("LSM")!=std::string::npos)lsm_side=true;
+     CHECK(lsm_side);
+   }
+   CHECK(legacy_promotion_blockers(VmOsKind::Ventura).size()==3);
+   CHECK(legacy_promotion_blockers(VmOsKind::Sierra).size()==6);
    auto bad=check_vm_install(VmOsKind::Tahoe,"../escape",existing,500*gib);
    CHECK(!bad.ok);
    // Golden Gate command template resolution.

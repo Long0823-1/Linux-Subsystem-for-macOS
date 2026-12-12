@@ -296,6 +296,38 @@ struct Daemon{
     cfg.qemu_binary=root+"/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
     cfg.reims_rom_path=root+"/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
     cfg.shared_dir=root+"/fs";cfg.log_dir=root+"/logs";}
+   // Legacy VM profile: vm.toml `os = "<catalog id>"` selects the
+   // verified legacy hardware (docs/LEGACY_MACOS.md): e1000 NIC
+   // before Big Sur (no virtio-net driver), EHCI where xHCI input
+   // is dead, std VGA instead of reims-vgpu (no legacy driver).
+   // Without this a registered legacy VM boots with a dead NIC.
+   // Env overrides below still win.
+   {
+     std::string toml=read_file(fs::path(root)/"runtime"/"reims-ctl"/"vms"/cfg.name/"vm.toml");
+     std::string os_id;
+     std::istringstream is(toml);std::string line;
+     while(std::getline(is,line)){
+       auto eq=line.find('=');if(eq==std::string::npos)continue;
+       std::string k=line.substr(0,eq);
+       while(!k.empty()&&(k.back()==' '||k.back()=='\t'))k.pop_back();
+       if(k!="os")continue;
+       std::string v=line.substr(eq+1);
+       size_t b=v.find_first_not_of(" \t\"");size_t e=v.find_last_not_of(" \t\"\r");
+       if(b!=std::string::npos)os_id=v.substr(b,e-b+1);
+       break;
+     }
+     lsm::runtime::VmOsKind os_kind;
+     if(!os_id.empty()&&lsm::runtime::parse_vm_os_kind(os_id,os_kind)){
+       if(const auto* profile=lsm::runtime::vm_legacy_profile(os_kind)){
+         cfg.nic_model=profile->nic_device;
+         cfg.usb_controller=
+             std::string(profile->usb_device).find("ehci")!=std::string::npos
+                 ?"ehci":"xhci";
+         cfg.enable_reims_vgpu=false;
+         cfg.audio_backend="none";
+       }
+     }
+   }
    auto env=[&](const char* k,std::string& dst){const char*v=std::getenv(k);if(v&&*v)dst=v;};
    env("LSM_QEMU_BINARY",cfg.qemu_binary);env("LSM_SYSTEM_DISK",cfg.system_disk);env("LSM_OPENCORE_DISK",cfg.opencore_disk);
    env("LSM_OVMF_CODE",cfg.ovmf_code_path);env("LSM_OVMF_VARS",cfg.ovmf_vars_path);env("LSM_QMP_SOCKET",cfg.qmp_socket);
@@ -1867,6 +1899,15 @@ struct Daemon{
        fresh.wipe_password();return false;}
      return provisioner.begin_additional(check.vm_name,accepted,std::move(fresh),
                                          csr,allocate_ssh_port(),error);
+   }
+   if(kind!=lsm::runtime::VmOsKind::GoldenGate){
+     // No automated install route for legacy releases yet. Guard
+     // explicitly: falling through would run the Golden Gate
+     // self-installer for e.g. a promoted Mojave catalog entry.
+     error=std::string(lsm::runtime::vm_os_info(kind).label)+
+         " cannot be installed by LSM yet (no automated install "
+         "route). See /api/vm/install/catalog.";
+     return false;
    }
    // Golden Gate (experimental): same user-chosen account/locale as a
    // Tahoe fresh install. The password goes only into the 0700 offline

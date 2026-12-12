@@ -55,6 +55,11 @@ struct VmConfig {
     uint32_t display_height = 1080;
     bool headless = true;
     bool enable_reims_vgpu = true;
+    // Legacy guests (vm.toml os profile, docs/LEGACY_MACOS.md):
+    // pre-Big Sur has no virtio-net driver (e1000-82545em instead)
+    // and Catalina/Mojave/El Capitan need EHCI (xHCI input dead).
+    std::string nic_model = "virtio-net-pci";
+    std::string usb_controller = "xhci";  // xhci | ehci
     bool enable_whpx = true;
 
     uint16_t qmp_port = 4444;

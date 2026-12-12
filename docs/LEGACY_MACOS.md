@@ -1,13 +1,14 @@
 # Legacy macOS (Lion .. Sequoia): design to leave "planned"
 
-Status 2026-12-11: profiles are defined in code
+Status 2026-12-13: profiles are defined in code
 (`vm_legacy_profile()` in `src/lsm-runtime/src/vm_install.cpp`) and
 shown by `lsm vm catalog` / `GET /api/vm/install/catalog`. **No legacy
-release is installable yet** — every one stays `planned` until the
-promotion gates at the bottom are demonstrated on an isolated VM.
-Priority order: El Capitan 10.11 and Mojave 10.14 first (direct Apple
-download / last 32-bit-capable release), then the rest. The catalog
-also lists Lion 10.7 .. Yosemite 10.10 (planned, same gates).
+release is installable by LSM yet** — every one stays `planned`.
+Install + guest-agent frame are demonstrated for Big Sur, Mojave and
+El Capitan (below), but there is no LSM automated install route and
+no registered-VM rootless/apps-sync run through lsmd yet, so the
+promotion gates are not all met. The catalog also lists
+Lion 10.7 .. Yosemite 10.10 (planned, paused by user instruction).
 
 ## 1. Apple-official installer routes (verified 2026-12-11)
 
@@ -107,13 +108,14 @@ nothing in the legacy design needs a kext beyond the above.
 
 | OS | SMBIOS | QEMU CPU | FS | OpenCore extras | GPU | Agent |
 |---|---|---|---|---|---|---|
-| El Capitan 10.11 | MacPro5,1 | Penryn (+invtsc, sse4.2, aes) — matches the SMBIOS era, avoids topology-MSR panics; Skylake is the fallback to test | HFS+ only | HfsPlus/OpenHfsPlus driver mandatory; USB fallback `ich9-usb-ehci` if the 10.11 XHCI stack stalls | std VGA, software rendering | legacy (below) |
+| El Capitan 10.11 | **iMac15,1** (verified; MacPro5,1 was a design guess) | **Skylake-Client** (verified; Penryn guess superseded) | HFS+ only | HfsPlus/OpenHfsPlus driver mandatory; **EHCI** verified | std VGA, software rendering | legacy, frame verified |
 | Sierra 10.12 | MacPro5,1 | Skylake-Client-noTSX-IBRS (current string; SSE4.1+) | HFS+ only | HfsPlus/OpenHfsPlus mandatory | std VGA | legacy |
 | High Sierra 10.13 | iMac18,3 | Skylake-Client | APFS | OpenHfsPlus for the installer volume | std VGA | legacy |
-| Mojave 10.14 | iMac18,3 (avoids `-no_compat_check`) | Skylake-Client (AVX2 required, model provides it) | APFS | OpenHfsPlus | std VGA, **no Metal** — software rendering, some apps refuse; `vmware-svga` + VMware Tools driver is an experiment, not default | legacy |
-| Catalina 10.15 | MacPro7,1 | Skylake-Client (AVX2) | APFS | — | std VGA | legacy |
-| Big Sur 11 | MacPro7,1 | Skylake-Client | APFS sealed | — | std VGA; reims-vgpu unverified | legacy (no ScreenCaptureKit < 12.3) |
-| Monterey 12 .. Sequoia 15 | MacPro7,1 | Skylake-Client (Ventura+ AVX2) | APFS sealed | — | std VGA; reims-vgpu unverified | current agent plausible from 12.3, unverified |
+| Mojave 10.14 | **iMac19,1** (verified; iMac18,3 guess superseded) | Skylake-Client (AVX2 required, model provides it) | APFS | OpenHfsPlus; **EHCI** (xHCI input dead) | std VGA, **no Metal** — software rendering, some apps refuse; `vmware-svga` + VMware Tools driver is an experiment, not default | legacy, frame verified |
+| Catalina 10.15 | **iMac19,1** (verified) | Skylake-Client (AVX2) | APFS | **EHCI** (xHCI input dead) | std VGA | legacy, unverified (first ScreenCapture TCC generation) |
+| Big Sur 11 | **iMac20,1** (verified) | Skylake-Client | APFS sealed | — | std VGA; no reims-vgpu driver | legacy, frame verified after TCC grant |
+| Monterey 12 / Ventura 13 | **iMac20,1** (verified) | Skylake-Client (Ventura+ AVX2) | APFS sealed | — | std VGA; no reims-vgpu driver | legacy; Ventura descriptor/apps verified, frame=0 until TCC grant |
+| Sonoma 14 / Sequoia 15 | **iMac20,1** (verified) | Skylake-Client | APFS sealed | — | std VGA; no reims-vgpu driver | modern (minOS 14), linkage unverified |
 
 FakeCPUID (`Kernel > Emulate > Cpuid1Data/Mask`): not needed for the
 CPU models above. It becomes required only if a host-passthrough CPU
@@ -133,7 +135,7 @@ needed:
 | Flavor | Binary | minOS | Guests | Capture | Permissions |
 |---|---|---|---|---|---|
 | modern | `lsm-guest-agent` | 14.0 | Sonoma 14 .. Golden Gate 27 | ScreenCaptureKit streams | Screen Recording + Accessibility + PostEvent TCC preflight |
-| legacy | `lsm-guest-agent-legacy` (`-DLSM_LEGACY_AGENT=1`) | 10.11 | El Capitan 10.11 .. Ventura 13 | `CGWindowListCreateImage` polling (no ScreenCaptureKit/CoreMedia/CoreVideo link) | no ScreenCapture TCC before 10.15 (reported granted); event posting keyed on Accessibility trust |
+| legacy | `lsm-guest-agent-legacy` (`-DLSM_LEGACY_AGENT=1`) | 10.11 | El Capitan 10.11 .. Ventura 13 | `CGWindowListCreateImage` polling (no ScreenCaptureKit/CoreMedia/CoreVideo link) | no ScreenCapture TCC before 10.15 (reported granted); on 10.15..13 the `CGPreflight*` calls are resolved with `dlsym` at runtime (a fixed "granted" hid Ventura's denied grant, frames=0); event posting keyed on Accessibility trust |
 
 Compatibility deltas compiled into the legacy flavor: `NSTask`
 launchPath/launch (pre-10.13), `NSWorkspace launchApplicationAtURL`
@@ -156,7 +158,48 @@ drive end-to-end.
 Not covered: Lion..Yosemite (10.7-10.10) would need a third flavor
 (minOS 10.7, no libcompression) and are paused by user instruction.
 
-## 4. Promotion gates (planned -> experimental)
+### Rebuilding the prebuilt agents (sync rule)
+
+Source and prebuilt binaries commit together: never commit an
+`lsm_guest_agent.m` change without both rebuilt prebuilts, the
+version bump (`LSM_AGENT_VERSION`, `Info.plist`,
+`install-in-guest-linux.sh`, `version.hpp`) and the payload sync.
+Build on a macOS guest (Tahoe) with Command Line Tools:
+
+    cd src/lsm-guest-agent && make        # both flavors
+    otool -l lsm-guest-agent | grep -A2 LC_BUILD_VERSION   # minos 14.0
+    otool -l lsm-guest-agent-legacy | grep -A2 LC_BUILD_VERSION  # minos 10.11
+    cp lsm-guest-agent lsm-guest-agent-legacy prebuilt/
+
+Then on the Arch host, sync every consumer from the repo copies:
+`packaging/linux/build-user.sh` (share/lsm/guest-agent),
+`packaging/linux/agent-iso.sh build` (ISO + manifest; stale ISO
+rebuilds on mount), and the fresh-install / repair payloads, which
+copy from `share/lsm/guest-agent` or `src/lsm-guest-agent/prebuilt`
+at job time (`fresh_install_linux.cpp`, `provisioner_linux.cpp`).
+Verify with `scripts/lsm-agent-probe.py` against a legacy guest:
+stats must report the new `agent_version`, and on 10.15..13 a denied
+Screen Recording grant must read `screen_recording=denied`.
+
+## 4. LSM registration of a legacy VM (code ready, run unverified)
+
+A legacy VM folder (`runtime/reims-ctl/vms/<name>/` with `vm.toml`,
+`disk.qcow2`, `opencore.qcow2`, `OVMF_CODE.fd`, `OVMF_VARS.fd`)
+registers like any other VM; adding `os = "<catalog id>"` (e.g.
+`os = "mojave"`) to `vm.toml` makes lsmd apply the verified legacy
+hardware profile when building the QEMU command: e1000 NIC before
+Big Sur, EHCI where xHCI input is dead, std VGA instead of
+reims-vgpu, no audio. Without the `os` key the modern profile
+(virtio-net/xHCI/reims) applies and a pre-Big Sur guest has no
+network at all. Ports are the usual hostfwd pair (agent 4445, SSH
+22; host side from `LSM_AGENT_PORT`/`LSM_SSH_PORT`), and the guest
+bridge/rootless windows belong to the current VM
+(`bridge_vm_name`), so rootless and apps-sync follow the normal
+current-VM switch. Unverified: an actual registered legacy VM
+driven rootless/apps-sync through lsmd, and the QEMU EHCI device
+name (`ich9-usb-ehci1`) on the bundled QEMU build.
+
+## 5. Promotion gates (planned -> experimental)
 
 `legacy_promotion_blockers()` returns these; all must be shown on an
 isolated VM (existing VMs untouched, capacity checked first) before
@@ -235,6 +278,24 @@ progress newest-first; rows below record install results only.
 
 Installs above were isolated verification VMs on the Arch SSD with the
 QEMU window shown; verification targets were deleted after recording
-(except paused/failing remnants). Promotion gates 5 (guest agent) and
-full gate 6 remain unmet for every legacy release, so all stay
-`planned` in the catalog.
+(except paused/failing remnants).
+
+### Guest-agent linkage (2026-12-13, agent 0.3.32)
+
+Reinstalled isolated VMs, legacy flavor unless noted, probe =
+`scripts/lsm-agent-probe.py` (stats/descriptor/frame/launch):
+
+| macOS | Agent | Frame | Reboot | Remaining |
+|---|---|---|---|---|
+| Big Sur 11.7.11 | legacy | **OK** after Screen Recording TCC grant (frames=0 before) | OK, probe rc=0 again | LSM registration/rootless/apps-sync, input injection |
+| Mojave 10.14.4 | legacy | **OK** (no ScreenCapture TCC on 10.14) | OK | LSM registration/rootless/apps-sync, Accessibility input (denied) |
+| El Capitan 10.11.6 | legacy (minOS floor runs) | **OK** | OK | LSM registration/rootless/apps-sync, Accessibility input |
+| Ventura 13.7.8 | legacy | 0 — Screen Recording TCC denied; stats wrongly said granted (dlsym preflight fix pending prebuilt rebuild) | unverified | TCC grant then frame, reboot, LSM registration |
+| Catalina 10.15 | legacy | unverified (install interrupted by Arch outage) | unverified | agent linkage incl. first-generation TCC |
+| Monterey 12 | legacy | unverified (not started) | unverified | agent linkage |
+| Sonoma 14 / Sequoia 15 | modern | unverified | unverified | agent linkage |
+
+`legacy_promotion_blockers()` now lists only the remaining items
+per release. All legacy releases stay `planned`: promotion also
+needs the LSM automated install route and a registered-VM
+rootless/apps-sync run, neither demonstrated yet.

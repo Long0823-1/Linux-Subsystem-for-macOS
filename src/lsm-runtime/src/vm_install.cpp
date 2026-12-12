@@ -42,9 +42,10 @@ void replace_all(std::string& text, const std::string& from, const std::string& 
 //   Sierra/El Capitan/Yosemite are direct .dmg downloads from Apple
 //   Support (support.apple.com/en-us/102662). Tahoe/Golden Gate come
 //   via Software Update / Terminal / Recovery.
-// - SMBIOS: each macOS only boots models it supports; iMac20,1 is too
-//   new for Mojave and older, MacPro5,1/iMac18,3-class models fit the
-//   legacy releases, MacPro7,1/iMac20,1 fit Catalina..Tahoe.
+// - SMBIOS: verified profiles (isolated VMs 2026-12-12/13):
+//   iMac20,1 Big Sur..Sequoia, iMac19,1 Catalina/Mojave, iMac15,1
+//   El Capitan. Earlier MacPro7,1/iMac18,3/MacPro5,1 table values
+//   were design guesses and are superseded for those releases.
 // - CPU: QEMU Skylake-Client-class works 10.11..26 in OSX-KVM-style
 //   setups; Mojave+ needs AVX2, Sierra+ SSE4.1.
 // - GPU: reims-vgpu guest kexts/Metal plugin target modern macOS
@@ -81,69 +82,89 @@ const std::vector<VmOsInfo> kCatalog = {
      "OpenCorePkg macrecovery.py recovery image (online installer)",
      "Same gaps as Lion."},
     {VmOsKind::ElCapitan, "elcapitan", "OS X El Capitan", "10.11",
-     VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (Penryn-class also works)",
-     "No reims-vgpu driver; basic framebuffer / software rendering",
-     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
-     "macrecovery.py recovery image; Apple Support InstallMacOSX.dmg also available",
-     "Installer route exists, but LSM has no verified OpenCore profile, "
-     "offline provisioning or legacy guest agent for 10.11 yet."},
+     VmOsSupport::Planned, "iMac15,1", "Skylake-Client",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
+     "Legacy guest agent verified 2026-12-13: stats/descriptor/frame/"
+     "launch + reboot persistence on 10.11.6",
+     "Apple Support InstallMacOSX.dmg (verified); macrecovery.py also available",
+     "Install + agent frame verified on an isolated VM (iMac15,1/"
+     "Skylake/EHCI/e1000). Still planned: no LSM install route yet, "
+     "rootless/apps-sync via lsmd and Accessibility input unverified."},
     {VmOsKind::Sierra, "sierra", "macOS Sierra", "10.12",
      VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (SSE4.1 required)",
      "No reims-vgpu driver; basic framebuffer / software rendering",
      "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image; Apple Support InstallOS.dmg also available",
-     "Same gaps as El Capitan: OpenCore profile and legacy agent unverified."},
+     "Recovery GUI not reached 2026-12-12 (gIOScreenLockState 3); "
+     "official InstallOS.dmg acquired, install not completed."},
     {VmOsKind::HighSierra, "highsierra", "macOS High Sierra", "10.13",
      VmOsSupport::Planned, "iMac18,3", "Skylake-Client",
      "No reims-vgpu driver; basic framebuffer / software rendering",
      "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image (online installer)",
-     "QEMU/OpenCore installs are known to work, but LSM provisioning "
-     "and the guest agent are not verified for 10.13."},
+     "Recovery GUI reached 2026-12-12 but install incomplete "
+     "(recovery catalog timeout; createinstallmedia payload error 701)."},
     {VmOsKind::Mojave, "mojave", "macOS Mojave", "10.14",
-     VmOsSupport::Planned, "iMac18,3", "Skylake-Client (AVX2 required)",
-     "No reims-vgpu driver; Metal needs a supported GPU passthrough",
-     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
-     "macrecovery.py recovery image (online installer)",
-     "32-bit app support ends here, which is why Mojave is wanted; "
-     "LSM still needs a verified OpenCore profile and legacy agent."},
+     VmOsSupport::Planned, "iMac19,1", "Skylake-Client (AVX2 required)",
+     "No reims-vgpu driver; std VGA / software rendering, no Metal (verified)",
+     "Legacy guest agent verified 2026-12-13: stats/descriptor/frame/"
+     "launch + reboot persistence on 10.14.4",
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install + agent frame verified on an isolated VM (iMac19,1/"
+     "EHCI/e1000); 32-bit apps work here. Still planned: no LSM "
+     "install route yet, rootless/apps-sync via lsmd and "
+     "Accessibility input unverified."},
     {VmOsKind::Catalina, "catalina", "macOS Catalina", "10.15",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
-     "No reims-vgpu driver verified; software rendering expected",
-     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
-     "macrecovery.py recovery image (online installer)",
-     "Modern SMBIOS fits, but installer download, provisioning and "
-     "agent compatibility are unverified in LSM."},
+     VmOsSupport::Planned, "iMac19,1", "Skylake-Client (AVX2 required)",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
+     "Legacy guest agent unverified on 10.15 (first ScreenCapture TCC "
+     "generation; grant path untested)",
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install to desktop + SSH + cold-restart SSH verified "
+     "2026-12-12 (iMac19,1/EHCI/e1000). Agent linkage and LSM "
+     "registration still unverified."},
     {VmOsKind::BigSur, "bigsur", "macOS Big Sur", "11",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
-     "reims-vgpu unverified on 11; software rendering expected",
-     "Legacy guest agent (CG capture); linkage unverified",
-     "macrecovery.py recovery image; App Store / softwareupdate also available",
-     "Closest legacy candidate: needs installer-route and agent checks."},
+     VmOsSupport::Planned, "iMac20,1", "Skylake-Client",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
+     "Legacy guest agent verified 2026-12-13: frame after Screen "
+     "Recording TCC grant, reboot persistence on 11.7.11",
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install + agent frame verified on an isolated VM (iMac20,1/"
+     "virtio-net). Still planned: no LSM install route yet, "
+     "rootless/apps-sync via lsmd and input injection unverified."},
     {VmOsKind::Monterey, "monterey", "macOS Monterey", "12",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
-     "reims-vgpu unverified on 12",
-     "Legacy guest agent (CG capture); linkage unverified",
-     "macrecovery.py recovery image; App Store / softwareupdate also available",
-     "Needs installer-route, reims-vgpu and agent verification."},
+     VmOsSupport::Planned, "iMac20,1", "Skylake-Client",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
+     "Legacy guest agent unverified on 12 (install verified, agent "
+     "linkage pending)",
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install to desktop + SSH + reboot SSH verified 2026-12-12 "
+     "(iMac20,1/virtio-net). Agent linkage and LSM registration "
+     "still unverified."},
     {VmOsKind::Ventura, "ventura", "macOS Ventura", "13",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
-     "reims-vgpu unverified on 13",
-     "Legacy guest agent (CG capture); linkage unverified",
-     "macrecovery.py recovery image; App Store / softwareupdate also available",
-     "Needs installer-route, reims-vgpu and agent verification."},
+     VmOsSupport::Planned, "iMac20,1", "Skylake-Client (AVX2 required)",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
+     "Legacy guest agent partial 2026-12-13: stats/descriptor/apps "
+     "verified, frame=0 until Screen Recording TCC is granted",
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install + SSH verified 2026-12-12 (iMac20,1/virtio-net). "
+     "Frame after TCC grant, reboot persistence and LSM "
+     "registration still unverified."},
     {VmOsKind::Sonoma, "sonoma", "macOS Sonoma", "14",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
-     "reims-vgpu unverified on 14",
+     VmOsSupport::Planned, "iMac20,1", "Skylake-Client",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
      "Modern guest agent (minOS 14, ScreenCaptureKit); linkage unverified",
-     "macrecovery.py recovery image; App Store / softwareupdate also available",
-     "Needs installer-route, reims-vgpu and agent verification."},
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install to desktop + SSH + reboot SSH verified 2026-12-12 "
+     "(iMac20,1/virtio-net). Agent linkage and LSM registration "
+     "still unverified."},
     {VmOsKind::Sequoia, "sequoia", "macOS Sequoia", "15",
-     VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
-     "reims-vgpu unverified on 15",
+     VmOsSupport::Planned, "iMac20,1", "Skylake-Client",
+     "No reims-vgpu driver; std VGA / software rendering (verified)",
      "Modern guest agent (minOS 14, ScreenCaptureKit); linkage unverified",
-     "macrecovery.py recovery image; App Store / softwareupdate also available",
-     "Nearest to Tahoe; first candidate to promote after verification."},
+     "macrecovery.py recovery image (online installer, verified)",
+     "Install to desktop verified 2026-12-12 (iMac20,1/virtio-net); "
+     "SSH banner, agent linkage and LSM registration unverified."},
     {VmOsKind::Tahoe, "tahoe", "macOS Tahoe", "26",
      VmOsSupport::Supported, "iMac20,1", "Skylake-Client",
      "reims-vgpu verified (Metal 3)",
@@ -217,13 +238,13 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "061-41424-20191024-218af9ec-cf50-4516-9011-228c78eda3d2/"
      "InstallMacOSX.dmg",
      "InstallMacOSX.dmg",
-     // Penryn matches the MacPro5,1 era and avoids topology-MSR
-     // panics; 10.11 needs no AVX. Skylake is the fallback to test.
-     "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
-     "+ssse3,+sse4.2,+popcnt,+aes,+xsave,check",
-     "none with Penryn; required if the host CPU model is exposed",
+     // Verified 2026-12-13: iMac15,1 + Skylake-Client + EHCI +
+     // e1000 installs, boots and runs the legacy agent. The earlier
+     // MacPro5,1/Penryn design guess is superseded.
+     kSkylakeCpu,
+     "none (verified with Skylake-Client)",
      "e1000-82545em", "VGA,vgamem_mb=64",
-     "qemu-xhci (fallback: ich9-usb-ehci if 10.11 USB stack stalls)",
+     "ich9-usb-ehci (verified; xHCI input untested on 10.11)",
      "HFS+ only (no APFS before 10.13)",
      "HfsPlus/OpenHfsPlus + OpenRuntime drivers; SecureBootModel "
      "Disabled; Vault Optional; ScanPolicy 0; VirtualSMC+Lilu+"
@@ -254,18 +275,19 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      kSkylakeCpu, "none (AVX2 comes from the Skylake model)",
      "e1000-82545em", "VGA,vgamem_mb=64 (no Metal: software "
      "rendering; vmware-svga is an experiment, not the default)",
-     "qemu-xhci",
+     "ich9-usb-ehci (verified; xHCI input dead on 10.14)",
      "APFS",
      "OpenHfsPlus + OpenRuntime; SecureBootModel Disabled; Vault "
-     "Optional; VirtualSMC+Lilu+WhateverGreen; iMac18,3 avoids "
-     "-no_compat_check",
+     "Optional; VirtualSMC+Lilu+WhateverGreen; iMac19,1 verified "
+     "2026-12-13 (avoids -no_compat_check)",
      "-v keepsyms=1 debug=0x100 (install only)",
      kLegacyAgent},
     {VmOsKind::Catalina, LegacyInstallerRoute::AppStore, "", "",
      kSkylakeCpu, "none",
-     "e1000-82545em", "VGA,vgamem_mb=64", "qemu-xhci", "APFS",
+     "e1000-82545em", "VGA,vgamem_mb=64",
+     "ich9-usb-ehci (verified; xHCI input dead on 10.15)", "APFS",
      "OpenRuntime; SecureBootModel Disabled; Vault Optional; "
-     "VirtualSMC+Lilu+WhateverGreen",
+     "VirtualSMC+Lilu+WhateverGreen; iMac19,1 verified 2026-12-12",
      "-v keepsyms=1 debug=0x100 (install only)",
      kLegacyAgent},
     {VmOsKind::BigSur, LegacyInstallerRoute::AppStore, "", "",
@@ -537,6 +559,44 @@ std::vector<std::string> legacy_promotion_blockers(VmOsKind kind) {
     // Every gate must be demonstrated on an isolated VM (existing VMs
     // untouched) before the catalog level is raised. See
     // docs/LEGACY_MACOS.md for the checklist behind each line.
+    // Releases with demonstrated gates list only what remains
+    // (isolated-VM evidence 2026-12-12/13); the rest list all gates.
+    switch (kind) {
+        case VmOsKind::BigSur:
+        case VmOsKind::Mojave:
+        case VmOsKind::ElCapitan:
+            // Installer, OpenCore boot, install to desktop, network +
+            // SSH, legacy agent frame/launch and reboot persistence
+            // are demonstrated. Promotion still needs the LSM-side
+            // path: there is no automated install route, and a
+            // registered VM (vm.toml os profile) has not yet been
+            // driven rootless/apps-sync through lsmd.
+            return {
+                "LSM automated install route (manual Apple route verified)",
+                "LSM registration + rootless/apps-sync via lsmd (agent "
+                "frame verified standalone)",
+                "Accessibility grant + input injection via lsmd",
+            };
+        case VmOsKind::Ventura:
+            return {
+                "legacy agent frame after Screen Recording TCC grant "
+                "(descriptor/apps verified, frame=0 while denied)",
+                "reboot persistence of SSH + agent",
+                "LSM automated install route and registration/rootless "
+                "via lsmd",
+            };
+        case VmOsKind::Catalina:
+        case VmOsKind::Monterey:
+        case VmOsKind::Sonoma:
+        case VmOsKind::Sequoia:
+            return {
+                "guest agent linkage (stats/descriptor/frame/launch)",
+                "LSM automated install route and registration/rootless "
+                "via lsmd",
+            };
+        default:
+            break;
+    }
     std::vector<std::string> blockers;
     if (profile->installer_route == LegacyInstallerRoute::MacRecovery ||
         !macrecovery_command(kind).empty())
