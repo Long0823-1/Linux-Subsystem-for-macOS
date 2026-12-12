@@ -217,6 +217,8 @@ struct Daemon{
  std::map<std::string,std::chrono::steady_clock::time_point> usb_retry_after;
  std::mutex usb_mu;
  std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
+ std::mutex desktop_window_mu; // serializes KWin desktop-window scripts
+ std::atomic<int> desktop_window_script_seq{0};
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
    load_settings();build_cfg();load_usb_selection();
@@ -824,6 +826,7 @@ struct Daemon{
    // across VM restarts, so the old check sent the launch into the void
    // after a VM stop (measured 2026-12-08: sent, no window, agent
    // connected later with nothing opened).
+   if(settings.display_mode=="window")hide_desktop_window_soon();
    if(bridge.agent_ready()&&send_launch_app(info))return true;
 
    bool running=show_running(vm_show(cfg.name));
@@ -849,6 +852,7 @@ struct Daemon{
        return false;
      }
      compositor.clear_windows();
+     if(settings.display_mode=="window")hide_desktop_window_soon();
    }
    // Wait in the background for the logged-in guest agent, then launch.
    // The shortcut/Manager click must not need a second click after boot.
@@ -1015,6 +1019,7 @@ struct Daemon{
  }
  bool desktop_window_set_visible(bool visible,bool activate=false,
                                  const std::string& vm_name=""){
+   std::lock_guard<std::mutex> desktop_lk(desktop_window_mu);
    std::string name=vm_name.empty()?cfg.name:vm_name;
    long long pid=vm_qemu_pid(name);
    // KWin (Wayland) via a one-shot script; X11 tools as fallback.
@@ -1050,7 +1055,7 @@ struct Daemon{
      }
      std::string script_name="lsm-desktop-"+std::to_string(
        static_cast<long long>(::getpid()))+"-"+
-       std::to_string(static_cast<long long>(::time(nullptr)));
+       std::to_string(++desktop_window_script_seq);
      std::string out;
      if(run_argv({qdbus,"org.kde.KWin","/Scripting",
                   "org.kde.kwin.Scripting.loadScript",
@@ -1098,6 +1103,28 @@ struct Daemon{
    }
    return false;
  }
+ // Window mode: hide the runtime window as soon as it maps, not
+ // only after the guest agent connects. A launch used to leave
+ // the QEMU desktop in front for over a minute: launch/start did
+ // not hide it at all, and the periodic re-hide was gated on the
+ // guest bridge and ran only every 30 s (measured 2026-12-12,
+ // Tahoe started 19:25:32, first hide 19:26:44). Retry briefly
+ // because the pid file and the KWin window can appear after the
+ // start call returns; abort if the user switches to Desktop.
+ void hide_desktop_window_soon(const std::string& vm_name=""){
+   std::string name=vm_name.empty()?cfg.name:vm_name;
+   std::thread([this,name]{
+     for(int i=0;i<40&&!g_stop;++i){
+       bool window_mode=name==cfg.name
+         ? settings.display_mode=="window"
+         : vm_display_mode(name,false,false)=="window";
+       if(!window_mode)return;
+       desktop_window_set_visible(false,false,name);
+       std::this_thread::sleep_for(
+         std::chrono::milliseconds(i<10?250:1000));
+     }
+   }).detach();
+ }
  // Explicit macOS Desktop press: bring the window forward, and
  // again after the no-focus-steal window (3 s) in case the first
  // activation was handed back as an appearance steal.
@@ -1125,6 +1152,7 @@ struct Daemon{
      desktop_window_set_visible(true,activate);
    }else{
      desktop_window_set_visible(false);
+     hide_desktop_window_soon();
      ensure_compositor();
    }
    send_rootless_visible();
@@ -2448,7 +2476,14 @@ struct Daemon{
        }
      }
      if(action=="start"){
-       if(running)return ok_json(true,",\"action\":\"already_running\"");
+       if(running){
+         if(name==cfg.name&&settings.display_mode=="window")
+           hide_desktop_window_soon();
+         else if(name!=cfg.name&&
+                 vm_display_mode(name,false,false)=="window")
+           hide_desktop_window_soon(name);
+         return ok_json(true,",\"action\":\"already_running\"");
+       }
        rc=provisioner.reims("start "+name,&out);
      }else if(action=="desktop"){
        if(name==cfg.name){
@@ -2486,7 +2521,8 @@ struct Daemon{
        else {
          compositor.clear_windows();ensure_hostfwds(20);
          if(settings.display_mode=="window"){
-           desktop_window_set_visible(false);ensure_compositor();
+           desktop_window_set_visible(false);
+           hide_desktop_window_soon();ensure_compositor();
          }else{
            compositor.set_windows_visible(false);
            desktop_window_set_visible(true);
@@ -2495,6 +2531,9 @@ struct Daemon{
        }
      }else if(action=="desktop"){
        activate_desktop_explicit(name);
+     }else if((action=="start"||action=="restart")&&
+              vm_display_mode(name,false,false)=="window"){
+       hide_desktop_window_soon(name);
      }
      return ok_json(true,",\"action\":\""+esc(action)+"\"");
    }
@@ -2718,6 +2757,7 @@ struct Daemon{
      else compositor.set_windows_visible(false);
      {lsm::core::QmpUnixClient qmp(cfg.qmp_socket);std::string resp;
       if(qmp.execute("{\"execute\":\"cont\"}",resp,1500)){
+        if(settings.display_mode=="window")hide_desktop_window_soon();
         add_hostfwds();
         return ok_json(true,",\"action\":\"already_running\"");
       }}
@@ -2733,6 +2773,7 @@ struct Daemon{
        int rc=provisioner.reims(args,&out);
        if(rc==0){
          compositor.clear_windows();
+         if(settings.display_mode=="window")hide_desktop_window_soon();
          bool fwd=ensure_hostfwds(20);
          return ok_json(true,",\"display_mode\":\""+settings.display_mode
            +"\",\"agent_forward\":"+(fwd?"true":"false"));
@@ -2740,7 +2781,9 @@ struct Daemon{
        code=409;return err_json("Could not start "+cfg.name+": "+failure_detail(out,rc,"LSM runtime start"));
      }
      std::string err;
-     if(vm.start(cfg,err)){compositor.clear_windows();ensure_hostfwds(20);return ok_json(true);}
+     if(vm.start(cfg,err)){compositor.clear_windows();
+       if(settings.display_mode=="window")hide_desktop_window_soon();
+       ensure_hostfwds(20);return ok_json(true);}
      code=409;return err_json(err);
    }
    if(method=="POST"&&path=="/api/vm/sleep"){
@@ -3343,7 +3386,8 @@ struct Daemon{
      apply_cpu_pinning(); // pin new QEMU/reims threads as they appear
      // Periodic re-assert is hide-only: in Desktop mode it must
      // never unminimize or activate over the user's work.
-     if(tick%15==14&&bridge.is_connected()&&settings.display_mode=="window")
+     if(tick%2==0&&settings.display_mode=="window"&&
+        vm_qemu_pid(cfg.name)>0)
        desktop_window_set_visible(false);
      if(g_stop)break;
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();

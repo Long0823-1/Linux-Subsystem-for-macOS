@@ -298,8 +298,10 @@ The mode is saved in `runtime/config/linux-settings.txt`
 Switching while the VM runs is seamless and needs no VM restart:
 the VM always starts with its desktop window, Desktop mode shows
 that window and hides rootless windows (guest capture stops),
-Window mode minimizes the desktop window and re-shows rootless
-windows. Guest windows, focus, input and clipboard are preserved
+Window mode minimizes the desktop window (skip-taskbar/pager/
+switcher) as soon as it maps on VM start or app launch -- before
+the guest agent connects -- re-asserts the hide periodically, and
+re-shows rootless windows. Guest windows, focus, input and clipboard are preserved
 across the switch. Only a VM started headless by an older version
 (or fresh install) still needs one restart to gain the desktop
 window.
