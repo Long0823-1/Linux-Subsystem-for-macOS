@@ -82,13 +82,13 @@ def classify_account(text):
     # and a following "lsm-setup" line would otherwise supply a
     # bogus digit across the newline (verified 2026-12-12).
     upper = text.upper()
-    matches = list(re.finditer(r"ACCOUNT[ _]RC[ \t]*[:=@]?[ \t]*([0-9]+)",
+    matches = list(re.finditer(r"ACCOUNT[ _.]+RC[ \t]*[:=@]?[ \t]*([0-9]+)",
                                upper))
     if matches:
         return "success" if matches[-1].group(1) == "0" else "failure"
-    if re.search(r"ACCOUNT[ _]RC[ \t]*[:=@][ \t]*@?[ \t]*(\n|$)", upper):
+    if re.search(r"ACCOUNT[ _.]+RC[ \t]*[:=@][ \t]*@?[ \t]*(\n|$)", upper):
         return "success"
-    if re.search(r"ACCOUNT[ _]RC[ \t]*[:=@][ \t]*[^0-9\n]*[1-9]", upper):
+    if re.search(r"ACCOUNT[ _.]+RC[ \t]*[:=@][ \t]*[^0-9\n]*[1-9]", upper):
         return "failure"
     return None
 
