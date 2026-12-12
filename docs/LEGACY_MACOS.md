@@ -210,7 +210,7 @@ for all rows below.
 
 | macOS | DL | Recovery boot | Install | Failure / notes |
 |---|---|---|---|---|
-| Sequoia 15 | OK 844M | OK (GUI, Language/Utilities) | in progress 2026-12-12 | Winning profile: iMac20,1 SMBIOS, Skylake-Client, virtio-net, std VGA, isa-applesmc, Lilu/VirtualSMC/AICPM kexts disabled, `SetupVirtualMap=false`, `DisableIoMapper=false`. Earlier failures: MacPro7,1+VirtualSMC+isa-applesmc duplicate SMC (`vsmc: disabling itself due to multiple devices present`) stuck at PCI configuration; DummyPowerManagement stuck in X86PlatformPlugin P-states; Cascadelake CPU panic in IOPCIFamily; modern Booter quirks panic in AppleEFIRuntime. |
+| Sequoia 15 | OK 844M | OK (GUI, Language/Utilities) | FAIL so far | Winning Recovery profile: iMac20,1 SMBIOS, Skylake-Client, virtio-net, std VGA, isa-applesmc, Lilu/VirtualSMC/AICPM kexts disabled, `SetupVirtualMap=false`, `DisableIoMapper=false`. Online installer downloads/extracts but stalls at "Syncing extracted data to disk" (~30G written, IO stops, CPU spins); reproduced on AHCI/NVMe, qcow2/raw, 6/12 GiB RAM, `SetApfsTrimTimeout=0`, `cache.no-flush=on`. Earlier boot failures: MacPro7,1+VirtualSMC+isa-applesmc duplicate SMC stuck at PCI configuration; DummyPowerManagement stuck in X86PlatformPlugin P-states; Cascadelake CPU panic in IOPCIFamily; modern Booter quirks panic in AppleEFIRuntime. |
 | Sonoma 14 | OK 753M | FAIL (first sweep) | not run | Kernel stuck early (AHCI line) with MacBookPro9,2 SMBIOS; retry with the Sequoia profile pending. |
 | Ventura 13 | OK 674M | OK (GUI utilities) | not run | First sweep, MacBookPro9,2 profile. |
 | Monterey 12 | OK 624M | OK (GUI utilities) | not run | First sweep. |
@@ -218,9 +218,9 @@ for all rows below.
 | Catalina 10.15 | OK 476M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
 | Mojave 10.14 | OK 459M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
 | High Sierra 10.13 | OK 464M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
-| Sierra 10.12 | OK 460M | FAIL | not run | Kernel/launchd reached, no GUI within 420 s (MacBookPro9,2 and DmgLoading=Any variants). |
+| Sierra 10.12 | OK 460M | FAIL | not run | Kernel/launchd reached, no GUI within 420 s. |
 | El Capitan 10.11 | OK 456M | OK (GUI utilities) | not run | First sweep. |
-| Yosemite 10.10 | OK 484M | FAIL | not run | OpenCore picker shows `RECOVERY (dmg)` but does not boot it (APM DMG / DmgLoading). GPT repackaging of the extracted HFS BaseSystem pending. |
+| Yosemite 10.10 | OK 484M | FAIL | not run | OpenCore picker shows `RECOVERY (dmg)` but does not boot it (APM DMG / DmgLoading). GPT repackaging of extracted HFS BaseSystem pending. |
 | Mavericks 10.9 | OK 471M | FAIL | not run | Same picker/APM DMG failure as Yosemite. |
 | Mountain Lion 10.8 | OK 437M | FAIL | not run | Penryn: BdsDxe freeze before OpenCore. IvyBridge HFS extract: boot.efi kernelcache read error 0x2. GPT repackaging pending. |
 | Lion 10.7 | OK 442M | FAIL | not run | Same as Mountain Lion. |
