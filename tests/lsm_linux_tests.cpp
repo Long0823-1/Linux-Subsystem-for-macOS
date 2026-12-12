@@ -938,6 +938,43 @@ int main(){
    AppRegistry tahoe2(app_registry_path(aroot.string(),"Tahoe"));
    CHECK(tahoe2.load()); CHECK(tahoe2.list().size()==1);
    CHECK(tahoe2.list()[0].id=="com.example.TahoeOnly");
+
+   // Guest SSH settings are scoped per VM. An unscoped legacy
+   // guest-ssh.conf (deleted GoldenGate's, 2026-12-13) must never be
+   // inferred to belong to Tahoe via current VM / legacy owner.
+   auto sroot=root/"per-vm-guest-ssh";
+   auto scfg=sroot/"runtime/config";
+   fs::create_directories(scfg/"apps");
+   {std::ofstream(scfg/"apps/.legacy-owner")<<"Tahoe\n";}
+   {std::ofstream(scfg/"guest-ssh.conf")
+      <<"target=long0823@127.0.0.1\nkey=/keys/gg\nuser=long0823\n";}
+   GuestSshConfig ssh;
+   CHECK(!load_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+   CHECK(!load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
+   // A legacy file explicitly scoped to another VM is not Tahoe's.
+   {std::ofstream(scfg/"guest-ssh.conf")
+      <<"vm=GoldenGate\ntarget=long0823@127.0.0.1\nkey=/keys/gg\nuser=long0823\n";}
+   CHECK(!load_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+   CHECK(load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
+   CHECK(ssh.user=="long0823"&&ssh.key=="/keys/gg");
+   // Saving Tahoe's own settings quarantines the GoldenGate remnant
+   // and writes a scoped per-VM file.
+   CHECK(save_guest_ssh_config(sroot.string(),"Tahoe",
+                               "tahoeuser@127.0.0.1","/keys/tahoe","tahoeuser"));
+   CHECK(!fs::exists(scfg/"guest-ssh.conf"));
+   CHECK(fs::exists(scfg/"guest-ssh.conf.unscoped.bak"));
+   CHECK(load_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+   CHECK(ssh.vm=="Tahoe"&&ssh.user=="tahoeuser"&&ssh.key=="/keys/tahoe");
+   CHECK(!load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
+   // GoldenGate saves its own; deleting it leaves Tahoe untouched.
+   CHECK(save_guest_ssh_config(sroot.string(),"GoldenGate",
+                               "gguser@127.0.0.1","/keys/gg","gguser"));
+   CHECK(load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
+   CHECK(ssh.user=="gguser");
+   CHECK(remove_guest_ssh_config(sroot.string(),"GoldenGate"));
+   CHECK(!load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
+   CHECK(load_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+   CHECK(ssh.user=="tahoeuser");
  }
 
  // Fresh-install pre-input: free choice preserved, validation before install,

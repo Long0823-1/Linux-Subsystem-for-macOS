@@ -1029,25 +1029,12 @@ void Provisioner::run(){
  }
  set(ProvState::Finishing,98,"Finishing touches","Syncing macOS apps");
  {
-   // Persist the guest SSH target so Refresh apps works after fresh
-   // install without environment variables (same file offline repair
-   // writes for imported systems).
-   std::error_code ec;
-   fs::path dir=fs::path(root_)/"runtime"/"config";
-   fs::create_directories(dir,ec);
-   auto write_conf=[&](const fs::path& cfg){
-     std::ofstream out(cfg);
-     if(out){
-       out<<"target="<<fresh_settings_.username<<"@127.0.0.1\n";
-       out<<"key="<<fresh_install_ssh_key_path(root_)<<"\n";
-       out<<"user="<<fresh_settings_.username<<"\n";
-       out.close();
-       fs::permissions(cfg,fs::perms::owner_read|fs::perms::owner_write,ec);
-     }
-   };
-   write_conf(dir/("guest-ssh-"+vm_+".conf"));
-   if(!fs::exists(dir/"guest-ssh.conf",ec)||legacy_app_registry_owner(root_)==vm_)
-     write_conf(dir/"guest-ssh.conf");
+   // Persist this VM's guest SSH target so Refresh apps works after
+   // fresh install without environment variables. Scoped to vm_:
+   // never an unscoped legacy file another VM could inherit.
+   save_guest_ssh_config(root_,vm_,fresh_settings_.username+"@127.0.0.1",
+                         fresh_install_ssh_key_path(root_),
+                         fresh_settings_.username);
  }
  {
    AppRegistry registry(app_registry_path(root_,vm_));int synced=0;std::string sync_err;
@@ -1205,6 +1192,12 @@ bool Provisioner::finish_goldengate_first_boot(
  }
  report(99,"guest-sync","Syncing macOS apps");
  {
+   // Persist GoldenGate's own guest SSH settings. Without this the
+   // next Refresh apps fell back to whatever legacy guest-ssh.conf
+   // another (possibly deleted) VM had left behind.
+   save_guest_ssh_config(root_,vm_,fresh_settings_.username+"@127.0.0.1",
+                         fresh_install_ssh_key_path(root_),
+                         fresh_settings_.username);
    AppRegistry registry(app_registry_path(root_,vm_));int synced=0;std::string sync_err;
    if(sync_guest_apps(registry,ssh_port_,fresh_settings_.username+"@127.0.0.1",
                       fresh_install_ssh_key_path(root_),synced,sync_err))
@@ -1333,7 +1326,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   vm_=vm;ssh_port_=ssh_port;
   vm_dir_=(fs::path(root_)/"runtime"/"reims-ctl"/"vms"/vm_).string();
   // User fallback: when the caller passes no hint, reuse the user a
-  // previous repair/fresh install persisted in guest-ssh.conf. The
+  // previous repair/fresh install persisted for this VM. The
   // payload result file can fail to come back from Recovery (vvfat
   // mounts read-only there), and without a known user a completed
   // repair was reported as failed (Tahoe 2026-12-08: script finished
@@ -1341,26 +1334,25 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   // empty user).
   std::string effective_user_hint=user_hint;
   if(effective_user_hint.empty()){
-    fs::path cfg=fs::path(root_)/"runtime"/"config"/("guest-ssh-"+vm_+".conf");
-    if(!fs::exists(cfg)&&legacy_app_registry_owner(root_)==vm_)
-      cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
-    std::istringstream in(read_all(cfg));std::string line;
-    while(std::getline(in,line)){
-      if(!line.empty()&&line.back()=='\r')line.pop_back();
-      if(line.rfind("user=",0)==0){
-        std::string cand=line.substr(5);
-        if(!cand.empty()&&cand.size()<=64&&
-           cand.find_first_not_of(
-             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-             ==std::string::npos)
-          effective_user_hint=cand;
-        else
-          log("guest-ssh.conf user= ignored (unsupported characters)");
-        break;
+    // Only this VM's own scoped settings may hint the repair user;
+    // an unscoped legacy file can belong to a deleted VM.
+    GuestSshConfig cfg;
+    if(load_guest_ssh_config(root_,vm_,cfg)){
+      std::string cand=cfg.user;
+      if(cand.empty()){
+        auto at=cfg.target.find('@');
+        if(at!=std::string::npos)cand=cfg.target.substr(0,at);
       }
+      if(!cand.empty()&&cand.size()<=64&&
+         cand.find_first_not_of(
+           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+           ==std::string::npos)
+        effective_user_hint=cand;
+      else
+        log("guest-ssh user ignored (unsupported characters)");
     }
     if(!effective_user_hint.empty())
-      log("offline repair user from guest-ssh.conf: "+effective_user_hint);
+      log("offline repair user from guest-ssh-"+vm_+".conf: "+effective_user_hint);
   }
   if(!fs::exists(fs::path(vm_dir_)/"disk.qcow2")){
     finish_fail("VM "+vm_+" has no macOS disk to repair.");running_=false;return;
@@ -1559,7 +1551,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   std::string tcc_status=result_value("tcc");
   // The payload volume can mount read-only in Recovery, so the result
   // file is best-effort: a green verdict (script exit 0) plus a known
-  // user (result, hint, or guest-ssh.conf) is success even when the
+  // user (result, hint, or scoped guest-ssh config) is success even when the
   // payload result never came back; tcc/agent_updated are then
   // completed from ~/.local/share/lsm/repair-result.txt over SSH
   // below. A payload result that did come back with tcc!=granted
@@ -1574,20 +1566,9 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   }
   log("offline repair granted for user "+user+
       (agent_updated?" (agent updated in Recovery)":" (agent update continues over SSH)"));
-  // Persist SSH target/key so Refresh apps works without env vars.
-  {
-    fs::path dir=fs::path(root_)/"runtime"/"config";
-    fs::create_directories(dir,ec);
-    auto write_conf=[&](const fs::path& cfg){
-      std::ofstream f(cfg,std::ios::trunc);
-      f<<"target="<<user<<"@127.0.0.1\nkey="<<key.string()<<"\nuser="<<user<<"\n";
-      ::chmod(cfg.c_str(),0600);
-    };
-    write_conf(dir/("guest-ssh-"+vm_+".conf"));
-    std::error_code ec2;
-    if(!fs::exists(dir/"guest-ssh.conf",ec2)||legacy_app_registry_owner(root_)==vm_)
-      write_conf(dir/"guest-ssh.conf");
-  }
+  // Persist this VM's SSH target/key so Refresh apps works without
+  // env vars (and quarantines any unscoped legacy remnant).
+  save_guest_ssh_config(root_,vm_,user+"@127.0.0.1",key.string(),user);
   set(ProvState::FirstBoot,-1,"Starting macOS","Waiting for Remote Login and the guest agent");
   restore_picker();
   {

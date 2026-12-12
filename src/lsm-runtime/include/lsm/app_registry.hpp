@@ -45,6 +45,27 @@ std::string app_registry_path(const std::string& root, const std::string& vm_nam
 std::string legacy_app_registry_owner(const std::string& root);
 bool migrate_legacy_app_registry(const std::string& root, const std::string& owner_vm);
 
+// Per-VM guest SSH settings: <root>/runtime/config/guest-ssh-<vm>.conf,
+// always carrying vm=<vm>. The legacy unscoped guest-ssh.conf is only
+// honoured when its vm= field names the requested VM. It is never
+// assigned by "current VM" or by the legacy app-library owner: that
+// inference attributed a deleted GoldenGate's user/key to Tahoe
+// (2026-12-13) and Refresh apps tried to log in with the wrong VM's
+// settings. Saving a VM's settings quarantines an unscoped or
+// other-VM legacy file so old binaries cannot resurrect it either.
+struct GuestSshConfig {
+    std::string vm;
+    std::string target;
+    std::string key;
+    std::string user;
+};
+bool load_guest_ssh_config(const std::string& root, const std::string& vm_name,
+                           GuestSshConfig& out);
+bool save_guest_ssh_config(const std::string& root, const std::string& vm_name,
+                           const std::string& target, const std::string& key,
+                           const std::string& user);
+bool remove_guest_ssh_config(const std::string& root, const std::string& vm_name);
+
 class AppRegistry {
 public:
     explicit AppRegistry(std::string storage_file = lsm::core::resolve_lsm_root() + "/runtime/config/apps.json");

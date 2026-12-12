@@ -572,4 +572,117 @@ bool migrate_legacy_app_registry(const std::string& root, const std::string& own
     return static_cast<bool>(marker);
 }
 
+namespace {
+
+bool parse_guest_ssh_file(const std::filesystem::path& file, GuestSshConfig& out) {
+    std::ifstream f(file);
+    if (!f) return false;
+    out = GuestSshConfig{};
+    std::string line;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+            line.pop_back();
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "vm") out.vm = v;
+        else if (k == "target") out.target = v;
+        else if (k == "key") out.key = v;
+        else if (k == "user") out.user = v;
+    }
+    return !out.target.empty();
+}
+
+std::filesystem::path guest_ssh_dir(const std::string& root) {
+    return std::filesystem::path(root) / "runtime" / "config";
+}
+
+bool valid_guest_ssh_vm_name(const std::string& vm_name) {
+    return !vm_name.empty() && vm_name.find('/') == std::string::npos &&
+           vm_name.find('\\') == std::string::npos && vm_name != "." &&
+           vm_name != "..";
+}
+
+} // namespace
+
+bool load_guest_ssh_config(const std::string& root, const std::string& vm_name,
+                           GuestSshConfig& out) {
+    namespace fs = std::filesystem;
+    if (!valid_guest_ssh_vm_name(vm_name)) return false;
+    GuestSshConfig cfg;
+    // The per-VM filename scopes the file; a vm= field, when present,
+    // must still agree (guards against a copied/renamed remnant).
+    if (parse_guest_ssh_file(guest_ssh_dir(root) / ("guest-ssh-" + vm_name + ".conf"), cfg) &&
+        (cfg.vm.empty() || cfg.vm == vm_name)) {
+        cfg.vm = vm_name;
+        out = cfg;
+        return true;
+    }
+    // Legacy unscoped file: only an explicit vm= match is proof of
+    // ownership. No vm= (or another VM's name, e.g. a deleted
+    // GoldenGate) means the settings are not this VM's.
+    if (parse_guest_ssh_file(guest_ssh_dir(root) / "guest-ssh.conf", cfg) &&
+        cfg.vm == vm_name) {
+        out = cfg;
+        return true;
+    }
+    return false;
+}
+
+bool save_guest_ssh_config(const std::string& root, const std::string& vm_name,
+                           const std::string& target, const std::string& key,
+                           const std::string& user) {
+    namespace fs = std::filesystem;
+    if (!valid_guest_ssh_vm_name(vm_name) || target.empty()) return false;
+    fs::path dir = guest_ssh_dir(root);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+    fs::path file = dir / ("guest-ssh-" + vm_name + ".conf");
+    {
+        std::ofstream f(file, std::ios::trunc);
+        if (!f) return false;
+        f << "vm=" << vm_name << "\n"
+          << "target=" << target << "\n"
+          << "key=" << key << "\n"
+          << "user=" << user << "\n";
+        if (!f) return false;
+    }
+    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace, ec);
+    // Retire the legacy file: a scoped copy for this VM is redundant,
+    // and an unscoped/other-VM remnant must not be picked up by an
+    // older binary that still reads guest-ssh.conf unconditionally.
+    fs::path legacy = dir / "guest-ssh.conf";
+    if (fs::is_regular_file(legacy, ec)) {
+        GuestSshConfig old;
+        parse_guest_ssh_file(legacy, old);
+        if (old.vm == vm_name) {
+            fs::remove(legacy, ec);
+        } else {
+            fs::path quarantine = dir / "guest-ssh.conf.unscoped.bak";
+            for (int i = 1; fs::exists(quarantine, ec); ++i)
+                quarantine = dir / ("guest-ssh.conf.unscoped.bak." + std::to_string(i));
+            fs::rename(legacy, quarantine, ec);
+            if (!ec)
+                fs::permissions(quarantine,
+                                fs::perms::owner_read | fs::perms::owner_write,
+                                fs::perm_options::replace, ec);
+        }
+    }
+    return true;
+}
+
+bool remove_guest_ssh_config(const std::string& root, const std::string& vm_name) {
+    namespace fs = std::filesystem;
+    if (!valid_guest_ssh_vm_name(vm_name)) return false;
+    std::error_code ec;
+    bool removed = fs::remove(guest_ssh_dir(root) / ("guest-ssh-" + vm_name + ".conf"), ec);
+    fs::path legacy = guest_ssh_dir(root) / "guest-ssh.conf";
+    GuestSshConfig cfg;
+    if (parse_guest_ssh_file(legacy, cfg) && cfg.vm == vm_name)
+        removed = fs::remove(legacy, ec) || removed;
+    return removed;
+}
+
 } // namespace lsm::runtime

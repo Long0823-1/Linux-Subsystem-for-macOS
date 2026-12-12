@@ -1053,22 +1053,14 @@ struct Daemon{
    return name==cfg.name?cfg.ssh_forward_port:0;
  }
  bool guest_ssh_for(const std::string& name,std::string& target,std::string& key){
-   auto read_conf=[&](const fs::path& file){
-     std::istringstream is(read_file(file));std::string line;
-     while(std::getline(is,line)){
-       if(line.rfind("target=",0)==0)target=line.substr(7);
-       else if(line.rfind("key=",0)==0)key=line.substr(4);
-     }
-   };
-   read_conf(config_dir()/("guest-ssh-"+name+".conf"));
-   if(target.empty()&&lsm::runtime::legacy_app_registry_owner(root)==name)
-     read_conf(config_dir()/"guest-ssh.conf");
-   if(target.empty()){
-     build_cfg();
-     if(name==cfg.name&&lsm::runtime::legacy_app_registry_owner(root).empty())
-       read_conf(config_dir()/"guest-ssh.conf");
-   }
-   return !target.empty();
+   // Strictly this VM's settings. An unscoped legacy guest-ssh.conf
+   // is never inferred to belong to the selected/current VM: it was
+   // a deleted GoldenGate's, and Tahoe Refresh apps logged in with
+   // it (2026-12-13).
+   lsm::runtime::GuestSshConfig cfg;
+   if(!lsm::runtime::load_guest_ssh_config(root,name,cfg))return false;
+   target=cfg.target;key=cfg.key;
+   return true;
  }
  bool select_vm(const std::string& name,std::string& error){
    build_cfg();
@@ -1544,11 +1536,10 @@ struct Daemon{
        lsm::runtime::remove_app_shortcuts(app.name,app.id,name);
      fs::remove(lsm::runtime::app_registry_path(root,name),ec);
      fs::remove_all(config_dir()/"apps"/name,ec);
-     fs::remove(config_dir()/("guest-ssh-"+name+".conf"),ec);
+     lsm::runtime::remove_guest_ssh_config(root,name);
      if(lsm::runtime::legacy_app_registry_owner(root)==name){
        fs::remove(config_dir()/"apps.json",ec);
        fs::remove(config_dir()/"apps"/".legacy-owner",ec);
-       fs::remove(config_dir()/"guest-ssh.conf",ec);
      }
      if(bridge_vm_name==name)bridge_vm_name.clear();
    }

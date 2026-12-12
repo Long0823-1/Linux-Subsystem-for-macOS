@@ -259,17 +259,11 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port, int& synced,
   const char* key_env = (std::getenv("LSM_GUEST_SSH_KEY")?std::getenv("LSM_GUEST_SSH_KEY"):std::getenv("WSM_GUEST_SSH_KEY"));
   std::string target = target_env ? target_env : "";
   std::string key = key_env ? key_env : "";
-  if (target.empty()) {
-    // Offline repair / fresh install persist the guest SSH target+key so
-    // Refresh apps works without environment variables.
-    std::ifstream conf(fs::path(core::resolve_lsm_root()) /
-                       "runtime" / "config" / "guest-ssh.conf");
-    std::string line;
-    while (std::getline(conf, line)) {
-      if (line.rfind("target=", 0) == 0) target = line.substr(7);
-      else if (line.rfind("key=", 0) == 0 && key.empty()) key = line.substr(4);
-    }
-  }
+  // No legacy guest-ssh.conf fallback here: this overload has no VM
+  // name, so it cannot prove the unscoped file belongs to the VM
+  // being synced (a deleted GoldenGate's settings were used for
+  // Tahoe). Callers with a VM name load the scoped per-VM config and
+  // pass target/key explicitly.
   if (target.empty()) {
     synced = 0;
     error = "macOS app sync is not connected yet. Use Repair guest integration "

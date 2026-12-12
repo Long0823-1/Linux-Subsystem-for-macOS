@@ -400,16 +400,12 @@ int main(int argc,char** argv){
      }
    }
    std::string target,key;
-   auto read_conf=[&](const fs::path& file){
-     std::ifstream f(file);std::string line;
-     while(std::getline(f,line)){
-       if(line.rfind("target=",0)==0)target=line.substr(7);
-       else if(line.rfind("key=",0)==0)key=line.substr(4);
+   {
+     lsm::runtime::GuestSshConfig cfg;
+     if(lsm::runtime::load_guest_ssh_config(root,vm,cfg)){
+       target=cfg.target;key=cfg.key;
      }
-   };
-   read_conf(fs::path(root)/"runtime"/"config"/("guest-ssh-"+vm+".conf"));
-   if(target.empty()&&lsm::runtime::legacy_app_registry_owner(root)==vm)
-     read_conf(fs::path(root)/"runtime"/"config"/"guest-ssh.conf");
+   }
    bool ok=!target.empty()
      ?lsm::runtime::sync_guest_apps(reg,port,target,key,synced,err)
      :(err="App sync is not connected for "+vm+" yet.",false);
@@ -882,11 +878,10 @@ int main(int argc,char** argv){
        for(auto&app:reg.list())remove_app_shortcuts(app.name,app.id,name);
        fs::remove(lsm::runtime::app_registry_path(root,name),ec);
        fs::remove_all(fs::path(root)/"runtime"/"config"/"apps"/name,ec);
-       fs::remove(fs::path(root)/"runtime"/"config"/("guest-ssh-"+name+".conf"),ec);
+       lsm::runtime::remove_guest_ssh_config(root,name);
        if(lsm::runtime::legacy_app_registry_owner(root)==name){
          fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
          fs::remove(fs::path(root)/"runtime"/"config"/"apps"/".legacy-owner",ec);
-         fs::remove(fs::path(root)/"runtime"/"config"/"guest-ssh.conf",ec);
        }
      }
      // Keep current-VM references consistent when deleting offline.
