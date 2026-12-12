@@ -55,7 +55,12 @@ def classify_screen(text):
             failure = True
         elif rest.startswith(("=", "@", "0", "Z@")):
             ok = True
-    done = re.search(r"FIXUP[^A-Z0-9]*DONE", t) or re.search(
+    # FIXUP_DONE must be a standalone grep-output line. The typed
+    # grep command line also contains FIXUP_DONE (OCR: "FIXUP DONE"),
+    # and install.log gains RESULT rc=0 lines from early sub-steps,
+    # so matching FIXUP anywhere false-fires mid-assembly.
+    done = any(re.fullmatch(r"FIXUP[^A-Z0-9]*DONE", ln.strip())
+               for ln in t.splitlines()) or re.search(
         r"ASSEMBLY\s+FINISHED", t)
     if ok and done:
         return "success"

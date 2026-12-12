@@ -28,6 +28,12 @@ assert gg.classify_screen("RESULT RC@1\nFIXUP. DONE") == "failure"
 # The typed grep command alone must not read as success:
 assert gg.classify_screen(
     "grep -E 'RESULT|FIXUP_DONE' /Volumes/GGWORK/install.log") is None
+# Mid-assembly false fire (2026-12-12): early sub-step RESULT rc=0
+# in the log plus FIXUP_DONE only in the typed command echo.
+assert gg.classify_screen(
+    "[-bash-3.2# grep -E 'RESULT|FIXUP DONE' "
+    "/Volumes/GGWORK/install.log; tail -5 /Volumes/GGWORK/install.log\n"
+    "RESULT rc@\nSTEP tahoe-extensions") is None
 assert gg.classify_screen("still assembling") is None
 assert gg.classify_screen("") is None
 # afr-only tesseract (Arch default here) must not pick eng
