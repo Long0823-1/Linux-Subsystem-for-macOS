@@ -588,6 +588,11 @@ int main(){
    {std::ofstream(src_root/"runtime/reims-ctl/install.toml")<<"x";}
    fs::permissions(src_root/"cache/cargo/bin/reims-ctl",fs::perms::owner_all);
    fs::permissions(src_root/"runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64",fs::perms::owner_all);
+   // A fresh install has no GPU ROM on disk: reims-ctl embeds it and only
+   // writes it out when it first starts a VM, so it is not a required asset.
+   fs::remove(src_root/"runtime/reims-ctl/prebuilt/ReimsGraphics.rom");
+   CHECK(missing_reims_runtime_assets(src_root.string()).empty());
+   {std::ofstream(src_root/"runtime/reims-ctl/prebuilt/ReimsGraphics.rom")<<"rom";}
    uint64_t ext_size=fs::file_size(ext_disk);
    std::vector<VmImportCandidate> cands;
    CHECK(vm_import_inspect(src_root.string(),cands,e));
