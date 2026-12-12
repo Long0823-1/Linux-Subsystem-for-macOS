@@ -220,7 +220,7 @@ for all rows below.
 | High Sierra 10.13 | OK 464M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
 | Sierra 10.12 | OK 460M | FAIL | not run | Kernel/launchd reached, no GUI within 420 s. |
 | El Capitan 10.11 | OK 456M | OK (GUI utilities) | not run | First sweep. |
-| Yosemite 10.10 | OK 484M | FAIL | not run | OpenCore picker shows `RECOVERY (dmg)` but does not boot it (APM DMG / DmgLoading). GPT repackaging of extracted HFS BaseSystem pending. |
+| Yosemite 10.10 | OK 484M | FAIL | not run | Picker loops after LoadImage failure / reboot. Retested 2026-12-12: DmgLoading Any, SecureBootModel Disabled, OpenPartitionDxe, FixupAppleEfiImages on/off, GPT-repacked HFS BaseSystem, Skylake/Haswell/Penryn, iMac14,2, VGA/vmware-svga; direct boot.efi from OpenShell also black-screens and reboots. Verification paused by user; next step is OpenCore Debug logs / older bootloader / OVMF variant. |
 | Mavericks 10.9 | OK 471M | FAIL | not run | Same picker/APM DMG failure as Yosemite. |
 | Mountain Lion 10.8 | OK 437M | FAIL | not run | Penryn: BdsDxe freeze before OpenCore. IvyBridge HFS extract: boot.efi kernelcache read error 0x2. GPT repackaging pending. |
 | Lion 10.7 | OK 442M | FAIL | not run | Same as Mountain Lion. |
