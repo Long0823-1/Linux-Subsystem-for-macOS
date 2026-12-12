@@ -144,7 +144,7 @@ mkdir -p "$BACKUP" 2>/dev/null || BACKUP=""
 mkdir -p "$H/.local/share/lsm/guest-agent" "$H/Library/LaunchAgents" "$H/.ssh"
 for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m \
          com.lsm.guestagent.plist install-in-guest-linux.sh \
-         lsm-guest-agent Info.plist lsm.png VERSION.txt; do
+         lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png VERSION.txt; do
   [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f" 2>/dev/null || true
 done
 [ -f "$H/.local/share/lsm/guest-agent/lsm-session-policy.sh" ] && \
@@ -561,11 +561,18 @@ fi
 
 # If Recovery can sign, install the new bundle system-wide first so its
 # final identity is what the TCC rows below key on.
-if [ "$RESULT_CODESIGN" = true ] && [ -f "$P/lsm-guest-agent" ]; then
+AGENT_BIN="$P/lsm-guest-agent"
+SYS_VER=$(defaults read "${D% - Data}/System/Library/CoreServices/SystemVersion" ProductVersion 2>/dev/null || true)
+SYS_MAJOR=$(printf '%s' "$SYS_VER" | cut -d. -f1)
+case "$SYS_MAJOR" in ''|*[!0-9]*) SYS_MAJOR=14 ;; esac
+if [ "$SYS_MAJOR" -lt 14 ] && [ -f "$P/lsm-guest-agent-legacy" ]; then
+  AGENT_BIN="$P/lsm-guest-agent-legacy"
+fi
+if [ "$RESULT_CODESIGN" = true ] && [ -f "$AGENT_BIN" ]; then
   STAGE=$(mktemp -d /tmp/lsm-repair.XXXXXX)
   mkdir -p "$STAGE/lsm-guest-agent.app/Contents/MacOS" \
            "$STAGE/lsm-guest-agent.app/Contents/Resources"
-  cp "$P/lsm-guest-agent" "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
+  cp "$AGENT_BIN" "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
   chmod 755 "$STAGE/lsm-guest-agent.app/Contents/MacOS/lsm-guest-agent"
   [ -f "$P/Info.plist" ] && cp "$P/Info.plist" "$STAGE/lsm-guest-agent.app/Contents/Info.plist"
   [ -f "$P/lsm.png" ] && cp "$P/lsm.png" "$STAGE/lsm-guest-agent.app/Contents/Resources/lsm.png"

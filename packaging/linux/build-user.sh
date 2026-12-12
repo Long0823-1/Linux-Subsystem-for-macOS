@@ -75,10 +75,12 @@ else
   cp "$SRC_DIR/src/lsm-manager/lsm.png" "$PREFIX/share/lsm/guest-agent/" 2>/dev/null || true
   cp "$SRC_DIR/src/lsm-guest-agent/install-in-guest-linux.sh" "$PREFIX/share/lsm/guest-agent/"
   chmod +x "$PREFIX/share/lsm/guest-agent/install-in-guest-linux.sh"
-  if [ -f "$SRC_DIR/src/lsm-guest-agent/prebuilt/lsm-guest-agent" ]; then
-    cp "$SRC_DIR/src/lsm-guest-agent/prebuilt/lsm-guest-agent" "$PREFIX/share/lsm/guest-agent/lsm-guest-agent"
-    chmod +x "$PREFIX/share/lsm/guest-agent/lsm-guest-agent"
-  fi
+  for agent_bin in lsm-guest-agent lsm-guest-agent-legacy; do
+    if [ -f "$SRC_DIR/src/lsm-guest-agent/prebuilt/$agent_bin" ]; then
+      cp "$SRC_DIR/src/lsm-guest-agent/prebuilt/$agent_bin" "$PREFIX/share/lsm/guest-agent/$agent_bin"
+      chmod +x "$PREFIX/share/lsm/guest-agent/$agent_bin"
+    fi
+  done
 fi
 
 # A stale LsmManager that is byte-identical to the CLI is the old g++

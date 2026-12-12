@@ -10,6 +10,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 SHARE="$TMP/share"
 mkdir -p "$SHARE/guest-agent" "$SHARE/manager" "$TMP/bin" "$TMP/root"
 echo agent-v1 > "$SHARE/guest-agent/lsm-guest-agent"
+echo legacy-v1 > "$SHARE/guest-agent/lsm-guest-agent-legacy"
 echo plist > "$SHARE/guest-agent/com.lsm.guestagent.plist"
 echo policy > "$SHARE/guest-agent/lsm-session-policy.sh"
 echo installer > "$SHARE/guest-agent/install-in-guest-linux.sh"
@@ -37,6 +38,7 @@ if [ "${FAKE_ISO_FAIL:-0}" = 1 ]; then
 fi
 grep -q Accessibility "$stage/install.command" || { echo "install.command must mention Accessibility grant" >&2; exit 1; }
 [ -f "$stage/LSM Guest Agent/lsm_guest_agent.m" ] || { echo "agent source missing from ISO" >&2; exit 1; }
+[ -f "$stage/LSM Guest Agent/lsm-guest-agent-legacy" ] || { echo "legacy agent missing from ISO" >&2; exit 1; }
 cat "$stage/LSM Guest Agent/lsm-guest-agent" > "$out"
 EOF
 cp "$TMP/bin/bsdtar" "$TMP/bin/xorriso"
@@ -138,6 +140,12 @@ echo "$out" | grep -q "state: stale" || fail "agent source change must mark ISO 
 run mount >/dev/null
 out=$(run status)
 echo "$out" | grep -q "state: fresh" || fail "status after source rebuild: $out"
+
+# Legacy agent change also marks the ISO stale.
+echo legacy-v2 > "$SHARE/guest-agent/lsm-guest-agent-legacy"
+out=$(run status)
+echo "$out" | grep -q "state: stale" || fail "legacy agent change must mark ISO stale: $out"
+run mount >/dev/null
 
 # Failed build: previous ISO byte-identical, no temporaries.
 cp "$ISO" "$TMP/iso.before"

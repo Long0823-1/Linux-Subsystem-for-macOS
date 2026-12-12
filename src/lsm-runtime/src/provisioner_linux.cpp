@@ -1388,6 +1388,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   const Asset assets[]={
     {{"guest/lsm-offline-repair.sh","lsm-guest/provision/lsm-offline-repair.sh"},"lsm-offline-repair.sh",true},
     {{"guest-agent/lsm-guest-agent","lsm-guest-agent/prebuilt/lsm-guest-agent"},"lsm-guest-agent",false},
+    {{"guest-agent/lsm-guest-agent-legacy","lsm-guest-agent/prebuilt/lsm-guest-agent-legacy"},"lsm-guest-agent-legacy",false},
     {{"guest-agent/Info.plist","lsm-guest-agent/Info.plist"},"Info.plist",false},
     {{"guest-agent/com.lsm.guestagent.plist","lsm-guest-agent/com.lsm.guestagent.plist"},"com.lsm.guestagent.plist",false},
     {{"guest-agent/install-in-guest-linux.sh","lsm-guest-agent/install-in-guest-linux.sh"},"install-in-guest-linux.sh",false},

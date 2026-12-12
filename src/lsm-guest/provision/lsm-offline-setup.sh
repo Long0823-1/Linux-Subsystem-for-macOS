@@ -715,7 +715,7 @@ cat > "$H/Library/LaunchAgents/com.lsm.keepawake.plist" <<'EOF'
 </dict></plist>
 EOF
 mkdir -p "$H/.local/share/lsm/guest-agent"
-for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent Info.plist lsm.png; do
+for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png; do
     [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f"
 done
 [ -f "$P/lsm-session-policy.sh" ] && cp "$P/lsm-session-policy.sh" "$H/.local/share/lsm/lsm-session-policy.sh"
@@ -728,10 +728,16 @@ done
 # bundle, so that path is a symlink into the bundle, never a copy.
 # Signing is finalized at first login by install-in-guest-linux.sh (the
 # identity marker it writes is what the host checks before granting TCC).
-if [ -f "$P/lsm-guest-agent" ]; then
+AGENT_BIN="$P/lsm-guest-agent"
+VER_MAJOR=$(printf '%s' "$VER" | cut -d. -f1)
+case "$VER_MAJOR" in ''|*[!0-9]*) VER_MAJOR=14 ;; esac
+if [ "$VER_MAJOR" -lt 14 ] && [ -f "$P/lsm-guest-agent-legacy" ]; then
+    AGENT_BIN="$P/lsm-guest-agent-legacy"
+fi
+if [ -f "$AGENT_BIN" ]; then
     BUNDLE="$D/usr/local/lib/lsm/lsm-guest-agent.app"
     mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$D/usr/local/bin"
-    cp "$P/lsm-guest-agent" "$BUNDLE/Contents/MacOS/lsm-guest-agent"
+    cp "$AGENT_BIN" "$BUNDLE/Contents/MacOS/lsm-guest-agent"
     chmod 755 "$BUNDLE/Contents/MacOS/lsm-guest-agent"
     if [ -f "$P/Info.plist" ]; then
         cp "$P/Info.plist" "$BUNDLE/Contents/Info.plist"
@@ -807,7 +813,7 @@ cat > "$H/.local/share/lsm/guest-agent/first-login-agent.sh" <<'EOF'
 DIR="$HOME/.local/share/lsm/guest-agent"
 [ -f "$DIR/identity.txt" ] && exit 0
 if [ -f "$DIR/install-in-guest-linux.sh" ] && \
-   { [ -f "$DIR/lsm-guest-agent" ] || [ -x /Library/Developer/CommandLineTools/usr/bin/clang ]; }; then
+   { [ -f "$DIR/lsm-guest-agent" ] || [ -f "$DIR/lsm-guest-agent-legacy" ] || [ -x /Library/Developer/CommandLineTools/usr/bin/clang ]; }; then
     sh "$DIR/install-in-guest-linux.sh" >>"$DIR/first-login-agent.log" 2>&1 || true
 fi
 EOF

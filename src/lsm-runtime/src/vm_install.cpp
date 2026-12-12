@@ -50,97 +50,98 @@ void replace_all(std::string& text, const std::string& from, const std::string& 
 // - GPU: reims-vgpu guest kexts/Metal plugin target modern macOS
 //   (verified on Tahoe and Golden Gate). Legacy releases have no
 //   reims-vgpu driver: software rendering / basic framebuffer only.
-// - Guest agent: rootless capture uses ScreenCaptureKit (macOS
-//   12.3+). Older guests cannot run the current agent; apps-sync and
-//   rootless windows would need a legacy agent build.
+// - Guest agent: two flavors, same protocol. Modern (minOS 14) uses
+//   ScreenCaptureKit streams; legacy (minOS 10.11, one binary for
+//   10.11..13.x) captures via CGWindowListCreateImage polling. The
+//   installer picks by guest OS major version.
 const std::vector<VmOsInfo> kCatalog = {
     {VmOsKind::Lion, "lion", "OS X Lion", "10.7",
      VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "No guest agent yet (legacy flavor starts at 10.11)",
      "OpenCorePkg macrecovery.py recovery image (online installer)",
      "Recovery download route exists; OpenCore profile, provisioning "
      "and legacy guest agent unverified in LSM."},
     {VmOsKind::MountainLion, "mountainlion", "OS X Mountain Lion", "10.8",
      VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "No guest agent yet (legacy flavor starts at 10.11)",
      "OpenCorePkg macrecovery.py recovery image (online installer)",
      "Same gaps as Lion."},
     {VmOsKind::Mavericks, "mavericks", "OS X Mavericks", "10.9",
      VmOsSupport::Planned, "MacPro5,1", "Penryn-class",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "No guest agent yet (legacy flavor starts at 10.11)",
      "OpenCorePkg macrecovery.py recovery image (online installer)",
      "Same gaps as Lion."},
     {VmOsKind::Yosemite, "yosemite", "OS X Yosemite", "10.10",
      VmOsSupport::Planned, "MacPro5,1", "Penryn/Skylake-class",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "No guest agent yet (legacy flavor starts at 10.11)",
      "OpenCorePkg macrecovery.py recovery image (online installer)",
      "Same gaps as Lion."},
     {VmOsKind::ElCapitan, "elcapitan", "OS X El Capitan", "10.11",
      VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (Penryn-class also works)",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image; Apple Support InstallMacOSX.dmg also available",
      "Installer route exists, but LSM has no verified OpenCore profile, "
      "offline provisioning or legacy guest agent for 10.11 yet."},
     {VmOsKind::Sierra, "sierra", "macOS Sierra", "10.12",
      VmOsSupport::Planned, "MacPro5,1", "Skylake-Client (SSE4.1 required)",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image; Apple Support InstallOS.dmg also available",
      "Same gaps as El Capitan: OpenCore profile and legacy agent unverified."},
     {VmOsKind::HighSierra, "highsierra", "macOS High Sierra", "10.13",
      VmOsSupport::Planned, "iMac18,3", "Skylake-Client",
      "No reims-vgpu driver; basic framebuffer / software rendering",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image (online installer)",
      "QEMU/OpenCore installs are known to work, but LSM provisioning "
      "and the guest agent are not verified for 10.13."},
     {VmOsKind::Mojave, "mojave", "macOS Mojave", "10.14",
      VmOsSupport::Planned, "iMac18,3", "Skylake-Client (AVX2 required)",
      "No reims-vgpu driver; Metal needs a supported GPU passthrough",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image (online installer)",
      "32-bit app support ends here, which is why Mojave is wanted; "
      "LSM still needs a verified OpenCore profile and legacy agent."},
     {VmOsKind::Catalina, "catalina", "macOS Catalina", "10.15",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
      "No reims-vgpu driver verified; software rendering expected",
-     "No ScreenCaptureKit; current guest agent cannot run",
+     "Legacy guest agent (minOS 10.11, CG capture); linkage unverified",
      "macrecovery.py recovery image (online installer)",
      "Modern SMBIOS fits, but installer download, provisioning and "
      "agent compatibility are unverified in LSM."},
     {VmOsKind::BigSur, "bigsur", "macOS Big Sur", "11",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 11; software rendering expected",
-     "No ScreenCaptureKit (needs 12.3+); agent unverified",
+     "Legacy guest agent (CG capture); linkage unverified",
      "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Closest legacy candidate: needs installer-route and agent checks."},
     {VmOsKind::Monterey, "monterey", "macOS Monterey", "12",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 12",
-     "ScreenCaptureKit from 12.3; agent plausible, unverified",
+     "Legacy guest agent (CG capture); linkage unverified",
      "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Ventura, "ventura", "macOS Ventura", "13",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client (AVX2 required)",
      "reims-vgpu unverified on 13",
-     "ScreenCaptureKit available; agent plausible, unverified",
+     "Legacy guest agent (CG capture); linkage unverified",
      "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Sonoma, "sonoma", "macOS Sonoma", "14",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 14",
-     "ScreenCaptureKit available; agent plausible, unverified",
+     "Modern guest agent (minOS 14, ScreenCaptureKit); linkage unverified",
      "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Needs installer-route, reims-vgpu and agent verification."},
     {VmOsKind::Sequoia, "sequoia", "macOS Sequoia", "15",
      VmOsSupport::Planned, "MacPro7,1", "Skylake-Client",
      "reims-vgpu unverified on 15",
-     "ScreenCaptureKit available; agent plausible, unverified",
+     "Modern guest agent (minOS 14, ScreenCaptureKit); linkage unverified",
      "macrecovery.py recovery image; App Store / softwareupdate also available",
      "Nearest to Tahoe; first candidate to promote after verification."},
     {VmOsKind::Tahoe, "tahoe", "macOS Tahoe", "26",
@@ -175,9 +176,9 @@ const char* kSkylakeCpu =
     "vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,"
     "+xsaveopt,check";
 const char* kLegacyAgent =
-    "legacy agent: SSH (Remote Login) + Screen Sharing/VNC 5900, "
-    "capture via CGWindowListCreateImage/screencapture (no "
-    "ScreenCaptureKit), apps-sync via NSWorkspace";
+    "legacy guest agent (minOS 10.11 binary, same protocol): "
+    "CGWindowListCreateImage polling capture, AX input, "
+    "apps-sync via SSH/NSWorkspace";
 const std::vector<LegacyProfile> kLegacyProfiles = {
     {VmOsKind::Lion, LegacyInstallerRoute::MacRecovery, "", "",
      "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"
@@ -274,8 +275,7 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "OpenRuntime; SecureBootModel Disabled until reims-vgpu is "
      "verified; VirtualSMC+Lilu+WhateverGreen",
      "-v keepsyms=1 debug=0x100 (install only)",
-     "current agent unverified (no ScreenCaptureKit before 12.3); "
-     "legacy agent as fallback"},
+     kLegacyAgent},
     {VmOsKind::Monterey, LegacyInstallerRoute::AppStore, "", "",
      kSkylakeCpu, "none",
      "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
@@ -283,7 +283,7 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "OpenRuntime; SecureBootModel Disabled until verified; "
      "VirtualSMC+Lilu+WhateverGreen",
      "-v keepsyms=1 debug=0x100 (install only)",
-     "ScreenCaptureKit from 12.3: current agent plausible, unverified"},
+     kLegacyAgent},
     {VmOsKind::Ventura, LegacyInstallerRoute::AppStore, "", "",
      kSkylakeCpu, "none (AVX2 required, Skylake provides it)",
      "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
@@ -291,7 +291,7 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "OpenRuntime; SecureBootModel Disabled until verified; "
      "VirtualSMC+Lilu+WhateverGreen",
      "-v keepsyms=1 debug=0x100 (install only)",
-     "ScreenCaptureKit available: current agent plausible, unverified"},
+     kLegacyAgent},
     {VmOsKind::Sonoma, LegacyInstallerRoute::AppStore, "", "",
      kSkylakeCpu, "none",
      "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
@@ -299,7 +299,7 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "OpenRuntime; SecureBootModel Disabled until verified; "
      "VirtualSMC+Lilu+WhateverGreen",
      "-v keepsyms=1 debug=0x100 (install only)",
-     "ScreenCaptureKit available: current agent plausible, unverified"},
+     kLegacyAgent},
     {VmOsKind::Sequoia, LegacyInstallerRoute::AppStore, "", "",
      kSkylakeCpu, "none",
      "virtio-net-pci", "VGA,vgamem_mb=64 (reims-vgpu unverified)",
@@ -307,7 +307,7 @@ const std::vector<LegacyProfile> kLegacyProfiles = {
      "OpenRuntime; SecureBootModel Disabled until verified; "
      "VirtualSMC+Lilu+WhateverGreen",
      "-v keepsyms=1 debug=0x100 (install only)",
-     "ScreenCaptureKit available: current agent plausible, unverified"},
+     kLegacyAgent},
 };
 }  // namespace
 

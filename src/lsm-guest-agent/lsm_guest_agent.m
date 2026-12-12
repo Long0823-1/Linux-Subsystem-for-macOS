@@ -11,11 +11,19 @@
 #import <QuartzCore/QuartzCore.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
-#if __has_include(<ScreenCaptureKit/ScreenCaptureKit.h>)
+// Two flavors from this one source, same wire protocol:
+//  - modern (default): minOS 14, ScreenCaptureKit streams.
+//  - legacy (-DLSM_LEGACY_AGENT=1): minOS 10.11, no ScreenCaptureKit /
+//    CoreMedia / CoreVideo; per-window capture falls back to
+//    CGWindowListCreateImage polling. One legacy binary serves
+//    10.11..13.x; the installer picks it below macOS 14.
+#if !LSM_LEGACY_AGENT && __has_include(<ScreenCaptureKit/ScreenCaptureKit.h>)
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #define LSM_HAVE_SCK 1
+#else
+#define LSM_HAVE_SCK 0
 #endif
 
 #include <arpa/inet.h>
@@ -33,7 +41,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.31"
+#define LSM_AGENT_VERSION "0.3.32"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -91,13 +99,21 @@ static BOOL lsm_trigger(NSString *name) {
 // 60 s, so a fresh login that crash-loops again is healed again.
 static NSString *lsm_launchctl_output(NSArray<NSString *> *args) {
     NSTask *task = [[NSTask alloc] init];
+#if LSM_LEGACY_AGENT
+    task.launchPath = @"/bin/launchctl";
+#else
     task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+#endif
     task.arguments = args;
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
     task.standardError = [NSPipe pipe];
+#if LSM_LEGACY_AGENT
+    @try { [task launch]; } @catch (NSException *e) { return nil; }
+#else
     NSError *err = nil;
     if (![task launchAndReturnError:&err]) return nil;
+#endif
     NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
     [task waitUntilExit];
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -1853,7 +1869,6 @@ static void ensure_focus_stream(uint64_t wid, CGRect rect, float density) {
         }];
     }
 }
-#endif
 
 // Per-window streams are the primary capture path (measured on
 // Tahoe 2026-12-08: desktop-independent window stream delivered
@@ -2049,6 +2064,7 @@ static BOOL window_stream_live(uint64_t wid) {
     @synchronized (ws) { last = ws.lastCallbackAt; }
     return last && [last timeIntervalSinceNow] > -1.2;
 }
+#endif
 
 // Per-window SCStream probe (user question 2026-12-08: can sharing
 // be per-window instead of full-display crop?). Triggered once by
@@ -2237,7 +2253,11 @@ static void sync_visible_windows(int fd) {
               g_stat_frame_rows ?
                   (double)g_stat_dirty_rows / g_stat_frame_rows : 0);
 #else
-              0ULL, 0ULL);
+              0ULL, 0ULL, 0ULL, tickCount,
+              CACurrentMediaTime() - g_last_input_at,
+              g_stat_band_lz4, g_stat_band_rle, g_stat_band_zlib, g_stat_band_raw,
+              g_stat_frame_rows ?
+                  (double)g_stat_dirty_rows / g_stat_frame_rows : 0);
 #endif
         g_stat_since = syncStart; tickMsAccum = 0; tickCount = 0;
         g_stat_frames_sent = 0; g_stat_bytes_sent = 0;
@@ -3196,17 +3216,23 @@ static BOOL drain_input(int client, NSInteger *pasteboardCount) {
                 NSString *text = [[NSString alloc] initWithBytes:payload length:hdr.payload_size encoding:NSUTF8StringEncoding];
                 NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
                 NSString *appPath = lines.count > 1 ? lines.lastObject : text;
+                NSURL *url = nil;
                 if ([appPath hasPrefix:@"/"]) {
-                    NSURL *url = [NSURL fileURLWithPath:appPath];
+                    url = [NSURL fileURLWithPath:appPath];
+                } else if (lines.firstObject.length > 0) {
+                    url = [[NSWorkspace sharedWorkspace]
+                        URLForApplicationWithBundleIdentifier:lines.firstObject];
+                }
+                if (url) {
+#if LSM_LEGACY_AGENT
+                    [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
+                        options:NSWorkspaceLaunchDefault
+                        configuration:@{} error:nil];
+#else
                     [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
                                                           configuration:[NSWorkspaceOpenConfiguration configuration]
                                                       completionHandler:nil];
-                } else if (lines.firstObject.length > 0) {
-                    NSURL *url = [[NSWorkspace sharedWorkspace]
-                        URLForApplicationWithBundleIdentifier:lines.firstObject];
-                    if (url) [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
-                                                          configuration:[NSWorkspaceOpenConfiguration configuration]
-                                                      completionHandler:nil];
+#endif
                 }
             }
         }
@@ -3283,9 +3309,18 @@ int main(int argc, const char *argv[]) {
                     double nowMedia0 = CACurrentMediaTime();
                     if (nowMedia0 - lastPermCheckAt >= 5.0) {
                         lastPermCheckAt = nowMedia0;
-                        int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
                         int ax = AXIsProcessTrusted() ? 1 : 0;
+#if LSM_LEGACY_AGENT
+                        // ScreenCapture TCC arrived in 10.15 and the
+                        // preflight calls with it. Below that window
+                        // capture needs no grant; event posting is
+                        // governed by Accessibility (10.9+).
+                        int granted = 1;
+                        int post = ax;
+#else
+                        int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
                         int post = CGPreflightPostEventAccess() ? 1 : 0;
+#endif
                         lastPerm = granted | (ax << 1) | (post << 2);
                     }
                     if (lastPerm >= 0 && nowMedia0 - lastStatsSentAt >= 1.0) {

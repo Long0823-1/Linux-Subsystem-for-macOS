@@ -54,8 +54,10 @@ if(UNIX AND NOT APPLE)
             DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
     install(PROGRAMS src/lsm-guest-agent/install-in-guest-linux.sh
             DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/lsm-guest-agent/prebuilt/lsm-guest-agent)
-        install(PROGRAMS src/lsm-guest-agent/prebuilt/lsm-guest-agent
-                DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
-    endif()
+    foreach(agent_bin lsm-guest-agent lsm-guest-agent-legacy)
+        if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/lsm-guest-agent/prebuilt/${agent_bin})
+            install(PROGRAMS src/lsm-guest-agent/prebuilt/${agent_bin}
+                    DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/guest-agent)
+        endif()
+    endforeach()
 endif()

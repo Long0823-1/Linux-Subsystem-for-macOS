@@ -123,29 +123,38 @@ RAM/disk defaults: reuse the catalog budget (60 GiB free for
 10.11–10.14, 100 GiB above); 4 GiB RAM / 4 vCPU is enough for
 10.11–10.14, keep the modern 5 GiB / 6 vCPU above that.
 
-## 3. Legacy guest agent (no ScreenCaptureKit)
+## 3. Guest agent flavors (implemented 2026-12-13, linkage verification in progress)
 
-ScreenCaptureKit needs macOS 12.3+, so 10.11–11 cannot run the
-current agent. The legacy agent is a separate small build with
-deployment target = guest OS, using only APIs that exist there:
+One source (`src/lsm-guest-agent/lsm_guest_agent.m`), one wire
+protocol, two binaries — the agent does differ by OS generation, but
+only at the capture/permission layer, so OS-per-binary builds are not
+needed:
 
-- **Transport**: SSH (Remote Login, already hostfwd'd) for commands
-  and file transfer; Screen Sharing/VNC on 5900 for a full-desktop
-  fallback. Both are built into every release since 10.5.
-- **Window capture**: `CGWindowListCreateImage` /
-  `CGDisplayCreateImage` (10.5+, deprecated later but present) or the
-  `screencapture` CLI. Polling at a few fps, software-encoded — enough
-  for rootless-style windows at legacy resolutions, not for video.
-- **Window list / input**: `CGWindowListCopyWindowInfo`,
-  AXUIElement (Accessibility, 10.9+), `CGEvent` posting. TCC on
-  10.14+ needs the same grant dance as the modern agent; 10.11–10.13
-  predate most TCC prompts.
-- **Apps sync**: `NSWorkspace` + `Info.plist` reading works unchanged
-  back to 10.11; icon rendering via `NSWorkspace` likewise.
+| Flavor | Binary | minOS | Guests | Capture | Permissions |
+|---|---|---|---|---|---|
+| modern | `lsm-guest-agent` | 14.0 | Sonoma 14 .. Golden Gate 27 | ScreenCaptureKit streams | Screen Recording + Accessibility + PostEvent TCC preflight |
+| legacy | `lsm-guest-agent-legacy` (`-DLSM_LEGACY_AGENT=1`) | 10.11 | El Capitan 10.11 .. Ventura 13 | `CGWindowListCreateImage` polling (no ScreenCaptureKit/CoreMedia/CoreVideo link) | no ScreenCapture TCC before 10.15 (reported granted); event posting keyed on Accessibility trust |
 
-Until this agent exists, a legacy VM is usable only as a full-screen
-VNC/SSH guest — which is why agent verification is a promotion gate,
-not an afterthought.
+Compatibility deltas compiled into the legacy flavor: `NSTask`
+launchPath/launch (pre-10.13), `NSWorkspace launchApplicationAtURL`
+(pre-10.15), no `CGPreflight*` calls (10.15+). Everything else —
+window enumeration (`CGWindowListCopyWindowInfo`), AX raise/move/
+close, CGEvent input, pasteboard, app launch, LZ4 band encoding
+(`libcompression`, 10.11+) — is shared code. Both binaries are
+x86_64; CPU floor is the guest profile's Skylake-Client (AVX2 from
+Mojave), so no per-OS CPU variants.
+
+Selection: `install-in-guest-linux.sh` picks by `sw_vers` major
+(<14 legacy, >=14 modern) for both prebuilt and source builds;
+offline setup/repair pick by the target SystemVersion. Both binaries
+ride the agent ISO, the fresh-install payload and the repair payload,
+so agent/ISO/payload stay in sync. `scripts/lsm-agent-probe.py`
+verifies linkage directly against the agent TCP protocol (stats,
+descriptors, frames, launch, text input) for guests LSM cannot yet
+drive end-to-end.
+
+Not covered: Lion..Yosemite (10.7-10.10) would need a third flavor
+(minOS 10.7, no libcompression) and are paused by user instruction.
 
 ## 4. Promotion gates (planned -> experimental)
 
@@ -202,11 +211,10 @@ Mavericks -> Mountain Lion -> Lion. Work area is on the SSD
 (`~/lsm-legacy-verify` on the Arch host), QEMU window shown on the
 Arch desktop, screenshot evidence per OS.
 
-Current guest agent compatibility for every legacy release: the
-prebuilt agent's `LC_BUILD_VERSION` minos is 26.0 and it links
-ScreenCaptureKit, so it cannot run on any of these; the legacy agent
-(section 3) is not implemented yet. Agent = incompatible/unverified
-for all rows below.
+Guest agent: the modern/legacy flavors of section 3 now exist
+(modern minos 14.0, legacy minos 10.11, verified by otool on the
+Tahoe build guest 2026-12-13). Per-OS linkage verification is in
+progress newest-first; rows below record install results only.
 
 | macOS | DL | Recovery boot | Install | Failure / notes |
 |---|---|---|---|---|

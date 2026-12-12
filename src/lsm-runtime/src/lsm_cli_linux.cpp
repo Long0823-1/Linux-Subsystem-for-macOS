@@ -1274,7 +1274,7 @@ int main(int argc,char** argv){
    auto mkdir=ssh;mkdir.push_back(target);mkdir.push_back("mkdir -p ~/.local/share/lsm/guest-agent");
    int rc=spawn_wait(mkdir);if(rc!=0)return rc;
    // Copy individual files so the session-policy script rides along.
-   for(const char* f:{"lsm_guest_agent.m","com.lsm.guestagent.plist","install-in-guest-linux.sh","lsm-session-policy.sh","lsm-tcc-grant.sh","lsm-guest-agent","Info.plist","lsm.png"}){
+   for(const char* f:{"lsm_guest_agent.m","com.lsm.guestagent.plist","install-in-guest-linux.sh","lsm-session-policy.sh","lsm-tcc-grant.sh","lsm-guest-agent","lsm-guest-agent-legacy","Info.plist","lsm.png"}){
      fs::path src=dir/f;
      if(!fs::exists(src)&&(std::string(f)=="lsm-session-policy.sh"||std::string(f)=="lsm-tcc-grant.sh")){
        // Installed layout: share/lsm/guest/; repo layout: src/lsm-guest/agent/.

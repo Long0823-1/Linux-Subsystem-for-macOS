@@ -70,6 +70,7 @@ require_reims() {
 inputs() {
   printf '%s\n' \
     "guest-agent/lsm-guest-agent" \
+    "guest-agent/lsm-guest-agent-legacy" \
     "guest-agent/com.lsm.guestagent.plist" \
     "guest-agent/lsm-session-policy.sh" \
     "guest-agent/install-in-guest-linux.sh" \
@@ -138,6 +139,7 @@ build() {
 
   mkdir -p "$stage/LSM Guest Agent"
   cp "$SHARE/guest-agent/lsm-guest-agent" "$stage/LSM Guest Agent/"
+  cp "$SHARE/guest-agent/lsm-guest-agent-legacy" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/com.lsm.guestagent.plist" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/lsm-session-policy.sh" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/install-in-guest-linux.sh" "$stage/LSM Guest Agent/"
