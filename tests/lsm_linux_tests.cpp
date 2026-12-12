@@ -1330,6 +1330,11 @@ int main(){
    std::string bundled=goldengate_install_command(root.string(),root.string(),"GoldenGate-2","/r/disk.qcow2");
    CHECK(bundled.find("goldengate-install.sh")!=std::string::npos);
    CHECK(bundled.find("--vm 'GoldenGate-2'")!=std::string::npos);
+   std::string with_acct=goldengate_install_command(
+       root.string(),root.string(),"GoldenGate-2","/r/disk.qcow2",
+       "/r/cache/tmp/lsm-payload");
+   CHECK(with_acct.find("--account-payload '/r/cache/tmp/lsm-payload'")
+         !=std::string::npos);
    // Per-VM fresh-install state does not clobber another VM's state.
    FreshInstallState a;a.origin="fresh";a.phase="ready";a.settings.username="alice";
    FreshInstallState b;b.origin="fresh";b.phase="installing";b.settings.username="bob";

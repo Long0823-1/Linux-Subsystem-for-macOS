@@ -21,7 +21,8 @@ const char* tcc_grant_status_name(TccGrantStatus s) {
 
 TccGrantResult tcc_auto_grant(const std::string& opencore_qcow2,
                               const TccGrantHooks& hooks,
-                              int guest_timeout_s) {
+                              int guest_timeout_s,
+                              bool allow_csr_cycle) {
   TccGrantResult result;
   auto log = [&](const std::string& line) {
     if (hooks.log) hooks.log(line);
@@ -42,6 +43,16 @@ TccGrantResult tcc_auto_grant(const std::string& opencore_qcow2,
     }
   }
 
+  if (!allow_csr_cycle) {
+    // Golden Gate's hao OpenCore already relaxes filesystem protections
+    // (csr 0x803); rewriting csr to Tahoe's 0x02 for one boot could
+    // break its boot chain, so only the current-boot grant is tried.
+    result.status = TccGrantStatus::NeedsUser;
+    result.detail =
+        "Screen Recording could not be granted automatically on this "
+        "boot; allow lsm-guest-agent in macOS Privacy & Security settings.";
+    return result;
+  }
   uint32_t original_csr = 0;
   bool csr_present = false;
   std::string error;

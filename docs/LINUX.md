@@ -403,7 +403,7 @@ anything starts, and progress is the usual setup progress
 ```sh
 lsm vm catalog                 # every known macOS + support level
 lsm vm install --os tahoe --username taro
-lsm vm install --os goldengate # experimental, see below
+lsm vm install --os goldengate --username taro # experimental, see below
 ```
 
 API: `GET /api/vm/install/catalog`, `POST /api/vm/install`
@@ -439,6 +439,21 @@ QEMU, drives Tahoe Recovery to a Terminal, runs `gg-run.sh`, and
 monitors `install.log` (screendump + OCR) until `RESULT rc=0` and
 `FIXUP_DONE`. `$LSM_GG_BOOT_CMD` or `<root>/goldengate/boot-install.sh`
 override it when set.
+
+Golden Gate takes the same account settings as a Tahoe fresh install
+(account name, display name, password, language, region, keyboard,
+time zone) in the Manager Add VM panel, the CLI (password prompted,
+never an argument), and `POST /api/vm/install`. lsmd writes them to
+the usual 0700 offline payload and passes only its path
+(`--account-payload`, template `{account_payload}`) to the installer;
+the boot driver attaches it read-only as `/Volumes/LSMPAYLOAD` and,
+after assembly, runs `lsm-offline-setup.sh` in Recovery against the
+target Data volume (newer kits do this inside `recovery-install.sh`
+and log `ACCOUNT_RC:0`). The payload is erased as soon as assembly
+finishes. lsmd then boots the new VM once and only calls it ready
+after auto-login to the Finder desktop (no Setup Assistant), guest
+agent startup, and app sync are verified over SSH; the VM is shut
+down cleanly afterwards.
 Progress lines `LSM_PROGRESS <percent> <stage> <detail>` from the
 script/driver appear in Manager and `lsm setup-progress`. Missing
 inputs stop the install before any VM is created. The Manager Add VM

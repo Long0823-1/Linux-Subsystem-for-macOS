@@ -46,7 +46,8 @@ struct TccGrantHooks {
 // (unless csr_restored is false, which the caller must surface loudly).
 TccGrantResult tcc_auto_grant(const std::string& opencore_qcow2,
                               const TccGrantHooks& hooks,
-                              int guest_timeout_s = 900);
+                              int guest_timeout_s = 900,
+                              bool allow_csr_cycle = true);
 
 const char* tcc_grant_status_name(TccGrantStatus s);
 

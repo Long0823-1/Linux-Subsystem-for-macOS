@@ -1706,20 +1706,41 @@ struct Daemon{
      return provisioner.begin_additional(check.vm_name,accepted,std::move(fresh),
                                          csr,allocate_ssh_port(),error);
    }
-   // Golden Gate (experimental): launch the configured self-installer.
+   // Golden Gate (experimental): same user-chosen account/locale as a
+   // Tahoe fresh install. The password goes only into the 0700 offline
+   // payload (erased after assembly); the installer command line and
+   // logs carry just the payload path.
+   bool accepted=body.find("\"license_accepted\":true")!=std::string::npos||
+                 body.find("license_accepted=true")!=std::string::npos;
+   if(!accepted){
+     error="Apple's license must be accepted before macOS can be installed.";
+     return false;}
+   lsm::runtime::FreshInstallSettings fresh;
+   if(!lsm::runtime::parse_fresh_install_settings_json(body,fresh,error))
+     return false;
+   std::string payload;
+   if(!lsm::runtime::prepare_fresh_install_payload(root,fresh,payload,error)){
+     fresh.wipe_password();return false;}
+   fresh.wipe_password();
    // Disk placement follows capacity: root VM folder normally, large
    // secondary mount when the root cannot hold the assembled target.
    fs::path disk=lsm::runtime::goldengate_disk_path(
        root,check.vm_name,info.free_bytes);
    std::string cmd=lsm::runtime::goldengate_install_command(
-       root,exe_dir().string(),check.vm_name,disk.string());
+       root,exe_dir().string(),check.vm_name,disk.string(),payload);
    if(cmd.empty()){
+     lsm::runtime::erase_fresh_install_payload(root);
      error="Golden Gate installer is not configured. Set "
-           "LSM_GOLDENGATE_INSTALL_CMD (template with {vm} {root} {disk}) or "
-           "install share/lsm/goldengate-install.sh from the "
-           "Linux-Subsystem-for-macOS-ARM-Support repository. "
+           "LSM_GOLDENGATE_INSTALL_CMD (template with {vm} {root} {disk} "
+           "{account_payload}) or install share/lsm/goldengate-install.sh. "
            "No VM was created and existing VMs were not modified.";
      return false;}
+   {
+     lsm::runtime::FreshInstallState st;st.origin="fresh";
+     st.phase="installing";st.settings=fresh;st.settings.password.clear();
+     std::string e;lsm::runtime::save_fresh_install_state(
+         root,check.vm_name,st,e);
+   }
    if(import_thread.joinable())import_thread.join();
    {
      std::lock_guard<std::mutex> lk(import_job.mu);
@@ -1736,7 +1757,7 @@ struct Daemon{
      import_job.error.clear();
    }
    std::string name=check.vm_name;
-   import_thread=std::thread([this,cmd,name,disk]{
+   import_thread=std::thread([this,cmd,name,disk,fresh]{
      import_set(5,"macos-install","Installing macOS Golden Gate",
                 "Assembly runs in the background; existing VMs keep running");
      std::string out;
@@ -1756,14 +1777,49 @@ struct Daemon{
        import_job.stage=stage;
        if(!detail.empty())import_job.detail=detail;
      });
-     std::lock_guard<std::mutex> lk(import_job.mu);
-     import_job.running=false;
+     // The offline payload (password) never outlives assembly.
+     lsm::runtime::erase_fresh_install_payload(root);
      if(rc==0&&fs::exists(disk)){
-       import_job.ready=true;import_job.state="ready";
-       import_job.stage_index=10;import_job.stage="done";
-       import_job.title="macOS Golden Gate is ready";
-       import_job.detail="VM '"+name+"' installed. Select it in VM Settings to use it.";
+       // First boot: auto-login desktop + guest agent verified before
+       // the VM is called ready (same finishing as Tahoe fresh).
+       int ssh_port=0;
+       try{ssh_port=std::stoi(toml_value(
+           read_file(disk.parent_path()/"vm.toml"),"ssh_port"));}catch(...){}
+       if(ssh_port<=0)ssh_port=allocate_ssh_port();
+       std::string finish_error,grant_status;
+       bool finished=provisioner.finish_goldengate_first_boot(
+           name,disk.parent_path().string(),ssh_port,fresh,
+           [this](int pct,const std::string& stage,
+                  const std::string& detail){
+             std::lock_guard<std::mutex> lk(import_job.mu);
+             import_job.percent=pct;import_job.stage=stage;
+             import_job.stage_index=stage=="done"?10:
+                 stage=="guest-sync"?9:stage=="desktop-check"?8:7;
+             import_job.title="Finishing macOS Golden Gate";
+             import_job.detail=detail;
+           },finish_error,grant_status);
+       std::lock_guard<std::mutex> lk(import_job.mu);
+       import_job.running=false;
+       if(finished){
+         import_job.ready=true;import_job.state="ready";
+         import_job.stage_index=10;import_job.stage="done";
+         import_job.percent=100;
+         import_job.title="macOS Golden Gate is ready";
+         import_job.detail="VM '"+name+"' installed with account '"+
+             fresh.username+"'; auto-login desktop and guest agent "
+             "verified (Screen Recording: "+
+             (grant_status.empty()?"unknown":grant_status)+
+             "). Select it in VM Settings to use it.";
+       }else{
+         import_job.failed=true;import_job.state="failed";
+         import_job.title="Golden Gate first-boot verification failed";
+         import_job.detail=finish_error+
+             " Existing VMs were not modified; the new VM folder was kept.";
+         import_job.error=import_job.detail;
+       }
      }else{
+       std::lock_guard<std::mutex> lk(import_job.mu);
+       import_job.running=false;
        import_job.failed=true;import_job.state="failed";
        import_job.title="Golden Gate install failed";
        std::string tail=out.size()>2000?out.substr(out.size()-2000):out;

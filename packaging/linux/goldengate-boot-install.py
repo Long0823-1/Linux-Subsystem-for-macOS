@@ -69,6 +69,20 @@ def classify_screen(text):
     return None
 
 
+def classify_account(text):
+    """Return 'success', 'failure', or None from OCR of ACCOUNT_RC.
+
+    The typed grep command contains ACCOUNT_RC with no value, so a
+    value (0 or nonzero, OCR-mangled ':'/'=' as '@') is required."""
+    if not text:
+        return None
+    for m in re.finditer(r"ACCOUNT[ _]RC\s*[:=@]?\s*([0-9]+)", text.upper()):
+        return "success" if m.group(1) == "0" else "failure"
+    if re.search(r"ACCOUNT[ _]RC\s*[:=@]\s*[^0-9\n]*[1-9]", text.upper()):
+        return "failure"
+    return None
+
+
 _OCR_LANG = None
 
 
@@ -143,6 +157,9 @@ class Driver:
         self.disk = Path(args.disk)
         self.work = Path(args.work)
         self.installer = Path(args.installer)
+        self.account_payload = (Path(args.account_payload)
+                                if getattr(args, "account_payload", "")
+                                else None)
         self.vm_dir = self.disk.parent
         self.state = self.vm_dir / "install-state"
         self.state.mkdir(parents=True, exist_ok=True)
@@ -159,6 +176,13 @@ class Driver:
             missing.append(f"target disk {self.disk}")
         if not self.work.is_file():
             missing.append(f"work disk {self.work}")
+        if self.account_payload is not None:
+            for name in ("settings", "password", "kcpassword",
+                         "authorized_keys", "lsm-offline-setup.sh"):
+                if not (self.account_payload / name).is_file():
+                    missing.append(
+                        f"account payload file {name} in "
+                        f"{self.account_payload}")
         if not os.access(self.qemu, os.X_OK):
             missing.append(f"LSM runtime QEMU {self.qemu}")
         code, vars_ = find_firmware(self.root, self.vm_dir)
@@ -214,9 +238,20 @@ class Driver:
             "-device", "isa-applesmc,osk=ourhardworkbythesewordsguarded"
                        "pleasedontsteal(c)AppleComputerInc",
             "-device", "VGA", "-display", display,
-            "-device", "qemu-xhci", "-device", "usb-kbd",
+            "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd",
             "-device", "usb-tablet",
             "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
+            # Account payload as a read-only vvfat USB disk (the same
+            # transport Tahoe fresh install uses): Recovery mounts it
+            # as /Volumes/LSMPAYLOAD. Only the path is in argv; the
+            # password stays inside the 0700 payload directory.
+            *(["-drive",
+               "if=none,id=lsmpayload,driver=vvfat,dir="
+               + str(self.account_payload).replace(",", ",,")
+               + ",fat-type=16,label=LSMPAYLOAD,read-only=on",
+               "-device",
+               "usb-storage,bus=xhci.0,drive=lsmpayload,removable=on"]
+              if getattr(self, "account_payload", None) is not None else []),
             "-monitor", f"unix:{self.mon_sock},server,nowait",
             "-qmp", f"unix:{self.qmp_sock},server,nowait",
             "-serial", f"file:{self.state}/serial.log",
@@ -304,6 +339,47 @@ class Driver:
                 raise RuntimeError(f"QEMU exited rc={self.proc.returncode}")
             time.sleep(min(5, max(0, end - time.time())))
 
+    def run_account_setup(self):
+        """Create the user-chosen account on the assembled target.
+
+        Runs the same lsm-offline-setup.sh Tahoe fresh install uses,
+        inside this Recovery session against the target Data volume:
+        account + display name + password, Setup Assistant skip,
+        auto-login, SSH key, guest agent. Completion is the
+        ACCOUNT_RC line appended to install.log (OCR-read)."""
+        progress(93, "offline-provisioning",
+                 "Creating your macOS account (auto-login, guest agent)")
+        self.type_text(
+            "ls /Volumes/LSMPAYLOAD; "
+            "sh /Volumes/LSMPAYLOAD/lsm-offline-setup.sh "
+            "/Volumes/LSMPAYLOAD > /Volumes/GGWORK/account.log 2>&1; "
+            "echo ACCOUNT_RC:$? >> /Volumes/GGWORK/install.log; "
+            "tail -5 /Volumes/GGWORK/account.log\n")
+        deadline = time.time() + 1800
+        i = 0
+        while time.time() < deadline:
+            self.wait(30)
+            self.type_text(
+                "grep ACCOUNT_RC /Volumes/GGWORK/install.log; "
+                "tail -3 /Volumes/GGWORK/account.log\n")
+            self.wait(4)
+            shot = self.shot(f"acct{i:02d}")
+            text = self.ocr(shot)
+            (self.state / f"screen-acct{i:02d}.txt").write_text(text)
+            verdict = classify_account(text)
+            if verdict == "success":
+                progress(95, "offline-provisioning",
+                         "Account created; auto-login and guest agent set")
+                return 0
+            if verdict == "failure":
+                print("account setup reported ACCOUNT_RC!=0; see "
+                      f"{self.state}", file=sys.stderr)
+                return 4
+            i += 1
+        print(f"account setup timed out; see {self.state}",
+              file=sys.stderr)
+        return 4
+
     def run(self):
         missing = self.check_inputs()
         if missing:
@@ -355,7 +431,7 @@ class Driver:
                 # No clear(1) in Tahoe Recovery; the grep output
                 # itself is the success signal OCR looks for.
                 self.type_text(
-                    "grep -E 'RESULT|FIXUP_DONE' "
+                    "grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
                     "/Volumes/GGWORK/install.log; "
                     "tail -5 /Volumes/GGWORK/install.log\n")
                 self.wait(4 * scale)
@@ -369,7 +445,19 @@ class Driver:
                          f"Assembling Golden Gate ({int(elapsed // 60)} min)")
                 if verdict == "success":
                     progress(92, "assembly", "Assembly reported RESULT rc=0")
-                    return 0
+                    if self.account_payload is None:
+                        return 0
+                    # Newer kits run account setup inside
+                    # recovery-install.sh and log ACCOUNT_RC there.
+                    if classify_account(text) == "success":
+                        progress(95, "offline-provisioning",
+                                 "Account created during assembly")
+                        return 0
+                    if classify_account(text) == "failure":
+                        print("account setup reported ACCOUNT_RC!=0; "
+                              f"see {self.state}", file=sys.stderr)
+                        return 4
+                    return self.run_account_setup()
                 if verdict == "failure":
                     print("assembly reported RESULT rc!=0; see "
                           f"{self.state}", file=sys.stderr)
@@ -514,6 +602,9 @@ def main(argv=None):
     p.add_argument("--disk", required=True)
     p.add_argument("--installer", required=True)
     p.add_argument("--work", required=True)
+    p.add_argument("--account-payload", default="",
+                   help="0700 offline account payload dir (lsmd); "
+                        "attached read-only as /Volumes/LSMPAYLOAD")
     p.add_argument("--check", action="store_true")
     p.add_argument("--finalize", action="store_true",
                    help="only build opencore.qcow2 from --disk ESP "

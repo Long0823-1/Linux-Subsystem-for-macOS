@@ -710,7 +710,7 @@ int main(int argc,char** argv){
        std::string answer;std::getline(std::cin,answer);accepted=(answer=="yes");
      }
      if(!accepted){std::cerr<<"Error: Apple's license must be accepted before macOS can be installed.\n";return 1;}
-     if(kind==VmOsKind::Tahoe){
+     if(kind==VmOsKind::Tahoe||kind==VmOsKind::GoldenGate){
        if(settings.display_name.empty())settings.display_name=settings.username;
        std::string pw,pw2;
        if(!prompt_password("macOS account password: ",pw))return 1;

@@ -36,6 +36,10 @@ assert gg.classify_screen(
     "RESULT rc@\nSTEP tahoe-extensions") is None
 assert gg.classify_screen("still assembling") is None
 assert gg.classify_screen("") is None
+assert gg.classify_account("ACCOUNT_RC:0") == "success"
+assert gg.classify_account("ACCOUNT RC@0") == "success"
+assert gg.classify_account("ACCOUNT_RC:1") == "failure"
+assert gg.classify_account("grep ACCOUNT_RC /Volumes/GGWORK/install.log") is None
 # afr-only tesseract (Arch default here) must not pick eng
 import subprocess
 orig = gg.subprocess.run
@@ -56,6 +60,7 @@ class A: pass
 a = A(); a.vm = "X"; a.root = "/r"; a.disk = "/r/vms/X/disk.qcow2"
 a.work = "/mnt/ntfs-sda1/lsm-gg-work/X/work.qcow2"
 a.installer = "/r/goldengate/installer-fresh.img"; a.check = False
+a.account_payload = "/r/cache/tmp/lsm-payload"
 import tempfile, pathlib
 with tempfile.TemporaryDirectory() as td:
     a.disk = str(pathlib.Path(td) / "disk.qcow2")
@@ -67,8 +72,11 @@ with tempfile.TemporaryDirectory() as td:
     drv.mon_sock = drv.vm_dir / "monitor.sock"
     drv.qmp_sock = drv.vm_dir / "qmp.sock"
     drv.qemu = pathlib.Path("/r/qemu")
+    drv.account_payload = pathlib.Path(a.account_payload)
     joined = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
     assert "snapshot=on" in joined, joined
+    assert "driver=vvfat" in joined and "label=LSMPAYLOAD" in joined, joined
+    assert "read-only=on" in joined, joined
     assert "file.locking=off" in joined, joined
     # Assembly window on the desktop when a session is reachable,
     # headless otherwise; LSM_GG_DISPLAY overrides.
@@ -172,6 +180,33 @@ grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \
   || fail "secondary VM folder not linked into root vms folder"
 [ -f "$ROOT/runtime/reims-ctl/vms/GoldenGate-9/vm.toml" ] \
   || fail "linked VM folder has no vm.toml"
+
+# account payload: validated and handed to the boot command by path
+# (template placeholder + env), never by value.
+PAYLOAD="$TMP/payload"; mkdir -p "$PAYLOAD"
+for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
+  : > "$PAYLOAD/$f"
+done
+DISK2="$TMP/secondary/lsm-vms/GoldenGate-10/disk.qcow2"
+PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
+LSM_GG_WORK_DIR="$TMP/workarea" \
+BOOT_LOG="$TMP/boot-cmd.log" LSM_GG_BOOT_CMD='echo "payload=$LSM_GG_ACCOUNT_PAYLOAD {account_payload}" > "$BOOT_LOG"' \
+  sh "$SHARE/goldengate-install.sh" --vm GoldenGate-10 --root "$ROOT" \
+     --disk "$DISK2" --account-payload "$PAYLOAD" > "$TMP/install2.log" 2>&1 \
+  || { cat "$TMP/install2.log"; fail "install.sh account payload run"; }
+grep -q "payload=$PAYLOAD $PAYLOAD" "$TMP/boot-cmd.log" \
+  || fail "account payload not passed to boot command"
+# incomplete payload refuses before creating a VM
+rm "$PAYLOAD/password"
+if PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
+   LSM_GG_WORK_DIR="$TMP/workarea" LSM_GG_BOOT_CMD='true' \
+   sh "$SHARE/goldengate-install.sh" --vm GoldenGate-11 --root "$ROOT" \
+      --disk "$TMP/secondary/lsm-vms/GoldenGate-11/disk.qcow2" \
+      --account-payload "$PAYLOAD" > "$TMP/install3.log" 2>&1; then
+  fail "incomplete account payload accepted"
+fi
+[ ! -e "$TMP/secondary/lsm-vms/GoldenGate-11/disk.qcow2" ] \
+  || fail "VM created despite incomplete account payload"
 
 # idempotent registration on re-check
 PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \

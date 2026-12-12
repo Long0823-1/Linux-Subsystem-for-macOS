@@ -2,6 +2,8 @@
 # LSM standard Golden Gate (macOS 27, experimental) additional-VM installer.
 #
 # Invoked by lsmd as: goldengate-install.sh --vm NAME --root ROOT --disk DISK
+#   --account-payload DIR (0700 offline account payload; password inside,
+#   never on the command line or in logs)
 # Also usable standalone: goldengate-install.sh --check --root ROOT
 #
 # The assembly itself lives in the Linux-Subsystem-for-macOS-ARM-Support
@@ -27,12 +29,13 @@
 # 3 inputs missing (nothing created), other = assembly failed.
 set -u
 
-VM=""; ROOT=""; DISK=""; CHECK=0
+VM=""; ROOT=""; DISK=""; CHECK=0; ACCOUNT_PAYLOAD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm) VM="$2"; shift 2 ;;
     --root) ROOT="$2"; shift 2 ;;
     --disk) DISK="$2"; shift 2 ;;
+    --account-payload) ACCOUNT_PAYLOAD="$2"; shift 2 ;;
     --check) CHECK=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -90,6 +93,11 @@ command -v python3 >/dev/null 2>&1 || add_missing "python3 on PATH (runs the bun
 [ -x "$QEMU" ] || add_missing "LSM runtime QEMU ($QEMU). Prepare: install/repair the LSM runtime (Manager runtime repair or install-lsm-runtime.sh)."
 command -v qemu-img >/dev/null 2>&1 || add_missing "qemu-img on PATH (Arch: pacman -S qemu-img; Debian: apt install qemu-utils)."
 command -v tesseract >/dev/null 2>&1 || add_missing "tesseract on PATH (boot driver OCRs the Recovery screen for RESULT/FIXUP_DONE; any installed language works, eng not required. Arch: pacman -S tesseract tesseract-data-eng)."
+if [ -n "$ACCOUNT_PAYLOAD" ]; then
+  for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
+    [ -f "$ACCOUNT_PAYLOAD/$f" ] || add_missing "account payload file $f (lsmd prepares it from the Manager/CLI account settings)"
+  done
+fi
 if [ -n "${LSM_GG_REPO:-}" ] && [ ! -f "$LSM_GG_REPO/scripts/recovery-install.sh" ]; then
   add_missing "ARM-Support repo at LSM_GG_REPO=$LSM_GG_REPO has no scripts/recovery-install.sh; clone https://github.com/Long0823-1/Linux-Subsystem-for-macOS-ARM-Support there."
 fi
@@ -102,6 +110,7 @@ if [ "$CHECK" -eq 1 ]; then
   else echo "  boot driver: ${BUNDLED_DRIVER:-MISSING} (bundled)"; fi
   echo "  qemu: $QEMU"
   echo "  work disk: $WORK"
+  echo "  account payload: ${ACCOUNT_PAYLOAD:-none (Setup Assistant account)}"
   if [ -n "$missing" ]; then
     echo "Missing inputs:$missing"
     exit 3
@@ -194,16 +203,29 @@ progress 10 assembly "Assembling macOS Golden Gate (existing VMs keep running)"
 if [ -n "$BOOT_CMD" ]; then
   cmd=$(printf '%s' "$BOOT_CMD" | sed \
     -e "s|{vm}|$VM|g" -e "s|{root}|$ROOT|g" -e "s|{disk}|$DISK|g" \
-    -e "s|{installer}|$INSTALLER|g" -e "s|{work}|$WORK|g")
-  sh -c "$cmd"
+    -e "s|{installer}|$INSTALLER|g" -e "s|{work}|$WORK|g" \
+    -e "s|{account_payload}|$ACCOUNT_PAYLOAD|g")
+  LSM_GG_ACCOUNT_PAYLOAD="$ACCOUNT_PAYLOAD" sh -c "$cmd"
   rc=$?
 elif [ -x "$BOOT_SCRIPT" ]; then
-  "$BOOT_SCRIPT" --vm "$VM" --root "$ROOT" --disk "$DISK" \
-    --installer "$INSTALLER" --work "$WORK"
+  if [ -n "$ACCOUNT_PAYLOAD" ]; then
+    "$BOOT_SCRIPT" --vm "$VM" --root "$ROOT" --disk "$DISK" \
+      --installer "$INSTALLER" --work "$WORK" \
+      --account-payload "$ACCOUNT_PAYLOAD"
+  else
+    "$BOOT_SCRIPT" --vm "$VM" --root "$ROOT" --disk "$DISK" \
+      --installer "$INSTALLER" --work "$WORK"
+  fi
   rc=$?
 else
-  python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
-    --installer "$INSTALLER" --work "$WORK"
+  if [ -n "$ACCOUNT_PAYLOAD" ]; then
+    python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
+      --installer "$INSTALLER" --work "$WORK" \
+      --account-payload "$ACCOUNT_PAYLOAD"
+  else
+    python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
+      --installer "$INSTALLER" --work "$WORK"
+  fi
   rc=$?
 fi
 if [ "$rc" -ne 0 ]; then

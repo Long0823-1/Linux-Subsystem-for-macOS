@@ -861,7 +861,7 @@ function renderVmAddOs() {
     ` GPU: ${os.gpu}. Guest agent: ${os.guest_agent}.`;
   // Keep a hand-typed VM name across OS switches.
   if (!vmAddNameEdited) $("vm-add-name").value = os.suggested_name || "";
-  $("vm-add-account").hidden = os.id !== "tahoe";
+  $("vm-add-account").hidden = !(os.id === "tahoe" || os.id === "goldengate");
   const licenseOk = $("vm-add-license").checked;
   $("vm-add-install").disabled = !os.installable || !enough || !licenseOk;
   $("vm-add-install").textContent = !os.installable ? "Not installable yet"
@@ -919,10 +919,14 @@ $("vm-add-install").onclick = async () => {
     vm_name: $("vm-add-name").value.trim(),
     license_accepted: true,
   };
-  if (os.id === "tahoe") {
+  if (os.id === "tahoe" || os.id === "goldengate") {
     body.username = $("vm-add-username").value.trim();
     body.display_name = $("vm-add-display-name").value.trim() || body.username;
     body.password = $("vm-add-password").value;
+    body.language = $("vm-add-language").value.trim();
+    body.region = $("vm-add-region").value.trim();
+    body.keyboard = $("vm-add-keyboard").value.trim();
+    body.timezone = $("vm-add-timezone").value.trim();
     if (!body.username || !body.password) {
       toast("Enter an account name and password for the new macOS.", "bad");
       return;

@@ -103,13 +103,21 @@
               <input id="vm-add-name" autocomplete="off" /></div>
             <div id="vm-add-account">
               <div class="row"><div><div class="row-title">Account name</div>
-                <div class="row-sub">For the new macOS account (Tahoe fresh install).</div></div>
+                <div class="row-sub">For the new macOS account (Tahoe / Golden Gate fresh install).</div></div>
                 <input id="vm-add-username" autocomplete="off" /></div>
               <div class="row"><div><div class="row-title">Display name</div><div class="row-sub">Shown on the login screen.</div></div>
                 <input id="vm-add-display-name" autocomplete="off" /></div>
               <div class="row"><div><div class="row-title">Password</div>
                 <div class="row-sub">Used for auto-login; never stored by LSM.</div></div>
                 <input id="vm-add-password" type="password" autocomplete="new-password" /></div>
+              <div class="row"><div><div class="row-title">Language / Region</div>
+                <div class="row-sub">Language tag and two-letter region, e.g. ja-JP / JP.</div></div>
+                <span><input id="vm-add-language" value="ja-JP" autocomplete="off" size="10" />
+                <input id="vm-add-region" value="JP" autocomplete="off" size="4" /></span></div>
+              <div class="row"><div><div class="row-title">Keyboard / Time zone</div>
+                <div class="row-sub">macOS input-source ID and IANA time zone.</div></div>
+                <span><input id="vm-add-keyboard" value="com.apple.keylayout.Japanese" autocomplete="off" size="24" />
+                <input id="vm-add-timezone" value="Asia/Tokyo" autocomplete="off" size="14" /></span></div>
             </div>
             <div class="row"><div><div class="row-title">Apple license</div>
               <div class="row-sub">macOS is Apple's software. Install only if you accept Apple's license terms for the version you selected.</div></div>

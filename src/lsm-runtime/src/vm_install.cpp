@@ -595,7 +595,8 @@ std::string macrecovery_command(VmOsKind kind) {
 std::string goldengate_install_command(const std::string& root,
                                        const std::string& exe_dir,
                                        const std::string& vm_name,
-                                       const std::string& disk_path) {
+                                       const std::string& disk_path,
+                                       const std::string& account_payload) {
     std::string cmd;
     if (const char* env = std::getenv("LSM_GOLDENGATE_INSTALL_CMD"); env && *env) {
         cmd = env;
@@ -609,7 +610,10 @@ std::string goldengate_install_command(const std::string& root,
                   "goldengate-install.sh"}) {
             if (fs::is_regular_file(candidate, ec)) {
                 cmd = "sh " + shell_quote(candidate.string()) +
-                      " --vm {vm} --root {root} --disk {disk}";
+                      " --vm {vm} --root {root} --disk {disk}" +
+                      (account_payload.empty()
+                           ? ""
+                           : " --account-payload {account_payload}");
                 break;
             }
         }
@@ -618,6 +622,7 @@ std::string goldengate_install_command(const std::string& root,
     replace_all(cmd, "{vm}", shell_quote(vm_name));
     replace_all(cmd, "{root}", shell_quote(root));
     replace_all(cmd, "{disk}", shell_quote(disk_path));
+    replace_all(cmd, "{account_payload}", shell_quote(account_payload));
     return cmd;
 }
 

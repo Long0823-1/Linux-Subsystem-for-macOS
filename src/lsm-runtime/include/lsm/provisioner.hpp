@@ -91,6 +91,18 @@ public:
     bool begin_additional(const std::string& vm_name, bool license_accepted,
                           FreshInstallSettings settings, CsrOptions csr,
                           int ssh_port, std::string& err);
+    // Golden Gate additional-VM finishing, synchronous on the caller's
+    // install thread: the assembly driver has already created the
+    // user-chosen account offline; this boots the new VM once, verifies
+    // auto-login to the Finder desktop (no Setup Assistant), finalizes
+    // the guest agent, tries the Screen Recording grant on the current
+    // boot (no csr rewrite), syncs apps, records ready state, and shuts
+    // the VM down cleanly. settings.password must already be wiped.
+    bool finish_goldengate_first_boot(
+        const std::string& vm_name, const std::string& vm_dir, int ssh_port,
+        FreshInstallSettings settings,
+        const std::function<void(int, const std::string&, const std::string&)>& progress,
+        std::string& error, std::string& grant_status);
     const std::string& vm_name() const { return vm_; }
     // Storage-location switch before setup starts: re-point the
     // provisioner at the newly selected runtime root (existing data in

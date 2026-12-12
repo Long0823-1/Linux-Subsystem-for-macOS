@@ -12,10 +12,22 @@ log() { echo "lsm-setup: $*"; }
 # LSM_OFFLINE_DATA_VOLUME is a test-only override (mocked fixture volume).
 D=${LSM_OFFLINE_DATA_VOLUME:-}
 if [ -z "$D" ]; then
+# Score Data-role candidates instead of taking the last one seen:
+# Golden Gate assembly leaves GGKIT/GGWORK/LSMPAYLOAD mounted beside
+# the target, and the installer Recovery may expose its own volumes.
+# The target Data volume has a sibling System volume (same APFS
+# volume group, "<name> - Data" next to "<name>") and a dslocal node.
+best=-1
 for v in /Volumes/*; do
-    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD) continue ;; esac
-    if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then D=$v; fi
-    if [ -z "$D" ] && [ -d "$v - Data/private/var" ]; then D="$v - Data"; fi
+    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK) continue ;; esac
+    [ -d "$v/private/var" ] || continue
+    score=0
+    if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
+    [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
+    case "$v" in *" - Data")
+        [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
+    esac
+    if [ "$score" -gt "$best" ]; then best=$score; D=$v; fi
 done
 fi
 if [ -z "$D" ]; then
@@ -85,7 +97,16 @@ log "account ready"
 # 2. Skip Setup Assistant (system and per-user).
 touch "$D/private/var/db/.AppleSetupDone"
 touch "$D/private/var/db/.AppleDiagnosticsSetupDone" 2>/dev/null || true
-SYS="${D% - Data}"
+SYS=${LSM_OFFLINE_SYSTEM_VOLUME:-}
+if [ -z "$SYS" ]; then
+    SYS="${D% - Data}"
+    if [ ! -f "$SYS/System/Library/CoreServices/SystemVersion.plist" ]; then
+        for v in /Volumes/*; do
+            case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK) continue ;; esac
+            if [ -f "$v/System/Library/CoreServices/SystemVersion.plist" ]; then SYS=$v; break; fi
+        done
+    fi
+fi
 VER=$(defaults read "$SYS/System/Library/CoreServices/SystemVersion" ProductVersion 2>/dev/null || true)
 BLD=$(defaults read "$SYS/System/Library/CoreServices/SystemVersion" ProductBuildVersion 2>/dev/null || true)
 # Per-user screens after the first login ("Update Mac Automatically", App Store, sync, …): every

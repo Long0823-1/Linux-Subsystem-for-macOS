@@ -176,7 +176,10 @@ std::vector<std::string> legacy_promotion_blockers(VmOsKind kind);
 // Golden Gate host-side installer command discovery. The Golden Gate
 // assembly itself lives in the separate ARM-Support repository; LSM
 // launches it through a command template so the kit/installer layout
-// can evolve without an LSM rebuild. Placeholders: {vm} {root} {disk}.
+// can evolve without an LSM rebuild. Placeholders: {vm} {root} {disk}
+// {account_payload}. The account payload is a 0700 directory holding the
+// user-chosen fresh-install settings/password for the offline setup;
+// only its path travels on the command line, never the password.
 // Resolution order:
 //   1. $LSM_GOLDENGATE_INSTALL_CMD (template)
 //   2. <root>/share/lsm/goldengate-install.sh (executable script)
@@ -185,6 +188,7 @@ std::vector<std::string> legacy_promotion_blockers(VmOsKind kind);
 std::string goldengate_install_command(const std::string& root,
                                        const std::string& exe_dir,
                                        const std::string& vm_name,
-                                       const std::string& disk_path);
+                                       const std::string& disk_path,
+                                       const std::string& account_payload = {});
 
 }  // namespace lsm::runtime
