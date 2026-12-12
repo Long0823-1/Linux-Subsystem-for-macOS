@@ -210,20 +210,23 @@ for all rows below.
 
 | macOS | DL | Recovery boot | Install | Failure / notes |
 |---|---|---|---|---|
-| Sequoia 15 | OK 844M | OK (GUI, Language/Utilities) | FAIL so far | Winning Recovery profile: iMac20,1 SMBIOS, Skylake-Client, virtio-net, std VGA, isa-applesmc, Lilu/VirtualSMC/AICPM kexts disabled, `SetupVirtualMap=false`, `DisableIoMapper=false`. Online installer downloads/extracts but stalls at "Syncing extracted data to disk" (~30G written, IO stops, CPU spins); reproduced on AHCI/NVMe, qcow2/raw, 6/12 GiB RAM, `SetApfsTrimTimeout=0`, `cache.no-flush=on`. Earlier boot failures: MacPro7,1+VirtualSMC+isa-applesmc duplicate SMC stuck at PCI configuration; DummyPowerManagement stuck in X86PlatformPlugin P-states; Cascadelake CPU panic in IOPCIFamily; modern Booter quirks panic in AppleEFIRuntime. |
-| Sonoma 14 | OK 753M | FAIL (first sweep) | not run | Kernel stuck early (AHCI line) with MacBookPro9,2 SMBIOS; retry with the Sequoia profile pending. |
-| Ventura 13 | OK 674M | OK (GUI utilities) | not run | First sweep, MacBookPro9,2 profile. |
-| Monterey 12 | OK 624M | OK (GUI utilities) | not run | First sweep. |
-| Big Sur 11 | OK 638M | OK (GUI utilities) | not run | First sweep. |
-| Catalina 10.15 | OK 476M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
-| Mojave 10.14 | OK 459M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
-| High Sierra 10.13 | OK 464M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
-| Sierra 10.12 | OK 460M | FAIL | not run | Kernel/launchd reached, no GUI within 420 s. |
-| El Capitan 10.11 | OK 456M | OK (GUI utilities) | not run | First sweep. |
-| Yosemite 10.10 | OK 484M | FAIL | not run | Picker loops after LoadImage failure / reboot. Retested 2026-12-12: DmgLoading Any, SecureBootModel Disabled, OpenPartitionDxe, FixupAppleEfiImages on/off, GPT-repacked HFS BaseSystem, Skylake/Haswell/Penryn, iMac14,2, VGA/vmware-svga; direct boot.efi from OpenShell also black-screens and reboots. Verification paused by user; next step is OpenCore Debug logs / older bootloader / OVMF variant. |
-| Mavericks 10.9 | OK 471M | FAIL | not run | Same picker/APM DMG failure as Yosemite. |
-| Mountain Lion 10.8 | OK 437M | FAIL | not run | Penryn: BdsDxe freeze before OpenCore. IvyBridge HFS extract: boot.efi kernelcache read error 0x2. GPT repackaging pending. |
-| Lion 10.7 | OK 442M | FAIL | not run | Same as Mountain Lion. |
+| Sequoia 15.8.3 | OK 844M | OK (GUI) | **OK, desktop** | iMac20,1 identity-coherent profile, Skylake-Client, virtio-net, std VGA, isa-applesmc, Lilu/VirtualSMC/AICPM disabled, SecureBootModel=Disabled. "Syncing extracted data" pause ~16 min then reboot and install completed; Finder/Dock/Terminal verified 2026-12-12. SSH banner unverified. |
+| Sonoma 14.8.9 | OK 753M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same Sequoia profile. Sync pause ~13 min, self-recovered. Idle ~15 min sleep freeze observed; set sleep/display sleep off. |
+| Ventura 13.7.8 | OK 674M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same profile. Sync pause ~11 min. Idle sleep freeze observed. |
+| Monterey 12.7.6 | OK 624M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same profile. Sync pause ~9 min. |
+| Big Sur 11.7.11 | OK 638M | OK (GUI) | **OK, desktop + Terminal** | sw_vers verified in guest Terminal. |
+| Catalina 10.15 | OK 476M | OK (GUI, e1000) | **OK, desktop + Terminal + restart check** | Finder/Terminal verified; exact point release not recorded from OCR. |
+| Mojave 10.14.6 | OK 459M | OK (GUI, e1000) | **OK, desktop + Terminal** | sw_vers 10.14.6 (18G2034) verified. |
+| High Sierra 10.13 | OK 464M | OK (GUI, e1000) | FAIL so far | Online installer download/operation queue stalled (osinstallersetupd), quit 2026-12-12; desktop not reached. |
+| Sierra 10.12 | OK 460M | FAIL | not completed | Kernel/launchd reached, no GUI; assertion failures in launchd log. |
+| El Capitan 10.11.6 | OK 456M | OK (GUI) | **OK, desktop + Terminal** | Installed via installer package from Recovery Terminal; sw_vers 10.11.6 verified. |
+| Yosemite 10.10 | OK 484M | FAIL, stopped by user instruction | not run | LoadImage failed / picker reboot loop. DmgLoading Any/Disabled, OpenPartitionDxe, FixupAppleEfiImages, GPT HFS repack, Skylake/Haswell/Penryn all failed to reach Recovery GUI; boot.efi direct exec reboots. Verification paused 2026-12-12, do not restart until instructed. |
+| Mavericks 10.9 | OK 471M | FAIL, stopped | not run | Same APM DMG / picker loop class as Yosemite; verification paused by user instruction 2026-12-12. |
+| Mountain Lion 10.8 | OK 437M | FAIL, not retried | not run | Penryn BdsDxe freeze / kernelcache read error 0x2. Paused with loop-class OSes. |
+| Lion 10.7 | OK 442M | FAIL, not retried | not run | Same as Mountain Lion. Paused. |
 
-No legacy release has completed promotion gates 3-6 yet; all stay
-`planned`.
+Installs above were isolated verification VMs on the Arch SSD with the
+QEMU window shown; verification targets were deleted after recording
+(except paused/failing remnants). Promotion gates 5 (guest agent) and
+full gate 6 remain unmet for every legacy release, so all stay
+`planned` in the catalog.
