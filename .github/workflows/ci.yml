@@ -52,37 +52,3 @@ jobs:
       # These checks do not boot macOS, emulate hardware or validate real
       # app/device behavior. Relevant changes still require manual LSM
       # testing on Arch Linux before maintainer approval.
-  # Legacy guard only: LSM is Linux-only and ships no Windows build,
-  # installer or winget package (see README). This job merely keeps the
-  # shared upstream WIN32 code compiling; it is not a supported target.
-  windows:
-    name: Windows compatibility build (unsupported)
-    runs-on: windows-2022
-    timeout-minutes: 20
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Obtain pinned WebView2 SDK
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = '1.0.4370.26'
-          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$version/microsoft.web.webview2.$version.nupkg"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/webview2.zip"
-          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/webview2.zip" -DestinationPath third_party/webview2
-      - name: Configure
-        run: cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64
-      - name: Build native targets
-        run: cmake --build build/ci --config Release --parallel
-      - name: Run headless tests
-        run: ctest --test-dir build/ci -C Release --output-on-failure -R "^(lsm_app_sync_tests|lsm_child_process_tests|lsm_qmp_input_tests|lsm_qmp_inheritance_tests|lsm_runtime_storage_tests)$"
-      - name: Check required project notices
-        shell: pwsh
-        run: |
-          foreach ($file in @('LICENSE','NOTICE','SECURITY.md','CONTRIBUTING.md','SUPPORT.md','THIRD_PARTY_NOTICES.md','LICENSES/third-party/QEMU-COPYING.txt','LICENSES/third-party/GPL-2.0.txt','LICENSES/third-party/GPL-3.0.txt','LICENSES/third-party/LGPL-3.0.txt')) {
-            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing project notice: $file" }
-          }
-      # These checks do not boot macOS, emulate hardware or validate real app/device behavior.
-      # Relevant changes still require manual LSM testing before maintainer approval.
