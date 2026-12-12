@@ -17,24 +17,37 @@ if [ -z "$D" ]; then
 # the target, and the installer Recovery may expose its own volumes.
 # The target Data volume has a sibling System volume (same APFS
 # volume group, "<name> - Data" next to "<name>") and a dslocal node.
-best=-1
-for v in /Volumes/*; do
-    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK) continue ;; esac
-    [ -d "$v/private/var" ] || continue
-    score=0
-    if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
-    [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
-    case "$v" in *" - Data")
-        [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
-    esac
-    if [ "$score" -gt "$best" ]; then best=$score; D=$v; fi
-done
-fi
-if [ -z "$D" ]; then
-    for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /\(Data\)/ {print $5}'); do
-        diskutil mount "$dev" >/dev/null 2>&1 || true
-        D=$(diskutil info "$dev" | awk -F': *' '/Mount Point/ {print $2}')
+scan_data_volume() {
+    D=""; best=-1
+    for v in /Volumes/*; do
+        # Never the Recovery/installer system itself: after Golden Gate
+        # assembly the target Data volume is unmounted while Recovery's
+        # "macOS Base System" (with its own private/var) stays mounted,
+        # and picking it makes dscl fail against the sealed volume.
+        case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK|\
+*"macOS Base System"|*"Base System") continue ;; esac
+        [ -d "$v/private/var" ] || continue
+        score=0
+        if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
+        [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
+        case "$v" in *" - Data")
+            [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
+        esac
+        if [ "$score" -gt "$best" ]; then best=$score; D=$v; fi
     done
+    # Accept only a convincing Data volume (Data role + dslocal, or a
+    # sibling System volume). Anything weaker is probably Recovery.
+    [ "$best" -ge 4 ] || D=""
+}
+scan_data_volume
+if [ -z "$D" ]; then
+    # The target Data volume is likely unmounted (assembly fixup
+    # unmounts it). Mount every APFS Data/System volume and rescan.
+    for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /\((Data|System)\)/ {print $5}'); do
+        diskutil mount "$dev" >/dev/null 2>&1 || true
+    done
+    scan_data_volume
+fi
 fi
 [ -n "$D" ] && [ -d "$D/private/var" ] || {
     log "no Data volume; mounted volumes and APFS layout follow"
