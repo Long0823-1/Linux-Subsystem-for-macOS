@@ -214,14 +214,14 @@ for all rows below.
 | Sonoma 14.8.9 | OK 753M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same Sequoia profile. Sync pause ~13 min, self-recovered. Idle ~15 min sleep freeze observed; set sleep/display sleep off. |
 | Ventura 13.7.8 | OK 674M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same profile. Sync pause ~11 min. Idle sleep freeze observed. |
 | Monterey 12.7.6 | OK 624M | OK (GUI) | **OK, desktop + SSH + reboot SSH** | Same profile. Sync pause ~9 min. |
-| Big Sur 11.7.11 | OK 638M | OK (GUI) | **OK, desktop + Terminal** | sw_vers verified in guest Terminal. |
-| Catalina 10.15 | OK 476M | OK (GUI, e1000) | **OK, desktop + Terminal + restart check** | Finder/Terminal verified; exact point release not recorded from OCR. |
-| Mojave 10.14.6 | OK 459M | OK (GUI, e1000) | **OK, desktop + Terminal** | sw_vers 10.14.6 (18G2034) verified. |
-| High Sierra 10.13 | OK 464M | OK (GUI, e1000) | FAIL so far | Online installer download/operation queue stalled (osinstallersetupd), quit 2026-12-12; desktop not reached. |
-| Sierra 10.12 | OK 460M | FAIL | not completed | Kernel/launchd reached, no GUI; assertion failures in launchd log. |
-| El Capitan 10.11.6 | OK 456M | OK (GUI) | **OK, desktop + Terminal** | Installed via installer package from Recovery Terminal; sw_vers 10.11.6 verified. |
+| Big Sur 11.7.11 | OK 638M | OK (GUI) | **OK, desktop + SSH + cold-restart SSH** | iMac20,1, virtio-net. Siri voice download stalled Setup Assistant; reboot reached login. |
+| Catalina 10.15.7 | OK 476M | OK (GUI, e1000) | **OK, desktop + SSH + cold-restart SSH** | iMac19,1; EHCI USB required (XHCI input dead). |
+| Mojave 10.14.4 | OK 459M | OK (GUI, e1000) | **OK, desktop + SSH + cold-restart SSH** | iMac19,1, EHCI USB; Recovery installer version, 10.14.6 update not applied. |
+| High Sierra 10.13 | OK 464M | OK (GUI, e1000) | FAIL so far | Recovery server unreachable (catalog timeout, Code 300). Full 10.13.6 components assembled + createinstallmedia media made, but startosinstall/GUI both fail OSInstallerSetup error 701 (payload dmg not located). |
+| Sierra 10.12 | OK 460M | FAIL | not completed | iMac17,1/Skylake, MacBookPro9,2/IvyBridge, quirks/kext/vmware-svga variants all stop at gIOScreenLockState 3; no Recovery GUI. Official InstallOS.dmg acquired, install not started. |
+| El Capitan 10.11.6 | OK 456M | OK (GUI) | **OK, desktop + Terminal** | Official InstallMacOSX.dmg, OSInstall.mpkg to JHFS+ target, exit 0; en0 DHCP + ping OK. SSH banner unverified. |
 | Yosemite 10.10 | OK 484M | FAIL, stopped by user instruction | not run | LoadImage failed / picker reboot loop. DmgLoading Any/Disabled, OpenPartitionDxe, FixupAppleEfiImages, GPT HFS repack, Skylake/Haswell/Penryn all failed to reach Recovery GUI; boot.efi direct exec reboots. Verification paused 2026-12-12, do not restart until instructed. |
-| Mavericks 10.9 | OK 471M | FAIL, stopped | not run | Same APM DMG / picker loop class as Yosemite; verification paused by user instruction 2026-12-12. |
+| Mavericks 10.9 | OK 471M | FAIL, stopped | not run | GPT-repacked APM Recovery (iMac14,2/Haswell/EHCI) reaches kernelcache + root device uuid then stops; slide=0 gives StartImage failed - Aborted. Paused by user instruction 2026-12-12. |
 | Mountain Lion 10.8 | OK 437M | FAIL, not retried | not run | Penryn BdsDxe freeze / kernelcache read error 0x2. Paused with loop-class OSes. |
 | Lion 10.7 | OK 442M | FAIL, not retried | not run | Same as Mountain Lion. Paused. |
 
