@@ -77,12 +77,18 @@ def classify_account(text):
     if not text:
         return None
     # install.log accumulates across resume attempts: the LAST
-    # ACCOUNT_RC is the current attempt's verdict.
-    matches = list(re.finditer(r"ACCOUNT[ _]RC\s*[:=@]?\s*([0-9]+)",
-                               text.upper()))
+    # ACCOUNT_RC is the current attempt's verdict. The value must be
+    # on the same line: OCR renders "ACCOUNT_RC:0" as "ACCOUNT RC:@"
+    # and a following "lsm-setup" line would otherwise supply a
+    # bogus digit across the newline (verified 2026-12-12).
+    upper = text.upper()
+    matches = list(re.finditer(r"ACCOUNT[ _]RC[ \t]*[:=@]?[ \t]*([0-9]+)",
+                               upper))
     if matches:
         return "success" if matches[-1].group(1) == "0" else "failure"
-    if re.search(r"ACCOUNT[ _]RC\s*[:=@]\s*[^0-9\n]*[1-9]", text.upper()):
+    if re.search(r"ACCOUNT[ _]RC[ \t]*[:=@][ \t]*@?[ \t]*(\n|$)", upper):
+        return "success"
+    if re.search(r"ACCOUNT[ _]RC[ \t]*[:=@][ \t]*[^0-9\n]*[1-9]", upper):
         return "failure"
     return None
 
