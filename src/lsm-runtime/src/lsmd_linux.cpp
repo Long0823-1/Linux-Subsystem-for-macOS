@@ -206,7 +206,15 @@ struct Daemon{
  lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
  Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;ExportJob export_job;std::thread export_thread;
  std::atomic<int> next_job{1};
- std::mutex mu;
+ std::recursive_mutex mu;
+ // HTTP handlers run on detached threads but share cfg/settings/
+ // provisioner state. Serializing handle() (and the idle tick)
+ // prevents concurrent build_cfg() assignments from corrupting
+ // cfg strings (measured 2026-12-12: lsmd SIGABRT in malloc
+ // during a VM switch, with several handler threads in
+ // build_cfg/icon_png at once).
+ std::recursive_mutex state_mu;
+ std::recursive_mutex cfg_mu;
  // USB passthrough: persistent selection (key -> display name),
  // devices currently added to the running QEMU (key -> qid), the
  // last attach error per key, and per-key retry backoff so a device
@@ -275,6 +283,7 @@ struct Daemon{
    if(ec){fs::remove(tmp,ec);}
  }
  void build_cfg(){
+   std::lock_guard<std::recursive_mutex> cfg_lk(cfg_mu);
    cfg=lsm::core::VmConfig{};cfg.vcpus=settings.cpus;cfg.ram_mb=settings.ram_mb;
    cfg.name=(!settings.current_vm.empty()&&settings.current_vm.size()<=63&&
      settings.current_vm.front()!='-'&&settings.current_vm.front()!='.'&&
@@ -711,11 +720,11 @@ struct Daemon{
    if(!webdav->start(err))std::cerr<<"[lsmd] webdav: "<<err<<"\n";
  }
  std::string apps_json(const std::string& name){
-   std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();return reg.to_json();
+   std::lock_guard<std::recursive_mutex> lk(mu);auto reg=apps_for(name);reg.load();return reg.to_json();
  }
  std::string apps_status_json(const std::string& name){
    build_cfg();
-   std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();
+   std::lock_guard<std::recursive_mutex> lk(mu);auto reg=apps_for(name);reg.load();
    std::string last;int icons=0;
    for(auto&app:reg.list()){
      if(app.last_synced_at>last)last=app.last_synced_at;
@@ -734,7 +743,7 @@ struct Daemon{
  std::string icon_png(const std::string& name,const std::string& id){
    lsm::runtime::AppBundleInfo info;bool found=false;
    auto reg=apps_for(name);
-   {std::lock_guard<std::mutex> lk(mu);reg.load();found=reg.find(id,info);}
+   {std::lock_guard<std::recursive_mutex> lk(mu);reg.load();found=reg.find(id,info);}
    fs::path out=fs::path(reg.icon_cache_dir())/(id+".png");
    if(found&&!info.icon_path.empty()&&fs::exists(info.icon_path)){
      if(fs::path(info.icon_path).extension()==".png")return read_file(info.icon_path);
@@ -825,7 +834,7 @@ struct Daemon{
      build_cfg();
    }
    lsm::runtime::AppBundleInfo info;bool found=false;
-   {std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();found=reg.find(id,info);}
+   {std::lock_guard<std::recursive_mutex> lk(mu);auto reg=apps_for(name);reg.load();found=reg.find(id,info);}
    if(!found){err="App is not registered in "+name+": "+id+". Use Refresh apps in Mac Apps to fetch that VM's installed list.";return false;}
    if(bridge.is_connected()&&bridge_vm_name!=name){
      err="The guest agent is connected to "+bridge_vm_name+
@@ -878,6 +887,7 @@ struct Daemon{
    std::thread([this,info,name]{
      auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(4);
      while(std::chrono::steady_clock::now()<deadline){
+       {std::lock_guard<std::recursive_mutex> state_lk(state_mu);
        build_cfg();
        if(cfg.name!=name||bridge_vm_name!=name)return; // switched away
        if(settings.display_mode=="window")ensure_compositor();
@@ -885,6 +895,7 @@ struct Daemon{
        if(bridge_for(name)&&bridge.agent_ready()&&send_launch_app(info)){
          daemon_log("launch_app: sent "+info.id+" after guest agent connected");
          return;
+       }
        }
        std::this_thread::sleep_for(std::chrono::seconds(2));
      }
@@ -906,11 +917,11 @@ struct Daemon{
        info.source="builtin";
        fs::path cached=fs::path(reg.icon_cache_dir())/(info.id+".png");
        if(fs::exists(cached)){info.icon_path=cached.string();info.icon_source="guest";}
-       {std::lock_guard<std::mutex> lk(mu);reg.load();reg.upsert(info);ok=reg.save();}
+       {std::lock_guard<std::recursive_mutex> lk(mu);reg.load();reg.upsert(info);ok=reg.save();}
        if(!ok)err="could not save app registry";
      }else{
        {std::lock_guard<std::mutex> lk(install.mu);install.percent=35;install.stage="Installing";}
-       {std::lock_guard<std::mutex> lk(mu);reg.load();ok=reg.register_app(path,info,err);}
+       {std::lock_guard<std::recursive_mutex> lk(mu);reg.load();ok=reg.register_app(path,info,err);}
      }
      if(ok){
        std::string icon=(fs::path(reg.icon_cache_dir())/(info.id+".png")).string();
@@ -982,6 +993,7 @@ struct Daemon{
  // the VM that was current when per-VM libraries first ran, never
  // copied into other VMs.
  lsm::runtime::AppRegistry apps_for(const std::string& name){
+   std::lock_guard<std::recursive_mutex> lk(mu);
    build_cfg();
    lsm::runtime::migrate_legacy_app_registry(root,cfg.name);
    return lsm::runtime::AppRegistry(lsm::runtime::app_registry_path(root,name));
@@ -1205,9 +1217,11 @@ struct Daemon{
    std::string name=vm_name.empty()?cfg.name:vm_name;
    std::thread([this,name]{
      for(int i=0;i<40&&!g_stop;++i){
-       bool window_mode=name==cfg.name
+       bool window_mode;
+       {std::lock_guard<std::recursive_mutex> state_lk(state_mu);
+        window_mode=name==cfg.name
          ? settings.display_mode=="window"
-         : vm_display_mode(name,false,false)=="window";
+         : vm_display_mode(name,false,false)=="window";}
        if(!window_mode)return;
        desktop_window_set_visible(false,false,name);
        std::this_thread::sleep_for(
@@ -1706,9 +1720,11 @@ struct Daemon{
      };
      lsm::runtime::VmImportResult res;std::string err;
      if(!lsm::runtime::vm_import_copy(cand,root,opt,res,err)){fail(err);return;}
-     settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
-     settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
-     save_settings();build_cfg();update_env_file("LSM_VM_NAME",name);
+     {std::lock_guard<std::recursive_mutex> state_lk(state_mu);
+      settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
+      settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
+      save_settings();build_cfg();}
+     update_env_file("LSM_VM_NAME",name);
      if(display=="desktop")compositor.set_windows_visible(false);
      import_set(5,"macos-install","Applying OpenCore options",
                 csr.temporary?"csr/boot-args apply temporarily and are restored after first boot"
@@ -2074,9 +2090,10 @@ struct Daemon{
       provisioner.reims_argv({"set",name,"--cpus",std::to_string(cpus),
         "--memory",std::to_string(memory)+"M",
         "--ssh-port",std::to_string(cfg.ssh_forward_port)},&out);}
-     settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
-     settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
-     save_settings();save_vm_display_mode(name,display);build_cfg();
+     {std::lock_guard<std::recursive_mutex> state_lk(state_mu);
+      settings.current_vm=name;settings.cpus=static_cast<uint32_t>(cpus);
+      settings.ram_mb=static_cast<uint32_t>(memory);settings.display_mode=display;
+      save_settings();save_vm_display_mode(name,display);build_cfg();}
      update_env_file("LSM_VM_NAME",name);
      if(display=="desktop")compositor.set_windows_visible(false);
      import_set(5,"macos-install","Applying OpenCore options",
@@ -2159,6 +2176,7 @@ struct Daemon{
    }
  }
  std::string handle(const std::string& method,const std::string& path,const std::string& query,std::string body,int& code,std::string& type){
+   std::lock_guard<std::recursive_mutex> state_lk(state_mu);
    code=200;type="application/json; charset=utf-8";
    auto file_resp=[&](const std::string& name,const std::string& ct){
      std::string data=read_file(fs::path(ui_dir)/name);type=ct;
@@ -3008,7 +3026,7 @@ struct Daemon{
          " yet. Start that VM and use Repair guest integration, or enable Remote Login in it. Cached apps for "+name+" remain available.");
      }
      int synced=0;std::string err;bool ok=false;
-     {std::lock_guard<std::mutex> lk(mu);
+     {std::lock_guard<std::recursive_mutex> lk(mu);
       auto reg=apps_for(name);
       ok=lsm::runtime::sync_guest_apps(reg,port,target,key,synced,err);}
      if(!ok){code=409;return err_json(err);}
@@ -3021,7 +3039,7 @@ struct Daemon{
      if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
      auto reg=apps_for(name);
      lsm::runtime::AppBundleInfo info;bool found=false;
-     {std::lock_guard<std::mutex> lk(mu);reg.load();found=reg.find(body,info);}
+     {std::lock_guard<std::recursive_mutex> lk(mu);reg.load();found=reg.find(body,info);}
      if(!found){code=404;return err_json("app is not registered in "+name+" yet; refresh apps first");}
      std::string icon=info.icon_path;
      if(icon.empty()||!fs::exists(icon)){
@@ -3037,7 +3055,7 @@ struct Daemon{
      std::string name=apps_vm();
      if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
      bool ok=false;
-     {std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();ok=reg.remove_app(body);}
+     {std::lock_guard<std::recursive_mutex> lk(mu);auto reg=apps_for(name);reg.load();ok=reg.remove_app(body);}
      if(ok)lsm::runtime::remove_app_shortcuts("",body,name);
      return ok_json(ok,",\"vm_name\":\""+esc(name)+"\"");
    }
@@ -3512,6 +3530,7 @@ struct Daemon{
      for(int i=0;i<20&&!g_stop;++i)
        std::this_thread::sleep_for(std::chrono::milliseconds(100));
      if(g_stop)break;
+     std::lock_guard<std::recursive_mutex> state_lk(state_mu);
      // Force a resend every tick (2 s): a restarted guest agent
      // resets its capture density to 1.0, and a fast restart can
      // slip past the disconnect check, leaving frames at nominal
