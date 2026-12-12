@@ -140,6 +140,10 @@ private:
 
     // first-boot setup helpers
     bool make_payload(std::string& dir, std::string& err);
+    // Temporarily shows the OpenCore picker so Recovery can be selected.
+    struct RecoveryPicker { bool changed = false; bool orig_show = false; int orig_timeout = 5; };
+    void show_recovery_picker(RecoveryPicker& picker);
+    void restore_recovery_picker(RecoveryPicker& picker);
     bool boot_into_recovery();      // OpenCore Cmd+R hotkey, then Terminal (Shift+Cmd+T)
     bool restart_vm();              // power off, wait for QEMU to be gone, start (retried)
     struct SetupLock {              // runtime\config\setup-running while setup drives the VM
