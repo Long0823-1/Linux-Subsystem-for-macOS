@@ -517,9 +517,59 @@ void AppRegistry::upsert(const AppBundleInfo& info) {
 
 std::string AppRegistry::icon_cache_dir() const {
     namespace fs = std::filesystem;
-    fs::path parent = fs::path(storage_file_).parent_path();
+    fs::path file(storage_file_);
+    fs::path parent = file.parent_path();
+    // Per-VM library config/apps/<vm>.json -> config/apps/<vm>/icons.
+    if (parent.filename() == "apps" && parent.parent_path().filename() == "config")
+        return (parent / file.stem() / "icons").string();
     if (parent.filename() == "config") parent = parent.parent_path();
     return (parent / "apps" / "icons").string();
+}
+
+std::string app_registry_path(const std::string& root, const std::string& vm_name) {
+    namespace fs = std::filesystem;
+    return (fs::path(root) / "runtime" / "config" / "apps" / (vm_name + ".json")).string();
+}
+
+std::string legacy_app_registry_owner(const std::string& root) {
+    namespace fs = std::filesystem;
+    std::ifstream f(fs::path(root) / "runtime" / "config" / "apps" / ".legacy-owner");
+    std::string owner;
+    std::getline(f, owner);
+    while (!owner.empty() && (owner.back() == '\r' || owner.back() == '\n' || owner.back() == ' '))
+        owner.pop_back();
+    return owner;
+}
+
+bool migrate_legacy_app_registry(const std::string& root, const std::string& owner_vm) {
+    namespace fs = std::filesystem;
+    if (owner_vm.empty()) return false;
+    fs::path legacy = fs::path(root) / "runtime" / "config" / "apps.json";
+    std::error_code ec;
+    if (!fs::is_regular_file(legacy, ec)) return true;
+    std::string recorded = legacy_app_registry_owner(root);
+    if (!recorded.empty() && recorded != owner_vm) return true;  // already assigned
+    fs::path dest(app_registry_path(root, owner_vm));
+    if (!fs::exists(dest, ec)) {
+        AppRegistry old(legacy.string());
+        old.load();
+        AppRegistry mine(dest.string());
+        fs::create_directories(mine.icon_cache_dir(), ec);
+        for (auto app : old.list()) {
+            if (!app.icon_path.empty() && fs::is_regular_file(app.icon_path, ec)) {
+                fs::path icon = fs::path(mine.icon_cache_dir()) / (app.id + ".png");
+                fs::copy_file(app.icon_path, icon, fs::copy_options::overwrite_existing, ec);
+                if (!ec) app.icon_path = icon.string();
+                ec.clear();
+            }
+            mine.upsert(app);
+        }
+        if (!mine.save()) return false;
+    }
+    fs::create_directories(dest.parent_path(), ec);
+    std::ofstream marker(dest.parent_path() / ".legacy-owner", std::ios::trunc);
+    marker << owner_vm << "\n";
+    return static_cast<bool>(marker);
 }
 
 } // namespace lsm::runtime

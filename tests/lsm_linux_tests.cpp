@@ -888,6 +888,45 @@ int main(){
    // Switching to a VM that does not exist returns to setup-required.
    prov.set_vm_name("no-such-vm");
    CHECK(prov.snapshot().state==lsm::runtime::ProvState::Idle);
+   // ...but vm_exists is the global runtime-installed verdict: a
+   // failed additional VM must not mark the existing Tahoe as
+   // not installed (user report 2026-12-12, Mac apps 67 + Set up now).
+   std::string pj2=prov.to_json();
+   CHECK(pj2.find("\"vm_exists\":true")!=std::string::npos);
+   CHECK(pj2.find("\"job_vm_exists\":false")!=std::string::npos);
+ }
+
+ // Per-VM Mac Apps libraries: legacy single library migrates to its
+ // owner VM only; other VMs start empty and never mix apps/icons.
+ {
+   using namespace lsm::runtime;
+   auto aroot=root/"per-vm-apps";
+   auto cfgdir=aroot/"runtime/config";
+   fs::create_directories(cfgdir);
+   fs::create_directories(aroot/"runtime/apps/icons");
+   {std::ofstream(aroot/"runtime/apps/icons/com.example.TahoeOnly.png")<<"png";}
+   AppRegistry legacy((cfgdir/"apps.json").string());
+   AppBundleInfo a; a.id="com.example.TahoeOnly"; a.name="TahoeOnly";
+   a.bundle_path="/Applications/TahoeOnly.app"; a.source="guest";
+   a.icon_path=(aroot/"runtime/apps/icons/com.example.TahoeOnly.png").string();
+   legacy.upsert(a); CHECK(legacy.save());
+   CHECK(migrate_legacy_app_registry(aroot.string(),"Tahoe"));
+   CHECK(legacy_app_registry_owner(aroot.string())=="Tahoe");
+   AppRegistry tahoe(app_registry_path(aroot.string(),"Tahoe"));
+   CHECK(tahoe.load()); CHECK(tahoe.list().size()==1);
+   CHECK(tahoe.list()[0].icon_path.find("apps/Tahoe/icons")!=std::string::npos);
+   CHECK(fs::exists(tahoe.list()[0].icon_path));
+   // Migrating again for another VM must not copy Tahoe's apps.
+   CHECK(migrate_legacy_app_registry(aroot.string(),"GoldenGate"));
+   AppRegistry gg(app_registry_path(aroot.string(),"GoldenGate"));
+   CHECK(gg.load()); CHECK(gg.list().empty());
+   CHECK(gg.icon_cache_dir().find("apps/GoldenGate/icons")!=std::string::npos);
+   AppBundleInfo b; b.id="com.example.GgOnly"; b.name="GgOnly";
+   b.bundle_path="/Applications/GgOnly.app"; b.source="guest";
+   gg.upsert(b); CHECK(gg.save());
+   AppRegistry tahoe2(app_registry_path(aroot.string(),"Tahoe"));
+   CHECK(tahoe2.load()); CHECK(tahoe2.list().size()==1);
+   CHECK(tahoe2.list()[0].id=="com.example.TahoeOnly");
  }
 
  // Fresh-install pre-input: free choice preserved, validation before install,

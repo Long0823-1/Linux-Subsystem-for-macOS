@@ -396,7 +396,11 @@ bool sync_guest_apps(AppRegistry& registry, int ssh_port,
   for (const auto& old : registry.list()) {
     if (old.source == "guest" && !current_ids.count(old.id)) {
       registry.remove_app(old.id);
-      remove_app_shortcuts(old.name, old.id);
+      // Registry file is config/apps/<vm>.json for per-VM libraries.
+      std::string vm_name = fs::path(registry.storage_file()).stem().string();
+      if (fs::path(registry.storage_file()).parent_path().filename() != "apps")
+        vm_name.clear();
+      remove_app_shortcuts(old.name, old.id, vm_name);
     }
   }
   if (!registry.save()) {

@@ -766,6 +766,11 @@ body.dropping .drop-card .arrow { animation: nudge 1.2s var(--ease) infinite; }
 /* ---------- installed apps toolbar ---------- */
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .apps-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 18px 28px 0; }
+.apps-vm-picker select {
+  padding: 11px 14px; border-radius: 999px;
+  border: 1px solid var(--line, rgba(170,185,220,.25)); background: var(--hover, rgba(255,255,255,.06));
+  color: inherit; font: inherit; outline: none;
+}
 .apps-search { flex: 1 1 280px; max-width: 520px; }
 .apps-search input {
   width: 100%; box-sizing: border-box; padding: 11px 14px; border-radius: 999px;

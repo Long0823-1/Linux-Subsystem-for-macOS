@@ -68,8 +68,12 @@ bool setup_not_needed(int port) {
     if (r->error() == QNetworkReply::NoError) {
         QJsonObject o = QJsonDocument::fromJson(r->readAll()).object();
         const QString state = o.value("state").toString();
+        // A failed additional-VM import/install (mode=import) does
+        // not make setup needed again when a VM already exists; a
+        // failed fresh install still resumes through the wizard.
         not_needed = o.value("vm_exists").toBool() &&
-                     !o.value("busy").toBool() && state != "failed";
+                     !o.value("busy").toBool() &&
+                     (state != "failed" || o.value("mode").toString() == "import");
     }
     r->deleteLater();
     return not_needed;

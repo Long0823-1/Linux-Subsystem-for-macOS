@@ -185,7 +185,7 @@ struct Settings{
  std::vector<std::string> preserved_lines; // unknown keys/comments from newer/older versions
 };
 struct InstallJob{
- std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error;
+ std::mutex mu;int job=0;bool running=false,done=false,ok=false,opens=true;int percent=0;std::string stage,file,error,vm_name;
  std::vector<lsm::runtime::AppBundleInfo> apps;
 };
 struct ExportJob{
@@ -200,7 +200,8 @@ struct ImportJob{
 struct Daemon{
  std::string root,ui_dir;
  lsm::core::VmManager vm;lsm::core::VmConfig cfg;
- lsm::runtime::Provisioner provisioner;lsm::runtime::Updater updater;lsm::runtime::AppRegistry apps;
+ lsm::runtime::Provisioner provisioner;lsm::runtime::Updater updater;
+ std::string bridge_vm_name; // VM whose guest agent owns the bridge/rootless windows
  lsm::compositor::RootlessCompositor compositor;lsm::services::ClipboardBridge clipboard;lsm::services::WasapiAudioBridge audio;
  lsm::runtime::GuestBridge bridge;std::unique_ptr<lsm::runtime::WebDavServer> webdav;
  Settings settings;InstallJob install;ImportJob import_job;std::thread import_thread;ExportJob export_job;std::thread export_thread;
@@ -221,7 +222,7 @@ struct Daemon{
  std::atomic<int> desktop_window_script_seq{0};
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
-   load_settings();build_cfg();load_usb_selection();
+   load_settings();build_cfg();bridge_vm_name=cfg.name;load_usb_selection();
  }
  fs::path config_dir()const{return fs::path(root)/"runtime"/"config";}
  void load_settings(){
@@ -583,7 +584,10 @@ struct Daemon{
      compositor.set_windows_visible(false);
      return false;
    }
-   compositor.set_windows_visible(true);
+   build_cfg();
+   // Rootless windows belong to the bridge VM: only show them while
+   // that VM is the selected one.
+   compositor.set_windows_visible(bridge_vm_name==cfg.name);
    // The daemon tick and HTTP handlers both call this; concurrent
    // stop/start raced on the compositor pump thread assignment and
    // terminated the daemon on backend switch.
@@ -694,7 +698,7 @@ struct Daemon{
  }
  void start_services(){
    std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
-   apps.load();
+   build_cfg();lsm::runtime::migrate_legacy_app_registry(root,cfg.name);
    std::string err;
    compositor.set_windows_visible(settings.display_mode=="window");
    ensure_no_focus_steal();
@@ -706,28 +710,32 @@ struct Daemon{
    if(fs::exists(config_dir()/"share-off"))webdav->set_enabled(false);
    if(!webdav->start(err))std::cerr<<"[lsmd] webdav: "<<err<<"\n";
  }
- std::string apps_json(){
-   std::lock_guard<std::mutex> lk(mu);apps.load();return apps.to_json();
+ std::string apps_json(const std::string& name){
+   std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();return reg.to_json();
  }
- std::string apps_status_json(){
-   std::lock_guard<std::mutex> lk(mu);apps.load();
+ std::string apps_status_json(const std::string& name){
+   build_cfg();
+   std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();
    std::string last;int icons=0;
-   for(auto&app:apps.list()){
+   for(auto&app:reg.list()){
      if(app.last_synced_at>last)last=app.last_synced_at;
      if(!app.icon_path.empty()&&fs::exists(app.icon_path))++icons;
    }
    std::ostringstream o;
-   o<<"{\"ok\":true,\"count\":"<<apps.list().size()
+   o<<"{\"ok\":true,\"vm_name\":\""<<esc(name)<<"\""
+    <<",\"current\":"<<(name==cfg.name?"true":"false")
+    <<",\"count\":"<<reg.list().size()
     <<",\"icon_count\":"<<icons
     <<",\"last_synced_at\":\""<<esc(last)<<"\""
-    <<",\"guest_connected\":"<<(bridge.is_connected()?"true":"false")
-    <<",\"cache_available\":"<<(apps.list().empty()?"false":"true")<<"}";
+    <<",\"guest_connected\":"<<(bridge_for(name)?"true":"false")
+    <<",\"cache_available\":"<<(reg.list().empty()?"false":"true")<<"}";
    return o.str();
  }
- std::string icon_png(const std::string& id){
+ std::string icon_png(const std::string& name,const std::string& id){
    lsm::runtime::AppBundleInfo info;bool found=false;
-   {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
-   fs::path out=fs::path(apps.icon_cache_dir())/(id+".png");
+   auto reg=apps_for(name);
+   {std::lock_guard<std::mutex> lk(mu);reg.load();found=reg.find(id,info);}
+   fs::path out=fs::path(reg.icon_cache_dir())/(id+".png");
    if(found&&!info.icon_path.empty()&&fs::exists(info.icon_path)){
      if(fs::path(info.icon_path).extension()==".png")return read_file(info.icon_path);
      if(!fs::exists(out))lsm::runtime::convert_icns_to_ico(info.icon_path,out.string());
@@ -810,11 +818,21 @@ struct Daemon{
        lsm::proto::MsgType::LaunchApp,payload.data(),
        static_cast<uint32_t>(payload.size()));
  }
- bool launch_app(const std::string& id,std::string& err,std::string& hint){
-   lsm::runtime::AppBundleInfo info;bool found=false;
-   {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(id,info);}
-   if(!found){err="App is not registered: "+id+". Use Refresh apps in Mac Apps to fetch the installed list.";return false;}
+ bool launch_app(const std::string& name,const std::string& id,std::string& err,std::string& hint){
    build_cfg();
+   if(name!=cfg.name){
+     if(!select_vm(name,err))return false;
+     build_cfg();
+   }
+   lsm::runtime::AppBundleInfo info;bool found=false;
+   {std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();found=reg.find(id,info);}
+   if(!found){err="App is not registered in "+name+": "+id+". Use Refresh apps in Mac Apps to fetch that VM's installed list.";return false;}
+   if(bridge.is_connected()&&bridge_vm_name!=name){
+     err="The guest agent is connected to "+bridge_vm_name+
+         ". Stop that VM before opening apps from "+name+".";
+     return false;
+   }
+   bridge_vm_name=name;
    settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
    if(settings.display_mode=="window"&&!ensure_compositor()){
      err="Window mode cannot show macOS apps because no Linux display (Wayland/X11) was found for the LSM daemon. Log in to the graphical desktop, then try again.";
@@ -827,7 +845,7 @@ struct Daemon{
    // after a VM stop (measured 2026-12-08: sent, no window, agent
    // connected later with nothing opened).
    if(settings.display_mode=="window")hide_desktop_window_soon();
-   if(bridge.agent_ready()&&send_launch_app(info))return true;
+   if(bridge_for(name)&&bridge.agent_ready()&&send_launch_app(info))return true;
 
    bool running=show_running(vm_show(cfg.name));
    if(!running){
@@ -857,12 +875,14 @@ struct Daemon{
    // Wait in the background for the logged-in guest agent, then launch.
    // The shortcut/Manager click must not need a second click after boot.
    hint="macOS is starting; "+info.name+" will open when the guest agent connects.";
-   std::thread([this,info]{
+   std::thread([this,info,name]{
      auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(4);
      while(std::chrono::steady_clock::now()<deadline){
+       build_cfg();
+       if(cfg.name!=name||bridge_vm_name!=name)return; // switched away
        if(settings.display_mode=="window")ensure_compositor();
        add_hostfwds();
-       if(bridge.agent_ready()&&send_launch_app(info)){
+       if(bridge_for(name)&&bridge.agent_ready()&&send_launch_app(info)){
          daemon_log("launch_app: sent "+info.id+" after guest agent connected");
          return;
        }
@@ -873,26 +893,27 @@ struct Daemon{
    }).detach();
    return true;
  }
- void install_async(const std::string& path,bool builtin){
+ void install_async(const std::string& name,const std::string& path,bool builtin){
    int job=next_job++;
    {std::lock_guard<std::mutex> lk(install.mu);install.job=job;install.running=true;install.done=false;install.ok=false;install.percent=5;
-    install.stage="Getting ready";install.file=fs::path(path).filename().string();install.error.clear();install.apps.clear();install.opens=!builtin;}
-   std::thread([this,path,builtin,job]{
+    install.stage="Getting ready";install.file=fs::path(path).filename().string();install.error.clear();install.apps.clear();install.opens=!builtin;install.vm_name=name;}
+   std::thread([this,name,path,builtin,job]{
+     auto reg=apps_for(name);
      lsm::runtime::AppBundleInfo info;std::string err;bool ok=false;
      if(builtin){
        info.bundle_path=path;info.name=fs::path(path).stem().string();info.id=builtin_id_for_path(path);
        if(info.id.empty())info.id="local.builtin."+info.name;
        info.source="builtin";
-       fs::path cached=fs::path(apps.icon_cache_dir())/(info.id+".png");
+       fs::path cached=fs::path(reg.icon_cache_dir())/(info.id+".png");
        if(fs::exists(cached)){info.icon_path=cached.string();info.icon_source="guest";}
-       {std::lock_guard<std::mutex> lk(mu);apps.load();apps.upsert(info);ok=apps.save();}
+       {std::lock_guard<std::mutex> lk(mu);reg.load();reg.upsert(info);ok=reg.save();}
        if(!ok)err="could not save app registry";
      }else{
        {std::lock_guard<std::mutex> lk(install.mu);install.percent=35;install.stage="Installing";}
-       {std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.register_app(path,info,err);}
+       {std::lock_guard<std::mutex> lk(mu);reg.load();ok=reg.register_app(path,info,err);}
      }
      if(ok){
-       std::string icon=(fs::path(apps.icon_cache_dir())/(info.id+".png")).string();
+       std::string icon=(fs::path(reg.icon_cache_dir())/(info.id+".png")).string();
        if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
        // No desktop shortcut on install/launch either: only the
        // Manager's per-app "Create desktop shortcut" creates one.
@@ -916,7 +937,7 @@ struct Daemon{
    std::lock_guard<std::mutex> lk(install.mu);std::ostringstream o;
    o<<"{\"job\":"<<install.job<<",\"running\":"<<(install.running?"true":"false")<<",\"done\":"<<(install.done?"true":"false")
     <<",\"ok\":"<<(install.ok?"true":"false")<<",\"opens\":"<<(install.opens?"true":"false")<<",\"percent\":"<<install.percent
-    <<",\"stage\":\""<<esc(install.stage)<<"\",\"file\":\""<<esc(install.file)<<"\",\"error\":\""<<esc(install.error)<<"\",\"apps\":[";
+    <<",\"stage\":\""<<esc(install.stage)<<"\",\"file\":\""<<esc(install.file)<<"\",\"error\":\""<<esc(install.error)<<"\",\"vm_name\":\""<<esc(install.vm_name)<<"\",\"apps\":[";
    for(size_t i=0;i<install.apps.size();++i){if(i)o<<',';o<<"{\"id\":\""<<esc(install.apps[i].id)<<"\",\"name\":\""<<esc(install.apps[i].name)<<"\"}";}
    o<<"]}";return o.str();
  }
@@ -956,6 +977,75 @@ struct Daemon{
  }
  fs::path vm_dir_for(const std::string& name)const{
    return fs::path(root)/"runtime"/"reims-ctl"/"vms"/name;
+ }
+ // Per-VM Mac Apps library. The legacy single library is migrated to
+ // the VM that was current when per-VM libraries first ran, never
+ // copied into other VMs.
+ lsm::runtime::AppRegistry apps_for(const std::string& name){
+   build_cfg();
+   lsm::runtime::migrate_legacy_app_registry(root,cfg.name);
+   return lsm::runtime::AppRegistry(lsm::runtime::app_registry_path(root,name));
+ }
+ bool vm_installed(const std::string& name)const{
+   std::error_code ec;
+   return fs::exists(vm_dir_for(name)/"disk.qcow2",ec)&&
+          fs::exists(vm_dir_for(name)/"opencore.qcow2",ec);
+ }
+ bool any_vm_installed()const{
+   std::error_code ec;
+   fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
+   for(auto&e:fs::directory_iterator(vms,ec))
+     if(e.is_directory(ec)&&fs::exists(e.path()/"disk.qcow2",ec))return true;
+   return false;
+ }
+ bool bridge_for(const std::string& name)const{
+   return bridge_vm_name==name&&bridge.is_connected();
+ }
+ int vm_ssh_port(const std::string& name){
+   long long port=0;
+   if(parse_ll(toml_value(read_file(vm_dir_for(name)/"vm.toml"),"ssh_port"),port)&&
+      port>0&&port<65536)return static_cast<int>(port);
+   build_cfg();
+   return name==cfg.name?cfg.ssh_forward_port:0;
+ }
+ bool guest_ssh_for(const std::string& name,std::string& target,std::string& key){
+   auto read_conf=[&](const fs::path& file){
+     std::istringstream is(read_file(file));std::string line;
+     while(std::getline(is,line)){
+       if(line.rfind("target=",0)==0)target=line.substr(7);
+       else if(line.rfind("key=",0)==0)key=line.substr(4);
+     }
+   };
+   read_conf(config_dir()/("guest-ssh-"+name+".conf"));
+   if(target.empty()&&lsm::runtime::legacy_app_registry_owner(root)==name)
+     read_conf(config_dir()/"guest-ssh.conf");
+   if(target.empty()){
+     build_cfg();
+     if(name==cfg.name&&lsm::runtime::legacy_app_registry_owner(root).empty())
+       read_conf(config_dir()/"guest-ssh.conf");
+   }
+   return !target.empty();
+ }
+ bool select_vm(const std::string& name,std::string& error){
+   build_cfg();
+   if(!valid_vm_name(name)){error="invalid VM name";return false;}
+   if(!fs::is_directory(vm_dir_for(name))){error="VM not found: "+name;return false;}
+   // Assign the legacy library to the outgoing current VM first.
+   lsm::runtime::migrate_legacy_app_registry(root,cfg.name);
+   if(name==cfg.name)return true;
+   settings.current_vm=name;
+   std::string saved=read_file(vm_dir_for(name)/"lsm-settings.conf");
+   if(saved.find("display_mode=desktop")!=std::string::npos)settings.display_mode="desktop";
+   else if(saved.find("display_mode=window")!=std::string::npos)settings.display_mode="window";
+   save_settings();build_cfg();
+   update_env_file("LSM_VM_NAME",name);
+   // Rootless windows belong to the bridge VM; never show them as
+   // the newly selected VM's apps.
+   // Hide (do not clear) the bridge VM's windows; switching back
+   // shows them again without needing an agent resync.
+   compositor.set_windows_visible(settings.display_mode=="window"&&bridge_vm_name==name);
+   daemon_log("selected VM: "+name);
+   return true;
  }
  std::map<std::string,std::string> parse_kv(const std::string& body)const{
    std::map<std::string,std::string> kv;std::istringstream is(body);std::string line;
@@ -1399,6 +1489,23 @@ struct Daemon{
    }
    std::vector<std::string> remaining=vm_names();
    std::string current=cfg.name;
+   {
+     // The deleted VM's app library, icons and shortcuts go with it;
+     // other VMs' libraries are untouched.
+     std::error_code ec;
+     auto reg=apps_for(name);reg.load();
+     for(auto& app:reg.list())
+       lsm::runtime::remove_app_shortcuts(app.name,app.id,name);
+     fs::remove(lsm::runtime::app_registry_path(root,name),ec);
+     fs::remove_all(config_dir()/"apps"/name,ec);
+     fs::remove(config_dir()/("guest-ssh-"+name+".conf"),ec);
+     if(lsm::runtime::legacy_app_registry_owner(root)==name){
+       fs::remove(config_dir()/"apps.json",ec);
+       fs::remove(config_dir()/"apps"/".legacy-owner",ec);
+       fs::remove(config_dir()/"guest-ssh.conf",ec);
+     }
+     if(bridge_vm_name==name)bridge_vm_name.clear();
+   }
    if(was_current){
      compositor.clear_windows();
      current=remaining.empty()?"":remaining.front();
@@ -1411,16 +1518,10 @@ struct Daemon{
      std::error_code ec;
      fs::remove(config_dir()/"fresh-install.state",ec);
      if(remaining.empty()){
-       // No VM remains: Mac Apps entries and their generated shortcuts
-       // would point at a deleted guest, so clear them. The Manager
-       // shortcut itself is kept.
-       std::lock_guard<std::mutex> lk(mu);
-       apps.load();
-       for(auto& app:apps.list())
-         lsm::runtime::remove_app_shortcuts(app.name,app.id);
+       // No VM remains: generated Mac-app shortcuts would point at a
+       // deleted guest, so clear them. The Manager shortcut is kept.
        lsm::runtime::remove_generated_app_shortcuts();
        fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
-       apps.load();
      }
      build_cfg();
      current=cfg.name;
@@ -1471,9 +1572,8 @@ struct Daemon{
      // choices over instead of silently resetting them.
      if(!fs::exists(config_dir()/"linux-settings.txt"))settings=keep;
      save_settings();
-     apps=lsm::runtime::AppRegistry(root+"/runtime/config/apps.json");
-     apps.load();
      build_cfg();
+     lsm::runtime::migrate_legacy_app_registry(root,cfg.name);
      lsm::core::save_lsm_root(root);
      update_env_file("LSM_ROOT",root);
      std::error_code ec;fs::create_directories(fs::path(old_root)/"runtime"/"config",ec);
@@ -1509,8 +1609,11 @@ struct Daemon{
     <<"\",\"error\":\""<<esc(import_job.error)
     <<"\",\"busy\":"<<(import_job.running?"true":"false")
     <<",\"running\":"<<(import_job.running?"true":"false")
-    <<",\"vm_exists\":"<<(fs::exists(vm_dir_for(import_job.vm_name)/"disk.qcow2")?"true":"false")
+    <<",\"vm_exists\":"<<(any_vm_installed()?"true":"false")
+    <<",\"job_vm_exists\":"<<(fs::exists(vm_dir_for(import_job.vm_name)/"disk.qcow2")?"true":"false")
     <<",\"platform\":\"linux\",\"mode\":\"import\",\"vm_name\":\""<<esc(import_job.vm_name)
+    <<",\"job_vm_name\":\""<<esc(import_job.vm_name)
+    <<",\"runtime_vm_name\":\""<<esc(cfg.name)
     <<"\",\"csr_pending_restore\":"<<(pending?"true":"false")<<"}";
    return o.str();
  }
@@ -2663,43 +2766,54 @@ struct Daemon{
        ",\"auto_run_in_macos\":false"
        ",\"install_routes\":[\"ssh: lsm guest-agent install (Remote Login + LSM_GUEST_SSH_TARGET)\",\"iso: double-click install.command on the LSM_AGENT volume\"]");
    }
+   if(method=="POST"&&path=="/api/vm/select"){
+     build_cfg();std::string name=query_get(query,"name");
+     if(name.empty())name=json_string(body,"name");
+     if(name.empty()){auto kv=parse_kv(body);name=kv["name"];}
+     std::string err;
+     if(!select_vm(name,err)){code=400;return err_json(err);}
+     build_cfg();
+     return ok_json(true,",\"current\":\""+esc(cfg.name)+"\"");
+   }
    if(path=="/api/vm/status"){
      build_cfg();
-     auto st=vm.status(bridge.is_connected());
-     std::string state=vm_state_name(st.state);
-     long long pid=st.pid;
-     bool qmp=st.qmp_reachable;
+     std::string name=query_get(query,"name");
+     if(name.empty())name=query_get(query,"vm");
+     if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     bool current=name==cfg.name;
+     auto st=vm.status(bridge_for(name));
+     std::string state="stopped";
+     long long pid=current?st.pid:0;
+     bool qmp=false;
      long long cpus=settings.cpus,memory=settings.ram_mb;
-     fs::path dir=vm_dir_for(cfg.name);
+     fs::path dir=vm_dir_for(name);
      std::string toml=read_file(dir/"vm.toml");
      long long parsed=0;
      if(parse_ll(toml_value(toml,"cpus"),parsed))cpus=parsed;
      if(parse_ll(toml_value(toml,"memory_mib"),parsed))memory=parsed;
-     if(pid==0&&fs::is_directory(dir)){
-       std::string show=vm_show(cfg.name);
-       if(show_running(show)){
-         state=bridge.is_connected()?"ready":"booting";
-         std::string pid_text=read_file(dir/"qemu.pid");
-         long long external_pid=0;
-         if(parse_ll(pid_text.substr(0,pid_text.find_first_of("\r\n")),external_pid)&&external_pid>0&&::kill(static_cast<pid_t>(external_pid),0)==0)
-           pid=external_pid;
+     bool installed=vm_installed(name);
+     bool running=fs::is_directory(dir)&&show_running(vm_show(name));
+     if(!installed&&!running)state="not_installed";
+     else if(running){
+       state=bridge_for(name)?"ready":"booting";
+       pid=vm_qemu_pid(name);
+       if(current){
          std::string resp;
          qmp=vm.send_qmp_command("{\"execute\":\"query-status\"}",resp);
-       }else if(!fs::exists(cfg.system_disk)){
-         state="not_installed";
-       }else if(state=="not_installed"){
-         // Disk exists but this daemon never started the VM (e.g. it
-         // stopped while lsmd was restarted): that is stopped, not
-         // not_installed.
-         state="stopped";
        }
-     }
+     }else state="stopped";
      std::ostringstream o;
-     o<<"{\"state\":\""<<state<<"\",\"pid\":"<<pid<<",\"exit_code\":"<<st.last_exit_code
-      <<",\"uptime_ms\":"<<st.uptime_ms<<",\"qmp_reachable\":"<<(qmp?"true":"false")
-      <<",\"guest_connected\":"<<(bridge.is_connected()?"true":"false")<<",\"open_windows\":"<<compositor.list_windows().size()
-      <<",\"last_error\":\""<<esc(st.last_error)<<"\",\"qemu_log_tail\":\""<<esc(vm.read_qemu_log_tail(25))
-      <<"\",\"vcpus\":"<<cpus<<",\"ram_mb\":"<<memory<<",\"working_set_mb\":0,\"platform\":\"linux\"}";return o.str();
+     o<<"{\"state\":\""<<state<<"\",\"vm_name\":\""<<esc(name)<<"\""
+      <<",\"current\":"<<(current?"true":"false")
+      <<",\"installed\":"<<(installed?"true":"false")
+      <<",\"pid\":"<<pid<<",\"exit_code\":"<<(current?st.last_exit_code:0)
+      <<",\"uptime_ms\":"<<(current?st.uptime_ms:0)<<",\"qmp_reachable\":"<<(qmp?"true":"false")
+      <<",\"guest_connected\":"<<(bridge_for(name)?"true":"false")
+      <<",\"open_windows\":"<<(bridge_for(name)?compositor.list_windows().size():0)
+      <<",\"last_error\":\""<<esc(current?st.last_error:"")<<"\""
+      <<",\"qemu_log_tail\":\""<<esc(current?vm.read_qemu_log_tail(25):"")<<"\""
+      <<",\"vcpus\":"<<cpus<<",\"ram_mb\":"<<memory<<",\"working_set_mb\":0,\"platform\":\"linux\"}";return o.str();
    }
    if(path=="/api/vm/log"){type="text/plain; charset=utf-8";return vm.read_qemu_log_tail(200);}
    if(path=="/api/vm/cmdline"){type="text/plain; charset=utf-8";build_cfg();return vm.build_qemu_command(cfg);}
@@ -2752,6 +2866,7 @@ struct Daemon{
    }
    if(method=="POST"&&path=="/api/vm/start"){
      build_cfg();
+     if(!bridge.is_connected()||bridge_vm_name==cfg.name)bridge_vm_name=cfg.name;
      settings.display_mode=vm_display_mode(cfg.name,false,settings.display_mode=="window");
      if(settings.display_mode=="window")ensure_compositor();
      else compositor.set_windows_visible(false);
@@ -2827,8 +2942,12 @@ struct Daemon{
      code=409;return err_json(err);
    }
    if(path=="/api/windows"||path=="/api/stream/windows"){
+     build_cfg();
+     std::string name=query_get(query,"vm");
+     if(name.empty())name=query_get(query,"name");
+     if(name.empty())name=cfg.name;
      if(settings.display_mode!="window"||!compositor.windows_visible())return "[]";
-     if(!bridge.is_connected()){compositor.clear_windows();return "[]";}
+     if(!bridge_for(name))return "[]";
      std::ostringstream o;o<<"[";bool first=true;
      for(auto&w:compositor.list_windows()){if(!first)o<<',';first=false;
        o<<"{\"window_id\":"<<w.window_id<<",\"pid\":"<<w.pid<<",\"title\":\""<<esc(w.title)<<"\",\"x\":"<<w.x<<",\"y\":"<<w.y
@@ -2838,52 +2957,89 @@ struct Daemon{
         <<",\"zoom\":"<<w.zoom<<",\"minimized\":"<<(w.minimized?"true":"false")<<",\"frame_width\":"<<w.frame_width<<",\"frame_height\":"<<w.frame_height<<"}";}
      o<<"]";return o.str();
    }
-   if(method=="GET"&&path=="/api/apps")return apps_json();
-   if(method=="GET"&&path=="/api/apps/status")return apps_status_json();
+   auto apps_vm=[&]{
+     build_cfg();
+     std::string name=query_get(query,"vm");
+     if(name.empty())name=query_get(query,"name");
+     if(name.empty())name=cfg.name;
+     return name;
+   };
+   if(method=="GET"&&path=="/api/apps"){
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     return apps_json(name);
+   }
+   if(method=="GET"&&path=="/api/apps/status"){
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     return apps_status_json(name);
+   }
    if(method=="GET"&&path=="/api/apps/icon"){
-     std::string png=icon_png(query_get(query,"id"));type="image/png";
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     std::string png=icon_png(name,query_get(query,"id"));type="image/png";
      if(png.empty()){code=404;type="text/plain";return {};}return png;
    }
-   if(method=="POST"&&(path=="/api/apps/install"||path=="/api/apps/import")){
+   if(method=="POST"&&(path=="/api/apps/install"||path=="/api/apps/import"||path=="/api/apps/add-builtin")){
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
      if(body.empty()){code=400;return err_json("path is required");}
-     install_async(body,false);std::lock_guard<std::mutex> lk(install.mu);return ok_json(true,",\"job\":"+std::to_string(install.job));
-   }
-   if(method=="POST"&&path=="/api/apps/add-builtin"){
-     if(body.empty()){code=400;return err_json("path is required");}
-     install_async(body,true);std::lock_guard<std::mutex> lk(install.mu);return ok_json(true,",\"job\":"+std::to_string(install.job));
+     install_async(name,body,path=="/api/apps/add-builtin");
+     std::lock_guard<std::mutex> lk(install.mu);
+     return ok_json(true,",\"job\":"+std::to_string(install.job)+",\"vm_name\":\""+esc(name)+"\"");
    }
    if(path=="/api/apps/install/status")return install_status_json();
    if(method=="POST"&&path=="/api/apps/launch"){
-     std::string err,hint;if(launch_app(body,err,hint))return ok_json(true,hint.empty()?"":",\"hint\":\""+esc(hint)+"\"");
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     std::string err,hint;
+     if(launch_app(name,body,err,hint))
+       return ok_json(true,",\"vm_name\":\""+esc(name)+"\""+(hint.empty()?"":",\"hint\":\""+esc(hint)+"\""));
      code=409;return err_json(err);
    }
-
    if(method=="POST"&&path=="/api/apps/sync-guest"){
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     int port=vm_ssh_port(name);
+     std::string target,key;
+     if(port<=0||!guest_ssh_for(name,target,key)){
+       code=409;
+       return err_json("App sync is not connected for "+name+
+         " yet. Start that VM and use Repair guest integration, or enable Remote Login in it. Cached apps for "+name+" remain available.");
+     }
      int synced=0;std::string err;bool ok=false;
-     {std::lock_guard<std::mutex> lk(mu);ok=lsm::runtime::sync_guest_apps(apps,cfg.ssh_forward_port,synced,err);}
+     {std::lock_guard<std::mutex> lk(mu);
+      auto reg=apps_for(name);
+      ok=lsm::runtime::sync_guest_apps(reg,port,target,key,synced,err);}
      if(!ok){code=409;return err_json(err);}
-     return ok_json(true,",\"synced\":"+std::to_string(synced)+",\"status\":"+apps_status_json());
+     return ok_json(true,",\"vm_name\":\""+esc(name)+"\",\"synced\":"+std::to_string(synced)+",\"status\":"+apps_status_json(name));
    }
    if(method=="POST"&&path=="/api/apps/shortcut"){
      // Explicit per-app request from the launcher: the only route
      // that places a macOS app shortcut on the Linux desktop.
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     auto reg=apps_for(name);
      lsm::runtime::AppBundleInfo info;bool found=false;
-     {std::lock_guard<std::mutex> lk(mu);apps.load();found=apps.find(body,info);}
-     if(!found){code=404;return err_json("app is not registered yet; refresh apps first");}
+     {std::lock_guard<std::mutex> lk(mu);reg.load();found=reg.find(body,info);}
+     if(!found){code=404;return err_json("app is not registered in "+name+" yet; refresh apps first");}
      std::string icon=info.icon_path;
      if(icon.empty()||!fs::exists(icon)){
-       fs::path cached=fs::path(apps.icon_cache_dir())/(info.id+".png");
+       fs::path cached=fs::path(reg.icon_cache_dir())/(info.id+".png");
        icon=fs::exists(cached)?cached.string():"";
      }
      std::string out;
-     if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out)){
+     if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out,name)){
        code=500;return err_json("could not create desktop shortcut");}
-     return ok_json(true,",\"path\":\""+esc(out)+"\"");
+     return ok_json(true,",\"path\":\""+esc(out)+"\",\"vm_name\":\""+esc(name)+"\"");
    }
    if(method=="POST"&&path=="/api/apps/remove"){
-     bool ok=false;{std::lock_guard<std::mutex> lk(mu);apps.load();ok=apps.remove_app(body);}
-     if(ok)lsm::runtime::remove_app_shortcuts("",body);
-     return ok_json(ok);
+     std::string name=apps_vm();
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     bool ok=false;
+     {std::lock_guard<std::mutex> lk(mu);auto reg=apps_for(name);reg.load();ok=reg.remove_app(body);}
+     if(ok)lsm::runtime::remove_app_shortcuts("",body,name);
+     return ok_json(ok,",\"vm_name\":\""+esc(name)+"\"");
    }
    if(method=="POST"&&path=="/api/dialog/pick-app"){
      std::string p=pick_path(false);
@@ -3248,7 +3404,8 @@ struct Daemon{
  void send_rootless_visible(){
    if(!bridge.is_connected())return;
    lsm::proto::RootlessVisibleEvent ev{};
-   ev.visible=settings.display_mode=="window"?1u:0u;
+   build_cfg();
+   ev.visible=(settings.display_mode=="window"&&bridge_vm_name==cfg.name)?1u:0u;
    bridge.send_frame(lsm::proto::Channel::Window,
      lsm::proto::MsgType::SetRootlessVisible,&ev,sizeof(ev));
  }

@@ -47,6 +47,7 @@ const SYSTEM_APP_IDS = new Set(SYSTEM_APPS.map((app) => app.id));
 
 const state = {
   apps: [], appsStatus: null, appsQuery: "", runtime: "unknown", setup: null, displayMode: "window", busy: new Set(), running: new Set(),
+  selectedVm: "", vms: [], appsFetchToken: 0,
   menuFor: null, install: null, lastJobSeen: 0, justInstalled: new Set(), glow: new Map(),
 };
 
@@ -56,6 +57,18 @@ async function api(path, opts = {}) {
   let body; try { body = JSON.parse(text); } catch { body = { raw: text }; }
   if (!r.ok && body && body.ok === undefined) body.ok = false;
   return body;
+}
+
+function vmQuery() {
+  return state.selectedVm ? `vm=${encodeURIComponent(state.selectedVm)}` : "";
+}
+function vmPath(path) {
+  const q = vmQuery();
+  return q ? `${path}${path.includes("?") ? "&" : "?"}${q}` : path;
+}
+function iconUrl(id, extra = "") {
+  const q = vmQuery();
+  return `${API}/api/apps/icon?id=${encodeURIComponent(id)}${q ? `&${q}` : ""}${extra}`;
 }
 
 // ---------- status pill ----------
@@ -76,6 +89,7 @@ function renderStatus() {
   let s = RUNTIME_COPY[state.runtime] || { tone: "idle", text: "Checking the runtime…" };
   if (state.setup && state.setup.running) s = { tone: "busy", text: state.setup.state === "downloading" ? "Downloading macOS…" : `Installing the runtime · ${Math.round(state.setup.percent || 0)}%` };
   if (state.runtime === "ready" && state.running.size) s = { tone: "ready", text: `Ready · ${state.running.size} open` };
+  if (state.selectedVm) s = { ...s, text: `${state.selectedVm} · ${s.text}` };
   const pill = $("status");
   pill.dataset.tone = s.tone;
   if ($("status-text").textContent !== s.text) $("status-text").textContent = s.text;
@@ -131,7 +145,7 @@ function makeTile(app, i, firstPaint) {
   node.title = [app.name, app.version, app.path || app.bundle_path].filter(Boolean).join(" · ");
   const img = node.querySelector("img");
   img.crossOrigin = "anonymous";
-  img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&v=${encodeURIComponent(app.last_synced_at || app.version || "")}`;
+  img.src = iconUrl(app.id, `&v=${encodeURIComponent(app.last_synced_at || app.version || "")}`);
   node.dataset.iconVersion = app.last_synced_at || app.version || "";
   img.onload = () => {
     img.hidden = false;
@@ -175,7 +189,7 @@ function syncTileState(node, app) {
       delete node.dataset.iconRetry;
       node.style.setProperty("--glow", sampleGlow(probe, app.id));
     };
-    probe.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&v=${encodeURIComponent(version)}&t=${Date.now()}`;
+    probe.src = iconUrl(app.id, `&v=${encodeURIComponent(version)}&t=${Date.now()}`);
   }
   const busy = state.busy.has(app.id);
   const running = state.running.has(app.name);
@@ -211,12 +225,13 @@ function renderAppsSyncState() {
   if (!el) return;
   const st = state.appsStatus || {};
   const when = st.last_synced_at ? new Date(st.last_synced_at).toLocaleString() : "";
+  const vmLabel = state.selectedVm ? `${state.selectedVm}: ` : "";
   const text = st.last_synced_at
-    ? `${st.count ?? state.apps.length} installed apps · ${st.icon_count ?? 0} icons · last fetched ${when}` +
+    ? `${vmLabel}${st.count ?? state.apps.length} installed apps · ${st.icon_count ?? 0} icons · last fetched ${when}` +
       (st.guest_connected ? "" : " · showing cache (guest not connected)")
     : state.apps.length
-      ? `${state.apps.length} cached apps · use Refresh apps to fetch the installed list and icons`
-      : "No cached apps yet · start macOS, then use Refresh apps";
+      ? `${vmLabel}${state.apps.length} cached apps · use Refresh apps to fetch the installed list and icons`
+      : `${vmLabel}No cached apps yet · start this VM, then use Refresh apps`;
   if (el.textContent !== text) el.textContent = text;
 }
 let lastAppsRenderKey = "";
@@ -224,7 +239,7 @@ function renderApps() {
   renderAppsSyncState();
   const shelf = $("shelf");
   const renderKey = JSON.stringify([
-    state.apps, state.appsQuery, [...state.busy], [...state.running],
+    state.selectedVm, state.apps, state.appsQuery, [...state.busy], [...state.running],
     state.install && state.install.running ? [state.install.file, state.install.percent, state.install.stage] : null,
   ]);
   if (renderKey === lastAppsRenderKey && shelf.dataset.painted) return;
@@ -301,7 +316,7 @@ function renderSystemApps(shelf) {
       img.alt = ""; fallback.textContent = initials(app.name);
       img.onload = () => { img.hidden = false; fallback.hidden = true; };
       img.onerror = () => { img.hidden = true; fallback.hidden = false; };
-      img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}`;
+      img.src = iconUrl(app.id);
       mini.dataset.id = app.id; mini.append(img, fallback);
       folder.querySelector(".folder-preview").appendChild(mini);
     }
@@ -334,7 +349,7 @@ function renderSystemApps(shelf) {
         img.src = probe.src; img.hidden = false;
         mini.querySelector("span").hidden = true;
       };
-      probe.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&ready=1`;
+      probe.src = iconUrl(app.id, "&ready=1");
     }
   }
   const folderNote = state.appsQuery
@@ -347,7 +362,7 @@ async function openApp(app) {
   if (state.busy.has(app.id)) return;
   state.busy.add(app.id); renderApps();
   try {
-    const r = await api("/api/apps/launch", { method: "POST", body: app.id });
+    const r = await api(vmPath("/api/apps/launch"), { method: "POST", body: app.id });
     if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
     else if (r.hint) toast(r.hint);
   } catch { toast("LSM's background service isn't responding. Close and reopen LSM.", "bad"); }
@@ -393,7 +408,7 @@ const BUILTIN_APPS = [
 async function addBuiltin(b) {
   if (state.install && state.install.running) { toast("Another app is being added. One moment."); return; }
   let r;
-  try { r = await api("/api/apps/add-builtin", { method: "POST", body: b.path }); }
+  try { r = await api(vmPath("/api/apps/add-builtin"), { method: "POST", body: b.path }); }
   catch { toast("LSM's background service isn't responding. Close and reopen LSM.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't add ${b.name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 5, stage: "Getting ready", file: b.path.split("/").pop() };
@@ -404,7 +419,7 @@ async function addBuiltin(b) {
 async function installFile(path) {
   const name = path.split(/[\\/]/).pop();
   let r;
-  try { r = await api("/api/apps/install", { method: "POST", body: path }); }
+  try { r = await api(vmPath("/api/apps/install"), { method: "POST", body: path }); }
   catch { toast("LSM's background service isn't responding. Close and reopen LSM.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't install ${name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 2, stage: "Getting ready", file: name };
@@ -418,7 +433,10 @@ async function pollInstall() {
   clearTimeout(installTimer);
   let s;
   try { s = await api("/api/apps/install/status"); } catch { s = null; }
-  if (s && s.job) {
+  if (s && s.job && s.vm_name && state.selectedVm && s.vm_name !== state.selectedVm) {
+    // Another VM's install job: never show it in this VM's library.
+    state.lastJobSeen = s.job;
+  } else if (s && s.job) {
     const wasRunning = state.install && state.install.running;
     if (s.running) { state.install = s; renderApps(); }
     else if (s.done && s.job !== state.lastJobSeen && (wasRunning || state.lastJobSeen)) {
@@ -502,7 +520,7 @@ $("menu").addEventListener("click", async (e) => {
   if (act === "shortcut") {
     // The only place a macOS app shortcut reaches the Linux
     // desktop: this explicit per-app request.
-    const r = await api("/api/apps/shortcut", { method: "POST", body: app.id });
+    const r = await api(vmPath("/api/apps/shortcut"), { method: "POST", body: app.id });
     if (r.ok) toast(`Desktop shortcut created for ${app.name}.`, "ok");
     else toast(r.error || `Couldn't create a shortcut for ${app.name}.`, "bad");
   }
@@ -513,7 +531,7 @@ $("menu").addEventListener("click", async (e) => {
                    { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)", fill: "forwards" });
       await new Promise((r) => setTimeout(r, 300));
     }
-    await api("/api/apps/remove", { method: "POST", body: app.id });
+    await api(vmPath("/api/apps/remove"), { method: "POST", body: app.id });
     toast(`Uninstalled ${app.name}.`);
     refreshApps();
   }
@@ -967,6 +985,8 @@ $("vm-add-install").onclick = async () => {
         // created name so Install cannot be pressed again by accident.
         vmAddNameEdited = false;
         await loadVmAddCatalog(true);
+        await loadVmPicker();
+        await switchVm(r.vm_name);
         await refreshVmSettings(r.vm_name);
       } else {
         $("vm-add-bar").hidden = true;
@@ -979,7 +999,10 @@ $("vm-add-install").onclick = async () => {
 
 $("open-vm-settings").onclick = () => setVmSettings(true);
 $("close-vm-settings").onclick = () => setVmSettings(false);
-$("vm-select").onchange = () => refreshVmSettings($("vm-select").value);
+$("vm-select").onchange = async () => {
+  await switchVm($("vm-select").value);
+  await refreshVmSettings($("vm-select").value);
+};
 $("vm-display-mode").onchange = async () => {
   const name = $("vm-select").value;
   const mode = $("vm-display-mode").value;
@@ -1369,8 +1392,11 @@ $("vm-delete").onclick = async () => {
     toast(r.remaining?.length
       ? `Deleted VM "${name}". Current VM is now "${r.current}".`
       : `Deleted VM "${name}". No VM remains.`, "ok");
+    state.selectedVm = r.current || "";
+    state.apps = []; state.appsStatus = null; lastAppsRenderKey = "";
+    await loadVmPicker();
     await refreshApps();
-    refreshRuntime();
+    await refreshRuntime();
     await refreshVmSettings(r.current || "");
   } catch (e) {
     toast(e.message || `Couldn't delete VM "${name}".`, "bad");
@@ -1642,13 +1668,82 @@ function toast(msg, tone = "") {
   toastTimer = setTimeout(() => (t.hidden = true), tone === "bad" ? 7000 : 4200);
 }
 
+// ---------- VM selection (Mac apps are per VM) ----------
+function renderVmPicker() {
+  const select = $("apps-vm-select");
+  if (!select) return;
+  const names = state.vms.map((vm) => vm.name);
+  if (select.dataset.names !== names.join("\n")) {
+    select.dataset.names = names.join("\n");
+    select.replaceChildren();
+    for (const vm of state.vms) {
+      const option = document.createElement("option");
+      option.value = vm.name;
+      option.textContent = vm.name;
+      select.appendChild(option);
+    }
+  }
+  select.hidden = state.vms.length < 2;
+  if (state.selectedVm) select.value = state.selectedVm;
+}
+async function loadVmPicker() {
+  try {
+    const list = await api("/api/vms");
+    if (list.ok && Array.isArray(list.vms)) {
+      state.vms = list.vms;
+      if (!state.selectedVm || !list.vms.some((vm) => vm.name === state.selectedVm))
+        state.selectedVm = list.current || list.vms[0]?.name || "";
+    }
+  } catch {}
+  renderVmPicker();
+}
+async function switchVm(name) {
+  if (!name || name === state.selectedVm) {
+    await refreshApps();
+    await refreshRuntime();
+    return;
+  }
+  const r = await api(`/api/vm/select?name=${encodeURIComponent(name)}`, { method: "POST", body: "{}" })
+    .catch(() => ({ ok: false }));
+  if (!r.ok) {
+    toast(r.error || `Couldn't switch to ${name}.`, "bad");
+    renderVmPicker();
+    return;
+  }
+  state.selectedVm = name;
+  // Clear the previous VM's library immediately: no mixed tiles,
+  // counts, icons or running marks while the new list loads.
+  state.apps = [];
+  state.appsStatus = null;
+  state.busy.clear();
+  state.running.clear();
+  state.install = null;
+  lastAppsRenderKey = "";
+  $("shelf").querySelectorAll(".tile").forEach((n) => n.remove());
+  $("system-apps-grid").replaceChildren();
+  delete $("shelf").dataset.painted;
+  renderVmPicker();
+  renderApps();
+  await loadVmPicker();
+  await Promise.all([refreshApps(), refreshRuntime()]);
+  const vmSelect = $("vm-select");
+  if (vmSelect && [...vmSelect.options].some((o) => o.value === name))
+    await refreshVmSettings(name);
+}
+$("apps-vm-select").onchange = () => switchVm($("apps-vm-select").value);
+
 // ---------- polling ----------
 async function refreshApps() {
+  const token = ++state.appsFetchToken;
+  const vm = state.selectedVm;
   try {
-    const [apps, status] = await Promise.all([api("/api/apps"), api("/api/apps/status")]);
+    const [apps, status] = await Promise.all([
+      api(vmPath("/api/apps")), api(vmPath("/api/apps/status"))]);
+    if (token !== state.appsFetchToken || vm !== state.selectedVm) return;
     state.apps = Array.isArray(apps) ? apps : [];
     state.appsStatus = status && status.ok ? status : null;
   } catch {
+    if (token !== state.appsFetchToken || vm !== state.selectedVm) return;
     // Keep the cached list on screen if the daemon is briefly unavailable.
     if (!Array.isArray(state.apps)) state.apps = [];
   }
@@ -1659,13 +1754,13 @@ async function syncGuestApps() {
   button.disabled = true;
   button.textContent = "Fetching…";
   try {
-    const r = await api("/api/apps/sync-guest", { method: "POST", body: "{}" });
+    const r = await api(vmPath("/api/apps/sync-guest"), { method: "POST", body: "{}" });
     if (!r.ok) {
       toast(`${r.error || "Couldn't fetch installed apps."} Showing cached apps.`, "bad");
       return;
     }
     await refreshApps();
-    toast(`Fetched ${r.synced} installed apps and icons.`, "ok");
+    toast(`Fetched ${r.synced} installed apps and icons for ${state.selectedVm}.`, "ok");
   } catch {
     toast("Couldn't fetch installed apps. Showing cached apps.", "bad");
   } finally {
@@ -1679,9 +1774,18 @@ $("apps-search").addEventListener("input", (e) => {
   renderApps();
 });
 async function refreshRuntime() {
+  const selected = state.selectedVm;
   try {
-    const [vm, setup, wins, display] = await Promise.all([api("/api/vm/status"), api("/api/provision/status"), api("/api/windows"), api("/api/settings/display-mode")]);
-    state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
+    const q = selected ? `?name=${encodeURIComponent(selected)}` : "";
+    const [vm, setup, wins, display] = await Promise.all([
+      api(`/api/vm/status${q}`), api("/api/provision/status"),
+      api(vmPath("/api/windows")), api("/api/settings/display-mode")]);
+    if (selected !== state.selectedVm) return;
+    // The selected VM's own status is authoritative. A failed
+    // additional-VM install (setup.vm_exists/job state) must never
+    // mark an installed, running VM as not installed.
+    state.runtime = vm.state || "unknown";
+    if (!state.selectedVm && vm.vm_name) state.selectedVm = vm.vm_name;
     state.setup = setup;
     if (display && (display.display_mode === "window" || display.display_mode === "desktop")) {
       state.displayMode = display.display_mode;
@@ -1723,8 +1827,7 @@ $("free-space").onclick = async () => {
   toast(r && r.ok ? "LSM will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
 };
 
-refreshApps();
-refreshRuntime();
+loadVmPicker().then(() => { refreshApps(); refreshRuntime(); });
 pollInstall();
 checkStorage();
 setInterval(() => { if (!document.hidden) refreshRuntime(); }, 5000);

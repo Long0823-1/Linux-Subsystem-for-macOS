@@ -28,12 +28,12 @@ bool isolated_instance(){
  return (std::getenv("LSM_ROOT")||(std::getenv("LSM_ROOT")?std::getenv("LSM_ROOT"):std::getenv("WSM_ROOT")))||(std::getenv("LSM_VM_NAME")||(std::getenv("LSM_VM_NAME")?std::getenv("LSM_VM_NAME"):std::getenv("WSM_VM_NAME")))||(std::getenv("LSM_SSH_PORT")||(std::getenv("LSM_SSH_PORT")?std::getenv("LSM_SSH_PORT"):std::getenv("WSM_SSH_PORT")))||
         (std::getenv("LSM_AGENT_PORT")||(std::getenv("LSM_AGENT_PORT")?std::getenv("LSM_AGENT_PORT"):std::getenv("WSM_AGENT_PORT")))||(std::getenv("LSM_MANAGER_PORT")||(std::getenv("LSM_MANAGER_PORT")?std::getenv("LSM_MANAGER_PORT"):std::getenv("WSM_MANAGER_PORT")))||(std::getenv("LSM_WEBDAV_PORT")||(std::getenv("LSM_WEBDAV_PORT")?std::getenv("LSM_WEBDAV_PORT"):std::getenv("WSM_WEBDAV_PORT")));
 }
-std::string env_prefix(){
- if(!isolated_instance())return {};
+std::string env_prefix(const std::string& vm_name=""){
+ if(!isolated_instance()&&vm_name.empty())return {};
  std::string o="/usr/bin/env";
  auto add=[&](const char* name,const std::string& value){o+=" ";o+=name;o+="=";o+=exec_quote(value);};
  add("LSM_ROOT",core::resolve_lsm_root());
- add("LSM_VM_NAME",core::resolve_vm_name());
+ add("LSM_VM_NAME",vm_name.empty()?core::resolve_vm_name():vm_name);
  add("LSM_SSH_PORT",std::to_string(core::resolve_ssh_port()));
  add("LSM_AGENT_PORT",std::to_string(core::resolve_agent_port()));
  add("LSM_MANAGER_PORT",std::to_string(core::resolve_manager_port()));
@@ -43,9 +43,11 @@ std::string env_prefix(){
  if(const char* v=std::getenv("XDG_DESKTOP_DIR");v&&*v)add("XDG_DESKTOP_DIR",v);
  return o+" ";
 }
-std::string shortcut_file(const std::string& bundle_id){
- if(!isolated_instance())return "lsm-"+slug(bundle_id)+".desktop";
- return "lsm-"+slug(core::resolve_vm_name())+"-"+slug(bundle_id)+".desktop";
+std::string shortcut_file(const std::string& bundle_id,const std::string& vm_name=""){
+ // Per-VM file: the same bundle id in two VMs gets two shortcuts,
+ // each launching its own VM. Empty vm_name keeps the legacy name.
+ if(vm_name.empty()&&!isolated_instance())return "lsm-"+slug(bundle_id)+".desktop";
+ return "lsm-"+slug(vm_name.empty()?core::resolve_vm_name():vm_name)+"-"+slug(bundle_id)+".desktop";
 }
 
 bool write_desktop_preserving(const fs::path& file,const std::string& generated){
@@ -87,11 +89,13 @@ bool write_desktop_preserving(const fs::path& file,const std::string& generated)
  fs::rename(tmp,file,ec);if(ec){fs::remove(tmp,ec);return false;}
  return true;
 }
-bool write_desktop(const fs::path& file,const std::string& name,const std::string& id,const std::string& icon){
+bool write_desktop(const fs::path& file,const std::string& name,const std::string& id,const std::string& icon,const std::string& vm_name=""){
  std::string launcher=launcher_path();
  std::string content="[Desktop Entry]\nType=Application\nVersion=1.0\nName="+desktop_escape(name)
-  +"\nComment=macOS app via Linux Subsystem for macOS\nExec="+env_prefix()+launcher+" "+exec_quote(id)
-  +"\nTerminal=false\nCategories=Utility;\nStartupWMClass=lsm-"+slug(id)+"\nX-LSM-Bundle-ID="+desktop_escape(id)+"\n";
+  +"\nComment=macOS app via Linux Subsystem for macOS"+(vm_name.empty()?"":" ("+desktop_escape(vm_name)+")")
+  +"\nExec="+env_prefix(vm_name)+launcher+" "+exec_quote(id)
+  +"\nTerminal=false\nCategories=Utility;\nStartupWMClass=lsm-"+slug(id)+"\nX-LSM-Bundle-ID="+desktop_escape(id)+"\n"
+  +(vm_name.empty()?"":"X-LSM-VM-Name="+desktop_escape(vm_name)+"\n");
  if(!icon.empty()&&fs::exists(icon))content+="Icon="+icon+"\n";
  return write_desktop_preserving(file,content);
 }
@@ -146,18 +150,25 @@ bool create_app_start_menu_shortcut(const std::string& app_name,const std::strin
  std::error_code ec;if(fs::is_directory(desktop_dir(),ec))write_desktop(desktop_dir()/file,app_name,bundle_id,icon_path);
  out_path=app_file.string();return ok;
 }
-bool create_app_desktop_shortcut(const std::string& app_name,const std::string& bundle_id,const std::string& icon_path,std::string& out_path){
+bool create_app_desktop_shortcut(const std::string& app_name,const std::string& bundle_id,const std::string& icon_path,std::string& out_path,const std::string& vm_name){
  // Only on explicit per-app request from the launcher/CLI. Desktop
  // folder only; existing files are updated preserving user keys.
  std::error_code ec;fs::create_directories(desktop_dir(),ec);
- fs::path file=desktop_dir()/shortcut_file(bundle_id);
- bool ok=write_desktop(file,app_name,bundle_id,icon_path);
+ fs::path file=desktop_dir()/shortcut_file(bundle_id,vm_name);
+ bool ok=write_desktop(file,app_name,bundle_id,icon_path,vm_name);
  if(ok)::chmod(file.c_str(),0755);
  out_path=file.string();return ok;
 }
-void remove_app_shortcuts(const std::string&,const std::string& bundle_id){
- std::string file=shortcut_file(bundle_id);std::error_code ec;
+void remove_app_shortcuts(const std::string&,const std::string& bundle_id,const std::string& vm_name){
+ std::error_code ec;
+ std::string file=shortcut_file(bundle_id,vm_name);
  fs::remove(applications_dir()/file,ec);fs::remove(desktop_dir()/file,ec);
+ if(!vm_name.empty()){
+  // Pre-per-VM shortcut for the same app: it pointed at the old
+  // single library, so it goes with this VM's entry.
+  std::string legacy="lsm-"+slug(bundle_id)+".desktop";
+  fs::remove(applications_dir()/legacy,ec);fs::remove(desktop_dir()/legacy,ec);
+ }
 }
 int remove_generated_app_shortcuts(){
  int removed=0;std::error_code ec;

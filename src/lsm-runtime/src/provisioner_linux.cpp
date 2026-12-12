@@ -262,7 +262,14 @@ std::string Provisioner::to_json() const {
  int64_t now=static_cast<int64_t>(std::time(nullptr));
  int64_t elapsed=s.started_epoch?std::max<int64_t>(0,now-s.started_epoch):0;
  int64_t stage_elapsed=s.stage_started_epoch?std::max<int64_t>(0,now-s.stage_started_epoch):0;
- bool vm_exists=fs::exists(fs::path(vm_dir_)/"disk.qcow2");
+ bool job_vm_exists=fs::exists(fs::path(vm_dir_)/"disk.qcow2");
+ bool vm_exists=job_vm_exists;
+ if(!vm_exists){
+   std::error_code ec;
+   fs::path vms=fs::path(root_)/"runtime"/"reims-ctl"/"vms";
+   for(auto&e:fs::directory_iterator(vms,ec))
+     if(e.is_directory(ec)&&fs::exists(e.path()/"disk.qcow2",ec)){vm_exists=true;break;}
+ }
  std::ostringstream o;
  o<<"{\"state\":\""<<prov_state_name(s.state)<<"\",\"percent\":"<<s.percent
   <<",\"stage\":\""<<s.stage<<"\",\"stage_index\":"<<s.stage_index
@@ -276,6 +283,7 @@ std::string Provisioner::to_json() const {
   <<"\",\"detail\":\""<<esc(s.detail)<<"\",\"error\":\""<<esc(s.error)
   <<"\",\"busy\":"<<(busy()?"true":"false")<<",\"running\":"<<(busy()?"true":"false")
   <<",\"vm_exists\":"<<(vm_exists?"true":"false")
+  <<",\"job_vm_exists\":"<<(job_vm_exists?"true":"false")
   <<",\"platform\":\"linux\",\"reims_ctl\":\""<<esc(reims_ctl_)<<"\",\"vm_dir\":\""<<esc(vm_dir_)
   <<"\",\"origin\":\""<<(have?esc(st.origin):"")<<"\",\"phase\":\""<<(have?esc(st.phase):"")
   <<"\",\"mode\":\"fresh\",\"vm_name\":\""<<esc(vm_)<<"\",\"csr_pending_restore\":"
@@ -1025,19 +1033,24 @@ void Provisioner::run(){
    // install without environment variables (same file offline repair
    // writes for imported systems).
    std::error_code ec;
-   fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
-   fs::create_directories(cfg.parent_path(),ec);
-   std::ofstream out(cfg);
-   if(out){
-     out<<"target="<<fresh_settings_.username<<"@127.0.0.1\n";
-     out<<"key="<<fresh_install_ssh_key_path(root_)<<"\n";
-     out<<"user="<<fresh_settings_.username<<"\n";
-     out.close();
-     fs::permissions(cfg,fs::perms::owner_read|fs::perms::owner_write,ec);
-   }
+   fs::path dir=fs::path(root_)/"runtime"/"config";
+   fs::create_directories(dir,ec);
+   auto write_conf=[&](const fs::path& cfg){
+     std::ofstream out(cfg);
+     if(out){
+       out<<"target="<<fresh_settings_.username<<"@127.0.0.1\n";
+       out<<"key="<<fresh_install_ssh_key_path(root_)<<"\n";
+       out<<"user="<<fresh_settings_.username<<"\n";
+       out.close();
+       fs::permissions(cfg,fs::perms::owner_read|fs::perms::owner_write,ec);
+     }
+   };
+   write_conf(dir/("guest-ssh-"+vm_+".conf"));
+   if(!fs::exists(dir/"guest-ssh.conf",ec)||legacy_app_registry_owner(root_)==vm_)
+     write_conf(dir/"guest-ssh.conf");
  }
  {
-   AppRegistry registry;int synced=0;std::string sync_err;
+   AppRegistry registry(app_registry_path(root_,vm_));int synced=0;std::string sync_err;
    if(sync_guest_apps(registry,ssh_port_,fresh_settings_.username+"@127.0.0.1",
                       fresh_install_ssh_key_path(root_),synced,sync_err))
      log("apps-sync: "+std::to_string(synced)+" apps");
@@ -1192,7 +1205,7 @@ bool Provisioner::finish_goldengate_first_boot(
  }
  report(99,"guest-sync","Syncing macOS apps");
  {
-   AppRegistry registry;int synced=0;std::string sync_err;
+   AppRegistry registry(app_registry_path(root_,vm_));int synced=0;std::string sync_err;
    if(sync_guest_apps(registry,ssh_port_,fresh_settings_.username+"@127.0.0.1",
                       fresh_install_ssh_key_path(root_),synced,sync_err))
      log("goldengate apps-sync: "+std::to_string(synced)+" apps");
@@ -1328,7 +1341,9 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   // empty user).
   std::string effective_user_hint=user_hint;
   if(effective_user_hint.empty()){
-    fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
+    fs::path cfg=fs::path(root_)/"runtime"/"config"/("guest-ssh-"+vm_+".conf");
+    if(!fs::exists(cfg)&&legacy_app_registry_owner(root_)==vm_)
+      cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
     std::istringstream in(read_all(cfg));std::string line;
     while(std::getline(in,line)){
       if(!line.empty()&&line.back()=='\r')line.pop_back();
@@ -1560,11 +1575,17 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       (agent_updated?" (agent updated in Recovery)":" (agent update continues over SSH)"));
   // Persist SSH target/key so Refresh apps works without env vars.
   {
-    fs::path cfg=fs::path(root_)/"runtime"/"config"/"guest-ssh.conf";
-    fs::create_directories(cfg.parent_path(),ec);
-    std::ofstream f(cfg,std::ios::trunc);
-    f<<"target="<<user<<"@127.0.0.1\nkey="<<key.string()<<"\nuser="<<user<<"\n";
-    ::chmod(cfg.c_str(),0600);
+    fs::path dir=fs::path(root_)/"runtime"/"config";
+    fs::create_directories(dir,ec);
+    auto write_conf=[&](const fs::path& cfg){
+      std::ofstream f(cfg,std::ios::trunc);
+      f<<"target="<<user<<"@127.0.0.1\nkey="<<key.string()<<"\nuser="<<user<<"\n";
+      ::chmod(cfg.c_str(),0600);
+    };
+    write_conf(dir/("guest-ssh-"+vm_+".conf"));
+    std::error_code ec2;
+    if(!fs::exists(dir/"guest-ssh.conf",ec2)||legacy_app_registry_owner(root_)==vm_)
+      write_conf(dir/"guest-ssh.conf");
   }
   set(ProvState::FirstBoot,-1,"Starting macOS","Waiting for Remote Login and the guest agent");
   restore_picker();
@@ -1726,7 +1747,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   set(ProvState::Finishing,-1,"Syncing installed apps",
       "Fetching the macOS app list and icons");
   {
-    AppRegistry registry;int synced=0;std::string sync_err;
+    AppRegistry registry(app_registry_path(root_,vm_));int synced=0;std::string sync_err;
     if(sync_guest_apps(registry,ssh_port_,user+"@127.0.0.1",key.string(),synced,sync_err))
       log("apps-sync: "+std::to_string(synced)+" apps");
     else

@@ -156,6 +156,22 @@ int run_agent_iso(const std::string& sub,const std::string& root){
  ::setenv("LSM_VM_NAME",lsm::core::resolve_vm_name().c_str(),1);
  return spawn_wait({"/bin/sh",script.string(),sub});
 }
+std::string settings_current_vm(const std::string& root){
+ std::ifstream f(fs::path(root)/"runtime"/"config"/"linux-settings.txt");
+ std::string line;
+ while(std::getline(f,line))
+   if(line.rfind("current_vm=",0)==0&&line.size()>11)return line.substr(11);
+ return lsm::core::resolve_vm_name();
+}
+std::string cli_vm_name(const std::string& root){
+ if(const char*v=std::getenv("LSM_VM_NAME");v&&*v)return lsm::core::resolve_vm_name();
+ return settings_current_vm(root);
+}
+lsm::runtime::AppRegistry cli_apps(const std::string& root){
+ lsm::runtime::migrate_legacy_app_registry(root,settings_current_vm(root));
+ return lsm::runtime::AppRegistry(
+   lsm::runtime::app_registry_path(root,cli_vm_name(root)));
+}
 void usage(){
  std::cout<<"Linux Subsystem for macOS — Like WSL — but for macOS apps (CLI "<<lsm::kLsmVersion<<")\nUsage:\n"
   <<"  lsm doctor              Probe KVM, GPU, storage and host readiness\n"
@@ -364,37 +380,72 @@ int main(int argc,char** argv){
             <<"\nARM64 JIT:  "<<(info.requires_arm64_translation?"required":"native x86_64")
             <<"\nExecutable: "<<info.executable_path<<"\n";return 0;
  }
- if(cmd=="apps"){lsm::runtime::AppRegistry reg;reg.load();std::cout<<reg.to_json();return 0;}
+ if(cmd=="apps"){
+   std::string root=lsm::core::resolve_lsm_root();
+   auto reg=cli_apps(root);reg.load();std::cout<<reg.to_json();return 0;}
  if(cmd=="apps-sync"){
-   lsm::runtime::AppRegistry reg;int synced=0;std::string err;
-   if(!lsm::runtime::sync_guest_apps(reg,lsm::core::resolve_ssh_port(),synced,err)){
-     std::cerr<<"Error: "<<err<<"\n";return 1;}
-   std::cout<<"Synced "<<synced<<" macOS apps. No shortcuts created; use 'lsm app-shortcut <bundle-id>' or the Manager context menu for one app.\n";
+   std::string root=lsm::core::resolve_lsm_root();
+   std::string vm=cli_vm_name(root);
+   auto reg=cli_apps(root);int synced=0;std::string err;
+   int port=lsm::core::resolve_ssh_port();
+   {
+     std::ifstream toml(fs::path(root)/"runtime"/"reims-ctl"/"vms"/vm/"vm.toml");
+     std::string line;
+     while(std::getline(toml,line)){
+       auto eq=line.find('=');
+       if(eq==std::string::npos)continue;
+       std::string k=line.substr(0,eq);
+       while(!k.empty()&&(k.back()==' '||k.back()=='\t'))k.pop_back();
+       if(k=="ssh_port"){try{port=std::stoi(line.substr(eq+1));}catch(...){}}
+     }
+   }
+   std::string target,key;
+   auto read_conf=[&](const fs::path& file){
+     std::ifstream f(file);std::string line;
+     while(std::getline(f,line)){
+       if(line.rfind("target=",0)==0)target=line.substr(7);
+       else if(line.rfind("key=",0)==0)key=line.substr(4);
+     }
+   };
+   read_conf(fs::path(root)/"runtime"/"config"/("guest-ssh-"+vm+".conf"));
+   if(target.empty()&&lsm::runtime::legacy_app_registry_owner(root)==vm)
+     read_conf(fs::path(root)/"runtime"/"config"/"guest-ssh.conf");
+   bool ok=!target.empty()
+     ?lsm::runtime::sync_guest_apps(reg,port,target,key,synced,err)
+     :(err="App sync is not connected for "+vm+" yet.",false);
+   if(!ok){std::cerr<<"Error: "<<err<<"\n";return 1;}
+   std::cout<<"Synced "<<synced<<" macOS apps for "<<vm<<". No shortcuts created; use 'lsm app-shortcut <bundle-id>' or the Manager context menu for one app.\n";
    std::cout<<reg.to_json();return 0;
  }
  if((cmd=="import"||cmd=="open")&&argc>=3){
-   lsm::runtime::AppRegistry reg;reg.load();lsm::runtime::AppBundleInfo info;std::string err;
+   std::string root=lsm::core::resolve_lsm_root();
+   auto reg=cli_apps(root);reg.load();lsm::runtime::AppBundleInfo info;std::string err;
    if(!reg.register_app(argv[2],info,err)){std::cerr<<"Import failed: "<<err<<"\n";return 1;}
-   std::string icon=lsm::core::resolve_lsm_root()+"/runtime/apps/icons/"+info.id+".png";
+   std::string icon=(fs::path(reg.icon_cache_dir())/(info.id+".png")).string();
    if(!info.icon_path.empty())lsm::runtime::convert_icns_to_ico(info.icon_path,icon);
    (void)icon;
    std::cout<<"Imported: "<<info.name<<" ("<<info.id<<") ["<<lsm::runtime::arch_to_string(info.arch)<<"]\nNo shortcut created; use 'lsm app-shortcut "<<info.id<<"' to place one on the desktop.\n";return 0;
  }
  if(cmd=="app-shortcut"&&argc>=3){
-   lsm::runtime::AppRegistry reg;reg.load();lsm::runtime::AppBundleInfo info;
+   std::string root=lsm::core::resolve_lsm_root();
+   std::string vm=cli_vm_name(root);
+   auto reg=cli_apps(root);reg.load();lsm::runtime::AppBundleInfo info;
    if(!reg.find(argv[2],info)){std::cerr<<"Error: app is not registered yet; run 'lsm apps-sync' first.\n";return 1;}
    std::string icon=info.icon_path;
    if(icon.empty()||!fs::exists(icon)){
      fs::path cached=fs::path(reg.icon_cache_dir())/(info.id+".png");
      icon=fs::exists(cached)?cached.string():"";}
    std::string out;
-   if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out)){
+   if(!lsm::runtime::create_app_desktop_shortcut(info.name,info.id,icon,out,vm)){
      std::cerr<<"Error: could not create desktop shortcut.\n";return 1;}
    std::cout<<"Desktop shortcut: "<<out<<"\n";return 0;
  }
  if(cmd=="launch"&&argc>=3){
    if(!ensure_daemon()){std::cerr<<"lsmd could not be started\n";return 1;}
-   std::string resp=http_request("POST","/api/apps/launch",argv[2]);std::cout<<resp<<"\n";
+   std::string root=lsm::core::resolve_lsm_root();
+   std::string vm=cli_vm_name(root);
+   http_request("POST","/api/vm/select?name="+vm,"{}");
+   std::string resp=http_request("POST","/api/apps/launch?vm="+vm,argv[2]);std::cout<<resp<<"\n";
    return resp.find("\"ok\":true")!=std::string::npos?0:1;
  }
  if(cmd=="register-shell"){
@@ -824,6 +875,20 @@ int main(int argc,char** argv){
      if(!vm_delete(root,name,confirm,info,err)){
        std::cerr<<"Error: "<<err<<"\n";return 1;
      }
+     {
+       std::error_code ec;
+       auto reg=lsm::runtime::AppRegistry(lsm::runtime::app_registry_path(root,name));
+       reg.load();
+       for(auto&app:reg.list())remove_app_shortcuts(app.name,app.id,name);
+       fs::remove(lsm::runtime::app_registry_path(root,name),ec);
+       fs::remove_all(fs::path(root)/"runtime"/"config"/"apps"/name,ec);
+       fs::remove(fs::path(root)/"runtime"/"config"/("guest-ssh-"+name+".conf"),ec);
+       if(lsm::runtime::legacy_app_registry_owner(root)==name){
+         fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
+         fs::remove(fs::path(root)/"runtime"/"config"/"apps"/".legacy-owner",ec);
+         fs::remove(fs::path(root)/"runtime"/"config"/"guest-ssh.conf",ec);
+       }
+     }
      // Keep current-VM references consistent when deleting offline.
      fs::path vms=fs::path(root)/"runtime"/"reims-ctl"/"vms";
      std::vector<std::string> remaining;std::error_code ec;
@@ -861,9 +926,6 @@ int main(int argc,char** argv){
        }
        fs::remove(fs::path(root)/"runtime"/"config"/"fresh-install.state",ec);
        if(remaining.empty()){
-         AppRegistry reg(root+"/runtime/config/apps.json");reg.load();
-         for(auto&app:reg.list())
-           remove_app_shortcuts(app.name,app.id);
          remove_generated_app_shortcuts();
          fs::remove(fs::path(root)/"runtime"/"config"/"apps.json",ec);
        }

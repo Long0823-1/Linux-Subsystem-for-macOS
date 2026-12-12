@@ -35,6 +35,16 @@ std::string arch_to_string(BinaryArch a);
 // Inspects a macOS .app bundle (Info.plist + Mach-O binary) or standalone Mach-O executable
 bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string& err);
 
+// Per-VM app library: <root>/runtime/config/apps/<vm>.json, icons in
+// <root>/runtime/config/apps/<vm>/icons. The legacy single library
+// (<root>/runtime/config/apps.json) belonged to whichever VM was
+// current before per-VM libraries existed; migrate_legacy_app_registry
+// copies it (and its icons) to that owner VM once and records the
+// owner, so other VMs never inherit another VM's apps.
+std::string app_registry_path(const std::string& root, const std::string& vm_name);
+std::string legacy_app_registry_owner(const std::string& root);
+bool migrate_legacy_app_registry(const std::string& root, const std::string& owner_vm);
+
 class AppRegistry {
 public:
     explicit AppRegistry(std::string storage_file = lsm::core::resolve_lsm_root() + "/runtime/config/apps.json");

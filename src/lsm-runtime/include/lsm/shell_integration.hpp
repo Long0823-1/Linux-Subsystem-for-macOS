@@ -22,10 +22,13 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
 bool create_app_desktop_shortcut(const std::string& app_name,
                                  const std::string& bundle_id,
                                  const std::string& icon_path,
-                                 std::string& out_path);
+                                 std::string& out_path,
+                                 const std::string& vm_name = "");
 
-// Removes the Start menu and Desktop shortcuts of an app.
-void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id);
+// Removes the Start menu and Desktop shortcuts of an app. With a VM
+// name, only that VM's shortcut (plus the pre-per-VM legacy file).
+void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id,
+                          const std::string& vm_name = "");
 
 // Removes generated Mac-app .desktop shortcuts (identified by
 // X-LSM-Bundle-ID) from the applications and Desktop folders. The LSM
