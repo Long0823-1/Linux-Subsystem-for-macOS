@@ -506,6 +506,91 @@ bool Provisioner::open_recovery_terminal(){
  }
  return false;
 }
+// Show the OpenCore picker with Timeout=0 (no auto-boot) for a
+// Recovery boot: boot_into_recovery detects the picker screen
+// and selects the Recovery entry with Right+Return. With
+// ShowPicker=false/Timeout=5, and even with Timeout=30, Cmd+R
+// repeatedly missed and the normal desktop booted instead
+// (measured Tahoe 2026-12-07); Timeout=0 also guarantees the VM
+// cannot auto-boot past the picker while selection is verified.
+// Original values are persisted before the edit and restored on
+// every exit path, so an interrupted run cannot strand the
+// picker at true/0. Best effort: a picker edit failure still
+// tries the plain hotkey path.
+// The VM must be stopped.
+void Provisioner::show_recovery_picker(RecoveryPicker& picker){
+ std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
+ std::string perr;
+ if(fs::exists(oc)&&
+    opencore_read_picker_qcow2(oc,picker.orig_show,
+                               picker.orig_timeout,perr)){
+   std::string state=opencore_picker_state_path(root_,vm_);
+   if(opencore_picker_is_temporary(picker.orig_show,
+                                    picker.orig_timeout)){
+     // Leftover temporary value from an interrupted repair. It is
+     // NOT the user's original setting: restore the persisted
+     // original when known, else the auto-boot default, when this
+     // repair finishes. Treating true/0 as the original is what
+     // left normal starts stuck at the picker (Tahoe 2026-12-08).
+     bool saved_show=false;int saved_timeout=5;
+     if(opencore_picker_state_load(state,saved_show,saved_timeout)&&
+        !opencore_picker_is_temporary(saved_show,saved_timeout)){
+       picker.orig_show=saved_show;
+       picker.orig_timeout=saved_timeout;
+     }else{
+       picker.orig_show=false;
+       picker.orig_timeout=5;
+     }
+     picker.changed=true;
+     std::string serr;
+     if(!opencore_picker_state_save(state,picker.orig_show,
+                                    picker.orig_timeout,serr))
+       log("OpenCore picker state save failed: "+serr);
+     log("OpenCore picker already at repair-temporary "
+         "ShowPicker=true Timeout=0 (interrupted setup or repair?); will "
+         "restore ShowPicker="+
+         std::string(picker.orig_show?"true":"false")+" Timeout="+
+         std::to_string(picker.orig_timeout)+" afterwards");
+   }else{
+     std::string serr;
+     if(!opencore_picker_state_save(state,picker.orig_show,
+                                    picker.orig_timeout,serr))
+       log("OpenCore picker state save failed: "+serr+
+           " (restore still runs on every exit path)");
+     std::string backup;
+     if(opencore_set_picker_qcow2(oc,true,0,backup,perr)){
+       picker.changed=true;
+       log("OpenCore picker temporarily shown (Timeout=0) for "
+           "Recovery entry; original ShowPicker="+
+           std::string(picker.orig_show?"true":"false")+" Timeout="+
+           std::to_string(picker.orig_timeout));
+     }else{
+       opencore_picker_state_clear(state);
+       log("OpenCore picker edit failed, hotkey-only Recovery "
+           "entry: "+perr);
+     }
+   }
+ }else if(fs::exists(oc)){
+   log("OpenCore picker read failed, hotkey-only Recovery entry: "+
+       perr);
+ }
+}
+void Provisioner::restore_recovery_picker(RecoveryPicker& picker){
+ if(!picker.changed||vm_running())return;
+ std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
+ std::string backup,perr;
+ if(opencore_set_picker_qcow2(oc,picker.orig_show,picker.orig_timeout,
+                              backup,perr)){
+   picker.changed=false;
+   opencore_picker_state_clear(opencore_picker_state_path(root_,vm_));
+   log("OpenCore picker restored (ShowPicker="+
+       std::string(picker.orig_show?"true":"false")+" Timeout="+
+       std::to_string(picker.orig_timeout)+")");
+ }else{
+   log("OpenCore picker restore FAILED: "+perr+
+       " (picker stays visible; backup kept beside opencore.qcow2)");
+ }
+}
 bool Provisioner::boot_into_recovery(){
  core::QmpUnixClient q(qmp_socket_for(vm_dir_));
  for(int attempt=0;attempt<4;++attempt){
@@ -562,7 +647,10 @@ bool Provisioner::boot_into_recovery(){
        // selection, the interleaved code path never did). Release
        // explicitly, and stop Cmd+R once the picker is up.
        release_cmd_r();
-       if(cx<0.46){
+       // With four entries (installer Recovery, macOS, Recovery, Reset
+       // NVRAM) the default macOS entry reads 0.47 and Recovery 0.50
+       // (measured Tahoe 26.7.3).
+       if(cx<0.49){
          for(int tries=0;tries<5&&!picker_selected;++tries){
            // send-key first (input-send-event alone never moved
            // the picker selection, Tahoe 2026-12-07); the helper
@@ -925,6 +1013,10 @@ void Provisioner::run(){
  if(reims_argv({"set",vm_,"--extra-args",payload_extra_args(payload)},&out)!=0){
    finish_fail("LSM couldn't attach its setup files to Recovery.","needs-password");return;
  }
+ // Cmd+R alone often misses and boots straight into Setup Assistant.
+ for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+ RecoveryPicker picker;
+ show_recovery_picker(picker);
  bool offline_ok=false;
  if(boot_into_recovery()){
    offline_ok=guest_shell("P=$(dirname \"$(ls /Volumes/*/lsm-offline-setup.sh | head -1)\") && "
@@ -940,6 +1032,8 @@ void Provisioner::run(){
    for(int i=0;i<60&&vm_running();++i)sleep_s(1);
  }
  reims("stop "+vm_+" --force");
+ for(int i=0;i<30&&vm_running();++i)sleep_s(1);
+ restore_recovery_picker(picker);
  reims_argv({"set",vm_,"--extra-args",""},&out);
  erase_fresh_install_payload(root_);
  fresh_settings_.wipe_password();
@@ -1138,29 +1232,11 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
  set(ProvState::Preparing,-1,"Repairing guest integration",
      "Recovery will grant mouse/keyboard permission and enable app sync; no macOS password is needed");
  worker_=std::thread([this,vm,ssh_port,user_hint]{
-  // Temporary OpenCore picker (ShowPicker + long Timeout) so the Cmd+R
-  // hotkey window cannot be missed; original values restored before
-  // macOS is started normally again, on every exit path.
-  bool picker_changed=false;bool picker_orig_show=false;
-  int picker_orig_timeout=5;
-  auto restore_picker=[this,&picker_changed,&picker_orig_show,
-                       &picker_orig_timeout]{
-    if(!picker_changed||vm_running())return;
-    std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
-    std::string backup,perr;
-    if(opencore_set_picker_qcow2(oc,picker_orig_show,picker_orig_timeout,
-                                 backup,perr)){
-      picker_changed=false;
-      opencore_picker_state_clear(opencore_picker_state_path(root_,vm_));
-      log("OpenCore picker restored (ShowPicker="+
-          std::string(picker_orig_show?"true":"false")+" Timeout="+
-          std::to_string(picker_orig_timeout)+")");
-    }else{
-      log("OpenCore picker restore FAILED: "+perr+
-          " (picker stays visible; backup kept beside opencore.qcow2)");
-    }
-  };
-  auto finish_fail=[this,&restore_picker,&picker_changed](
+  // Temporary OpenCore picker for Recovery entry; restored before macOS
+  // is started normally again, on every exit path.
+  RecoveryPicker picker;
+  auto restore_picker=[this,&picker]{restore_recovery_picker(picker);};
+  auto finish_fail=[this,&restore_picker,&picker](
                        const std::string& why){
     // Always leave macOS running again for the user, even on failure.
     // If the picker was temporarily shown (Timeout=0) the VM may be
@@ -1169,7 +1245,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     // the original picker values, then start normally. Without this
     // the picker stayed visible after a failed repair.
     std::string out;reims_argv({"set",vm_,"--extra-args",""},&out);
-    if(picker_changed&&vm_running()){
+    if(picker.changed&&vm_running()){
       reims("stop "+vm_+" --force",&out);
       for(int i=0;i<30&&vm_running();++i)sleep_s(1);
     }
@@ -1296,74 +1372,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       running_=false;return;
     }
   }
-  {
-    // Show the OpenCore picker with Timeout=0 (no auto-boot) for the
-    // repair boot(s): boot_into_recovery detects the picker screen
-    // and selects the Recovery entry with Right+Return. With
-    // ShowPicker=false/Timeout=5, and even with Timeout=30, Cmd+R
-    // repeatedly missed and the normal desktop booted instead
-    // (measured Tahoe 2026-12-07); Timeout=0 also guarantees the VM
-    // cannot auto-boot past the picker while selection is verified.
-    // Original values are persisted before the edit and restored on
-    // every exit path, so an interrupted repair cannot strand the
-    // picker at true/0. Best effort: a picker edit failure still
-    // tries the plain hotkey path.
-    std::string oc=(fs::path(vm_dir_)/"opencore.qcow2").string();
-    std::string perr;
-    if(fs::exists(oc)&&
-       opencore_read_picker_qcow2(oc,picker_orig_show,
-                                  picker_orig_timeout,perr)){
-      std::string state=opencore_picker_state_path(root_,vm_);
-      if(opencore_picker_is_temporary(picker_orig_show,
-                                       picker_orig_timeout)){
-        // Leftover temporary value from an interrupted repair. It is
-        // NOT the user's original setting: restore the persisted
-        // original when known, else the auto-boot default, when this
-        // repair finishes. Treating true/0 as the original is what
-        // left normal starts stuck at the picker (Tahoe 2026-12-08).
-        bool saved_show=false;int saved_timeout=5;
-        if(opencore_picker_state_load(state,saved_show,saved_timeout)&&
-           !opencore_picker_is_temporary(saved_show,saved_timeout)){
-          picker_orig_show=saved_show;
-          picker_orig_timeout=saved_timeout;
-        }else{
-          picker_orig_show=false;
-          picker_orig_timeout=5;
-        }
-        picker_changed=true;
-        std::string serr;
-        if(!opencore_picker_state_save(state,picker_orig_show,
-                                       picker_orig_timeout,serr))
-          log("OpenCore picker state save failed: "+serr);
-        log("OpenCore picker already at repair-temporary "
-            "ShowPicker=true Timeout=0 (interrupted repair?); will "
-            "restore ShowPicker="+
-            std::string(picker_orig_show?"true":"false")+" Timeout="+
-            std::to_string(picker_orig_timeout)+" after this repair");
-      }else{
-        std::string serr;
-        if(!opencore_picker_state_save(state,picker_orig_show,
-                                       picker_orig_timeout,serr))
-          log("OpenCore picker state save failed: "+serr+
-              " (restore still runs on every exit path)");
-        std::string backup;
-        if(opencore_set_picker_qcow2(oc,true,0,backup,perr)){
-          picker_changed=true;
-          log("OpenCore picker temporarily shown (Timeout=0) for "
-              "Recovery entry; original ShowPicker="+
-              std::string(picker_orig_show?"true":"false")+" Timeout="+
-              std::to_string(picker_orig_timeout));
-        }else{
-          opencore_picker_state_clear(state);
-          log("OpenCore picker edit failed, hotkey-only Recovery "
-              "entry: "+perr);
-        }
-      }
-    }else if(fs::exists(oc)){
-      log("OpenCore picker read failed, hotkey-only Recovery entry: "+
-          perr);
-    }
-  }
+  show_recovery_picker(picker);
   bool ok=false;
   if(boot_into_recovery()){
     std::string cmd="{ ls /Volumes; ls /Volumes/*/lsm-offline-repair.sh; } > /tmp/lsm-repair.log 2>&1; "
