@@ -353,6 +353,22 @@ class Driver:
         ACCOUNT_RC line appended to install.log (OCR-read)."""
         progress(93, "offline-provisioning",
                  "Creating your macOS account (auto-login, guest agent)")
+        if getattr(self.args, "account_only", False):
+            # Resume: if a previous attempt already completed account
+            # setup (ACCOUNT_RC:0 is the last verdict in install.log)
+            # but a later step failed, do not rerun it — rerunning
+            # with a re-entered password cannot reset the existing
+            # account password offline and would desync kcpassword.
+            self.type_text(
+                "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1\n")
+            self.wait(4)
+            shot = self.shot("acct-prev")
+            text = self.ocr(shot)
+            (self.state / "screen-acct-prev.txt").write_text(text)
+            if classify_account(text) == "success":
+                progress(95, "offline-provisioning",
+                         "Account already created in a previous attempt")
+                return 0
         self.type_text(
             "ls /Volumes/LSMPAYLOAD; "
             "sh /Volumes/LSMPAYLOAD/lsm-offline-setup.sh "

@@ -94,23 +94,26 @@ UID_=501
 PW=$(cat "$P/password")
 
 # 1. Account: dscl against the offline directory node.
-# On a resume the account may already exist from the failed attempt
-# while the payload carries a freshly entered password; dscl -passwd
-# on an existing user demands the old password (verified 2026-12-12:
-# eDSAuthFailed), so delete the record and recreate it. The home
-# directory contents are untouched.
+# On a resume the account may already exist from the earlier attempt;
+# dscl -passwd/-delete on an existing user demand the old password /
+# fail with eDSPermissionError offline (verified 2026-12-12), so an
+# existing record is kept as-is. Resume therefore expects the same
+# password to be re-entered; kcpassword below is rewritten from the
+# payload either way.
+ACCOUNT_EXISTED=0
 if dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; then
-    dscl -f "$DS" localonly -delete "/Local/Target/Users/$U" || true
+    ACCOUNT_EXISTED=1
+else
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U"
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UserShell /bin/zsh
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "$DISPLAY_NAME"
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UniqueID $UID_
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" PrimaryGroupID 20
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" NFSHomeDirectory "/Users/$U"
+    dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW"
+    dscl -f "$DS" localonly -append "/Local/Target/Groups/admin" GroupMembership "$U"
+    dscl -f "$DS" localonly -append "/Local/Target/Groups/com.apple.access_ssh" GroupMembership "$U" 2>/dev/null || true
 fi
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U"
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UserShell /bin/zsh
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "$DISPLAY_NAME"
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UniqueID $UID_
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U" PrimaryGroupID 20
-dscl -f "$DS" localonly -create "/Local/Target/Users/$U" NFSHomeDirectory "/Users/$U"
-dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW"
-dscl -f "$DS" localonly -append "/Local/Target/Groups/admin" GroupMembership "$U"
-dscl -f "$DS" localonly -append "/Local/Target/Groups/com.apple.access_ssh" GroupMembership "$U" 2>/dev/null || true
 H="$D/Users/$U"
 mkdir -p "$H/.ssh" "$H/Library/Preferences" "$H/Library/LaunchAgents"
 touch "$H/.ssh/authorized_keys"
@@ -578,7 +581,14 @@ touch "$H/.skipbuddy"
 log "setup assistant skip keys written"
 
 # 3. Automatic login (kcpassword holds the password, obfuscated as macOS expects).
-cp "$P/kcpassword" "$D/private/etc/kcpassword" 2>/dev/null || cp "$P/kcpassword" "$D/private/var/db/kcpassword"
+# Existing account (resume): keep the kcpassword written when the
+# account was created, since its password cannot be reset offline
+# and a re-entered payload password may differ.
+if [ "$ACCOUNT_EXISTED" -eq 1 ] && [ -f "$D/private/etc/kcpassword" ]; then
+    log "existing account: keeping original kcpassword"
+else
+    cp "$P/kcpassword" "$D/private/etc/kcpassword" 2>/dev/null || cp "$P/kcpassword" "$D/private/var/db/kcpassword"
+fi
 chmod 600 "$D/private/etc/kcpassword" 2>/dev/null || true
 defaults write "$D/Library/Preferences/com.apple.loginwindow" autoLoginUser "$U"
 defaults write "$D/Library/Preferences/com.apple.loginwindow" DisableScreenLock -bool true
