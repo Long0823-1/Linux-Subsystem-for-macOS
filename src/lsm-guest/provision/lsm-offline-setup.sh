@@ -101,10 +101,14 @@ if ! dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; the
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UniqueID $UID_
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" PrimaryGroupID 20
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" NFSHomeDirectory "/Users/$U"
-    dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW"
     dscl -f "$DS" localonly -append "/Local/Target/Groups/admin" GroupMembership "$U"
     dscl -f "$DS" localonly -append "/Local/Target/Groups/com.apple.access_ssh" GroupMembership "$U" 2>/dev/null || true
 fi
+# Always (re)set the password: on a resume the account may already
+# exist from the failed attempt while the payload carries a freshly
+# entered password, and kcpassword/auto-login must match it.
+dscl -f "$DS" localonly -passwd "/Local/Target/Users/$U" "$PW"
+dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "$DISPLAY_NAME" 2>/dev/null || true
 H="$D/Users/$U"
 mkdir -p "$H/.ssh" "$H/Library/Preferences" "$H/Library/LaunchAgents"
 touch "$H/.ssh/authorized_keys"

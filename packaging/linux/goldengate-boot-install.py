@@ -76,8 +76,12 @@ def classify_account(text):
     value (0 or nonzero, OCR-mangled ':'/'=' as '@') is required."""
     if not text:
         return None
-    for m in re.finditer(r"ACCOUNT[ _]RC\s*[:=@]?\s*([0-9]+)", text.upper()):
-        return "success" if m.group(1) == "0" else "failure"
+    # install.log accumulates across resume attempts: the LAST
+    # ACCOUNT_RC is the current attempt's verdict.
+    matches = list(re.finditer(r"ACCOUNT[ _]RC\s*[:=@]?\s*([0-9]+)",
+                               text.upper()))
+    if matches:
+        return "success" if matches[-1].group(1) == "0" else "failure"
     if re.search(r"ACCOUNT[ _]RC\s*[:=@]\s*[^0-9\n]*[1-9]", text.upper()):
         return "failure"
     return None
@@ -360,7 +364,7 @@ class Driver:
         while time.time() < deadline:
             self.wait(30)
             self.type_text(
-                "grep ACCOUNT_RC /Volumes/GGWORK/install.log; "
+                "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
                 "tail -3 /Volumes/GGWORK/account.log\n")
             self.wait(4)
             shot = self.shot(f"acct{i:02d}")
