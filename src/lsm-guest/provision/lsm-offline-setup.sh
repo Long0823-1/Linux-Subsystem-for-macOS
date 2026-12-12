@@ -30,6 +30,10 @@ scan_data_volume() {
         score=0
         if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
         [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
+        # Golden Gate assembly installs the wphelper LaunchAgent on the
+        # target Data volume before this script runs: a unique marker
+        # that no installer/Recovery Data volume carries.
+        [ -f "$v/Library/LaunchAgents/local.wphelper.plist" ] && score=$((score+8))
         case "$v" in *" - Data")
             [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
         esac
@@ -43,8 +47,17 @@ scan_data_volume
 if [ -z "$D" ]; then
     # The target Data volume is likely unmounted (assembly fixup
     # unmounts it). Mount every APFS Data/System volume and rescan.
+    # diskutil mount alone does not mount these volumes in Recovery
+    # (verified 2026-12-12: ACCOUNT_RC:2, volumes stayed Not Mounted);
+    # the nobrowse APFS mount recovery-install.sh itself uses works.
     for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /\((Data|System)\)/ {print $5}'); do
         diskutil mount "$dev" >/dev/null 2>&1 || true
+        mp=$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}')
+        case "$mp" in ""|"Not Mounted")
+            mkdir -p "/Volumes/lsm-$dev" 2>/dev/null || true
+            mount -o nobrowse -t apfs "/dev/$dev" "/Volumes/lsm-$dev" >/dev/null 2>&1 || true
+            ;;
+        esac
     done
     scan_data_volume
 fi

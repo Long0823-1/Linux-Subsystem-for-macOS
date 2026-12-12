@@ -29,13 +29,14 @@
 # 3 inputs missing (nothing created), other = assembly failed.
 set -u
 
-VM=""; ROOT=""; DISK=""; CHECK=0; ACCOUNT_PAYLOAD=""
+VM=""; ROOT=""; DISK=""; CHECK=0; ACCOUNT_PAYLOAD=""; RESUME_ACCOUNT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm) VM="$2"; shift 2 ;;
     --root) ROOT="$2"; shift 2 ;;
     --disk) DISK="$2"; shift 2 ;;
     --account-payload) ACCOUNT_PAYLOAD="$2"; shift 2 ;;
+    --resume-account) RESUME_ACCOUNT=1; shift ;;
     --check) CHECK=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -52,7 +53,11 @@ VM_DIR=$(dirname "$DISK")
 # (LSM_GG_KEEP_WORK=1 keeps it); kept on failure for diagnosis.
 # Keep this threshold in sync with goldengate_required_bytes().
 free_gb() { d="$1"; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; df -Pk "$d" 2>/dev/null | awk 'NR==2 {print int($4/1048576)}'; }
-if [ -n "${LSM_GG_WORK_DIR:-}" ]; then
+if [ "$RESUME_ACCOUNT" -eq 1 ] && [ -f "$VM_DIR/work.qcow2" ]; then
+  # Resume uses the work disk assembly already wrote, wherever the
+  # capacity rule would place a fresh one today.
+  WORK_DIR="$VM_DIR"
+elif [ -n "${LSM_GG_WORK_DIR:-}" ]; then
   WORK_DIR="$LSM_GG_WORK_DIR/$VM"
 elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 200 ] \
      && [ -d /mnt/ntfs-sda1 ] && [ -w /mnt/ntfs-sda1 ] \
@@ -125,11 +130,22 @@ if [ -n "$missing" ]; then
   echo "No VM was created and existing VMs were not modified." >&2
   exit 3
 fi
-if [ -e "$DISK" ]; then
+if [ "$RESUME_ACCOUNT" -eq 1 ]; then
+  # Assembly already finished and only account creation failed: the
+  # assembled target + work disks must both still be here.
+  if [ ! -f "$DISK" ] || [ ! -f "$WORK" ] || [ ! -f "$VM_DIR/vm.toml" ]; then
+    echo "Cannot resume account setup for $VM: assembled disk/work/vm.toml missing in $VM_DIR" >&2
+    exit 1
+  fi
+  if [ -z "$ACCOUNT_PAYLOAD" ]; then
+    echo "Cannot resume account setup for $VM without --account-payload" >&2
+    exit 1
+  fi
+  progress 5 preparing "Resuming Golden Gate account setup for $VM (assembly already done)"
+elif [ -e "$DISK" ]; then
   echo "Refusing to overwrite existing disk: $DISK" >&2
   exit 1
-fi
-
+else
 progress 5 preparing "Preparing VM folder and disks for $VM"
 mkdir -p "$VM_DIR" "$WORK_DIR" || exit 1
 echo "Golden Gate work disk: $WORK (VM folder free $(free_gb "$VM_DIR")G)"
@@ -137,6 +153,7 @@ echo "Golden Gate work disk: $WORK (VM folder free $(free_gb "$VM_DIR")G)"
 # work 171.8 GB decimal); do not change one without the other.
 qemu-img create -f qcow2 "$DISK" 80G >/dev/null || exit 1
 qemu-img create -f qcow2 "$WORK" 160G >/dev/null || exit 1
+fi
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222
   while grep -qs "ssh_port = $SSH_PORT" \
@@ -218,13 +235,17 @@ elif [ -x "$BOOT_SCRIPT" ]; then
   fi
   rc=$?
 else
+  DRIVER_EXTRA=""
+  [ "$RESUME_ACCOUNT" -eq 1 ] && DRIVER_EXTRA="--account-only"
   if [ -n "$ACCOUNT_PAYLOAD" ]; then
+    # shellcheck disable=SC2086
     python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
       --installer "$INSTALLER" --work "$WORK" \
-      --account-payload "$ACCOUNT_PAYLOAD"
+      --account-payload "$ACCOUNT_PAYLOAD" $DRIVER_EXTRA
   else
+    # shellcheck disable=SC2086
     python3 "$BUNDLED_DRIVER" --vm "$VM" --root "$ROOT" --disk "$DISK" \
-      --installer "$INSTALLER" --work "$WORK"
+      --installer "$INSTALLER" --work "$WORK" $DRIVER_EXTRA
   fi
   rc=$?
 fi

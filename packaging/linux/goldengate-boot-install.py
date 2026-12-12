@@ -418,6 +418,11 @@ class Driver:
             self.type_text("diskutil list\n")
             self.wait(6 * scale)
             self.shot("f-diskutil")
+            if getattr(self.args, "account_only", False):
+                # Resume after assembly succeeded but account setup
+                # failed: the target disk is already assembled, so go
+                # straight to offline account creation in Recovery.
+                return self.run_account_setup()
             progress(22, "assembly", "Running gg-run.sh in Recovery")
             self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
             self.wait(30 * scale)
@@ -606,6 +611,9 @@ def main(argv=None):
                    help="0700 offline account payload dir (lsmd); "
                         "attached read-only as /Volumes/LSMPAYLOAD")
     p.add_argument("--check", action="store_true")
+    p.add_argument("--account-only", action="store_true",
+                   help="skip assembly; only create the account on the "
+                        "already-assembled target disk (resume)")
     p.add_argument("--finalize", action="store_true",
                    help="only build opencore.qcow2 from --disk ESP "
                         "into the disk's folder")

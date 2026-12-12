@@ -1836,10 +1836,25 @@ struct Daemon{
    lsm::runtime::StorageInfo info;std::string serr;
    if(!lsm::runtime::inspect_storage_path(root,info,serr)){
      error="Storage location cannot be used: "+serr;return false;}
-   auto check=lsm::runtime::check_vm_install(
-       kind,json_string(body,"vm_name"),vm_names(),info.free_bytes,
-       kind==lsm::runtime::VmOsKind::GoldenGate
-           ?lsm::runtime::goldengate_required_bytes(root,info.free_bytes):0);
+   // Golden Gate resume: assembly finished but account creation (or a
+   // later step) failed, leaving assembled disk + work disk and no
+   // opencore.qcow2 yet. Re-entering the account settings resumes at
+   // account creation instead of refusing the existing VM or redoing
+   // the ~90 minute assembly.
+   bool gg_resume=false;
+   if(kind==lsm::runtime::VmOsKind::GoldenGate){
+     std::string want=json_string(body,"vm_name");
+     fs::path dir=vm_dir_for(want);
+     gg_resume=valid_vm_name(want)&&fs::exists(dir/"disk.qcow2")&&
+         fs::exists(dir/"work.qcow2")&&fs::exists(dir/"vm.toml")&&
+         !fs::exists(dir/"opencore.qcow2");
+   }
+   auto check=gg_resume
+       ?lsm::runtime::VmInstallCheck{true,json_string(body,"vm_name"),0,""}
+       :lsm::runtime::check_vm_install(
+           kind,json_string(body,"vm_name"),vm_names(),info.free_bytes,
+           kind==lsm::runtime::VmOsKind::GoldenGate
+               ?lsm::runtime::goldengate_required_bytes(root,info.free_bytes):0);
    if(!check.ok){error=check.error;return false;}
    vm_name_out=check.vm_name;
    if(kind==lsm::runtime::VmOsKind::Tahoe){
@@ -1871,10 +1886,13 @@ struct Daemon{
    fresh.wipe_password();
    // Disk placement follows capacity: root VM folder normally, large
    // secondary mount when the root cannot hold the assembled target.
-   fs::path disk=lsm::runtime::goldengate_disk_path(
-       root,check.vm_name,info.free_bytes);
+   fs::path disk=gg_resume?vm_dir_for(check.vm_name)/"disk.qcow2"
+       :fs::path(lsm::runtime::goldengate_disk_path(
+           root,check.vm_name,info.free_bytes));
    std::string cmd=lsm::runtime::goldengate_install_command(
        root,exe_dir().string(),check.vm_name,disk.string(),payload);
+   if(gg_resume&&cmd.find("goldengate-install.sh")!=std::string::npos)
+     cmd+=" --resume-account";
    if(cmd.empty()){
      lsm::runtime::erase_fresh_install_payload(root);
      error="Golden Gate installer is not configured. Set "
