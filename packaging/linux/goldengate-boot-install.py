@@ -43,12 +43,23 @@ def classify_screen(text):
     if not text:
         return None
     t = text.upper()
-    ok = re.search(r"RESULT\s+RC\s*=\s*0\b", t)
-    done = re.search(r"FIXUP[ _]*DONE", t) or re.search(
+    # Real OCR (afr, 1280x800, 2x) reads "RESULT rc=0" as
+    # "RESULT RC@" / "RESULT RCZ@" and "FIXUP_DONE" as "FIXUP. DONE".
+    # The typed grep command line itself contains RESULT/FIXUP_DONE,
+    # so success still requires a RESULT RC line: rc followed by
+    # =0/@ with no nonzero digit. A nonzero digit means failure.
+    ok = failure = False
+    for m in re.finditer(r"RESULT\s+RC([^\n]*)", t):
+        rest = m.group(1).strip()
+        if re.search(r"[1-9]", rest):
+            failure = True
+        elif rest.startswith(("=", "@", "0", "Z@")):
+            ok = True
+    done = re.search(r"FIXUP[^A-Z0-9]*DONE", t) or re.search(
         r"ASSEMBLY\s+FINISHED", t)
     if ok and done:
         return "success"
-    if re.search(r"RESULT\s+RC\s*=\s*[1-9][0-9]*\b", t):
+    if failure:
         return "failure"
     return None
 
@@ -336,8 +347,10 @@ class Driver:
             while time.time() < deadline:
                 self.wait(min(120 * scale, max(1, deadline - time.time())))
                 shot = self.shot(f"i{i:02d}")
+                # No clear(1) in Tahoe Recovery; the grep output
+                # itself is the success signal OCR looks for.
                 self.type_text(
-                    "clear; grep -E 'RESULT|FIXUP_DONE' "
+                    "grep -E 'RESULT|FIXUP_DONE' "
                     "/Volumes/GGWORK/install.log; "
                     "tail -5 /Volumes/GGWORK/install.log\n")
                 self.wait(4 * scale)

@@ -21,6 +21,13 @@ assert gg.classify_screen("RESULT rc=0\nFIXUP_DONE") == "success"
 assert gg.classify_screen("RESULT rc = 0\nFIXUP DONE") == "success"
 assert gg.classify_screen("result rc=0 assembly finished") == "success"
 assert gg.classify_screen("RESULT rc=1") == "failure"
+# Real afr OCR of the Recovery screen (2026-12-12 assembly):
+assert gg.classify_screen("RESULT RC@\nFIXUP. DONE") == "success"
+assert gg.classify_screen("RESULT RCZ@\nFIXUP. DONE") == "success"
+assert gg.classify_screen("RESULT RC@1\nFIXUP. DONE") == "failure"
+# The typed grep command alone must not read as success:
+assert gg.classify_screen(
+    "grep -E 'RESULT|FIXUP_DONE' /Volumes/GGWORK/install.log") is None
 assert gg.classify_screen("still assembling") is None
 assert gg.classify_screen("") is None
 # afr-only tesseract (Arch default here) must not pick eng

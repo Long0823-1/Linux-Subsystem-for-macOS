@@ -194,18 +194,36 @@ per-OS result table). Legacy stays `planned` until step (3).
 
 Recovery downloads: all 15 releases Lion..Tahoe downloaded on Arch via
 the vendored macrecovery (board/MLB table above), every one rc=0 with
-chunklist verification passed (442M Lion .. 917M Tahoe), stored under
-`/mnt/ntfs-sda1/lsm-legacy-verify/<os>/` on the Arch host.
+chunklist verification passed (442M Lion .. 917M Tahoe). Verification
+order is newest first, skipping Tahoe (already working):
+Sequoia -> Sonoma -> Ventura -> Monterey -> Big Sur -> Catalina ->
+Mojave -> High Sierra -> Sierra -> El Capitan -> Yosemite ->
+Mavericks -> Mountain Lion -> Lion. Work area is on the SSD
+(`~/lsm-legacy-verify` on the Arch host), QEMU window shown on the
+Arch desktop, screenshot evidence per OS.
 
-Recovery boot (isolated QEMU, esp-tree OpenCore ESP + FAT32
-`com.apple.recovery.boot/BaseSystem.dmg`, std VGA, e1000 up to
-Catalina / virtio-net from Big Sur, 4-6 GiB RAM, blank 40G target):
+Current guest agent compatibility for every legacy release: the
+prebuilt agent's `LC_BUILD_VERSION` minos is 26.0 and it links
+ScreenCaptureKit, so it cannot run on any of these; the legacy agent
+(section 3) is not implemented yet. Agent = incompatible/unverified
+for all rows below.
 
-| macOS | Recovery boot | Notes |
-|---|---|---|
-| Lion 10.7 | FAIL | Penryn CPU: OVMF BdsDxe starts the disk, OpenCore picker never appears (screen frozen at BdsDxe). Retry with Skylake CPU pending. |
-| El Capitan 10.11 | OK | Verbose kernel boot to OS X Utilities GUI (Time Machine / reinstall options visible). |
-| others | pending | Boot sweep running 2026-12-12 (`legacy_boot.py`, per-OS `screen-*.ppm` + `boot-all.log` in the verify dir). |
+| macOS | DL | Recovery boot | Install | Failure / notes |
+|---|---|---|---|---|
+| Sequoia 15 | OK 844M | OK (GUI, Language/Utilities) | in progress 2026-12-12 | Winning profile: iMac20,1 SMBIOS, Skylake-Client, virtio-net, std VGA, isa-applesmc, Lilu/VirtualSMC/AICPM kexts disabled, `SetupVirtualMap=false`, `DisableIoMapper=false`. Earlier failures: MacPro7,1+VirtualSMC+isa-applesmc duplicate SMC (`vsmc: disabling itself due to multiple devices present`) stuck at PCI configuration; DummyPowerManagement stuck in X86PlatformPlugin P-states; Cascadelake CPU panic in IOPCIFamily; modern Booter quirks panic in AppleEFIRuntime. |
+| Sonoma 14 | OK 753M | FAIL (first sweep) | not run | Kernel stuck early (AHCI line) with MacBookPro9,2 SMBIOS; retry with the Sequoia profile pending. |
+| Ventura 13 | OK 674M | OK (GUI utilities) | not run | First sweep, MacBookPro9,2 profile. |
+| Monterey 12 | OK 624M | OK (GUI utilities) | not run | First sweep. |
+| Big Sur 11 | OK 638M | OK (GUI utilities) | not run | First sweep. |
+| Catalina 10.15 | OK 476M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
+| Mojave 10.14 | OK 459M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
+| High Sierra 10.13 | OK 464M | OK (GUI utilities) | not run | First sweep, e1000 NIC. |
+| Sierra 10.12 | OK 460M | FAIL | not run | Kernel/launchd reached, no GUI within 420 s (MacBookPro9,2 and DmgLoading=Any variants). |
+| El Capitan 10.11 | OK 456M | OK (GUI utilities) | not run | First sweep. |
+| Yosemite 10.10 | OK 484M | FAIL | not run | OpenCore picker shows `RECOVERY (dmg)` but does not boot it (APM DMG / DmgLoading). GPT repackaging of the extracted HFS BaseSystem pending. |
+| Mavericks 10.9 | OK 471M | FAIL | not run | Same picker/APM DMG failure as Yosemite. |
+| Mountain Lion 10.8 | OK 437M | FAIL | not run | Penryn: BdsDxe freeze before OpenCore. IvyBridge HFS extract: boot.efi kernelcache read error 0x2. GPT repackaging pending. |
+| Lion 10.7 | OK 442M | FAIL | not run | Same as Mountain Lion. |
 
-Actual online install to the blank target (promotion gates 3-6) has
-not been run for any legacy release yet; all stay `planned`.
+No legacy release has completed promotion gates 3-6 yet; all stay
+`planned`.
