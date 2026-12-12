@@ -912,8 +912,10 @@ void Provisioner::run(){
  set(ProvState::FirstBoot,93,"Setting up your macOS account",
      "Account, language, region, keyboard, time zone, auto-login and guest integration");
  std::string payload,err;
+ // From here macOS is installed: failures keep the "offline" phase so a
+ // retry resumes at this step instead of running the installer again.
  if(!prepare_fresh_install_payload(root_,fresh_settings_,payload,err)){
-   finish_fail(err,"needs-password");return;
+   finish_fail(err,"offline");return;
  }
  {
    FreshInstallState st;st.origin="fresh";st.phase="offline";
@@ -923,7 +925,7 @@ void Provisioner::run(){
  reims("stop "+vm_+" --force");
  for(int i=0;i<30&&vm_running();++i)sleep_s(1);
  if(reims_argv({"set",vm_,"--extra-args",payload_extra_args(payload)},&out)!=0){
-   finish_fail("LSM couldn't attach its setup files to Recovery.","needs-password");return;
+   finish_fail("LSM couldn't attach its setup files to Recovery.","offline");return;
  }
  bool offline_ok=false;
  if(boot_into_recovery()){
@@ -944,7 +946,7 @@ void Provisioner::run(){
  erase_fresh_install_payload(root_);
  fresh_settings_.wipe_password();
  if(!offline_ok){
-   finish_fail("macOS couldn't be set up with your pre-entered settings. Re-enter them to retry; the disk was preserved.","needs-password");
+   finish_fail("macOS couldn't be set up with your pre-entered settings. Re-enter them to retry; the disk was preserved.","offline");
    return;
  }
  reims_argv({"set",vm_,"--network","true","--audio","true","--ssh-port",std::to_string(ssh_port_)},&out);
