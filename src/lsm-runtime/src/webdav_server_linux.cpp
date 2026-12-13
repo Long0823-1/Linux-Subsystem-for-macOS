@@ -92,8 +92,8 @@ void WebDavServer::serve(uintptr_t sockv){
  while(true){
  std::map<std::string,std::string> headers;std::error_code ec;
  std::string req=conn_buf;conn_buf.clear();char buf[8192];size_t header_end=std::string::npos;
- while(req.size()<65536&&(header_end=req.find("\r\n\r\n"))==std::string::npos){ssize_t n=::recv(s,buf,sizeof(buf),0);if(n<=0){goto next_req;}req.append(buf,static_cast<size_t>(n));}
- if(header_end==std::string::npos){respond(s,431,"headers too large");goto next_req;}
+ while(req.size()<65536&&(header_end=req.find("\r\n\r\n"))==std::string::npos){ssize_t n=::recv(s,buf,sizeof(buf),0);if(n<=0){::close(s);return;}req.append(buf,static_cast<size_t>(n));}
+ if(header_end==std::string::npos){respond(s,431,"headers too large");::close(s);return;}
  std::istringstream hs(req.substr(0,header_end));std::string method,raw_path,version;hs>>method>>raw_path>>version;
  size_t content_length=0;std::string line;
  while(std::getline(hs,line)){auto p=line.find(':');if(p==std::string::npos)continue;
@@ -104,8 +104,8 @@ void WebDavServer::serve(uintptr_t sockv){
  std::string body=req.substr(header_end+4);
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(body.size()>content_length){conn_buf=body.substr(content_length);body.resize(content_length);}
- { // request scope (goto next_req must not cross initializations)
- if(!enabled_){respond(s,403,"WebDAV sharing is disabled");goto next_req;}
+ auto process=[&](){
+ if(!enabled_){respond(s,403,"WebDAV sharing is disabled");return;}
  std::string path=url_decode(raw_path.substr(0,raw_path.find('?')));
  tls_method=method;tls_path=path;tls_depth=headers["depth"];
  // First segment is the per-VM token. Only that token's mappings
@@ -116,7 +116,7 @@ void WebDavServer::serve(uintptr_t sockv){
   auto it=shares_by_token_.find(token);
   if(it!=shares_by_token_.end())shares=it->second;
   else if(token==token_)shares={{"home",home_dir(),false}};
-  else {respond(s,403,"invalid token");goto next_req;}}
+  else {respond(s,403,"invalid token");return;}}
  std::string prefix="/"+token;
  std::string rel=path.size()>prefix.size()?path.substr(prefix.size()+1):"";
  fs::path target;bool is_root=rel.empty();bool read_only=false;
@@ -124,16 +124,16 @@ void WebDavServer::serve(uintptr_t sockv){
    std::string share_name=rel.substr(0,rel.find('/'));
    const Share* share=nullptr;
    for(auto&sh:shares)if(sh.name==share_name)share=&sh;
-   if(!share){respond(s,404,"unknown share");goto next_req;}
+   if(!share){respond(s,404,"unknown share");return;}
    read_only=share->read_only;
    std::string sub=rel.size()>share_name.size()?rel.substr(share_name.size()+1):"";
-   if(!safe_join(share->host_path,sub,target)){respond(s,403,"path escapes share");goto next_req;}
+   if(!safe_join(share->host_path,sub,target)){respond(s,403,"path escapes share");return;}
  }
  std::string base_name=target.filename().string();
  if(base_name.rfind("._",0)==0||base_name==".DS_Store"){
-   respond(s,(method=="PUT"||method=="LOCK")?201:204,"");goto next_req;}
- if(method=="OPTIONS"){respond(s,200,"","text/plain","Allow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n");goto next_req;}
- if(method=="UNLOCK"){respond(s,204,"");goto next_req;}
+   respond(s,(method=="PUT"||method=="LOCK")?201:204,"");return;}
+ if(method=="OPTIONS"){respond(s,200,"","text/plain","Allow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n");return;}
+ if(method=="UNLOCK"){respond(s,204,"");return;}
  if(method=="LOCK"){
    // Advisory only (one user, one Mac); macOS needs DAV class 2 to mount read-write.
    std::string tok="opaquelocktoken:lsm-"+std::to_string(static_cast<long long>(std::time(nullptr)));
@@ -143,11 +143,11 @@ void WebDavServer::serve(uintptr_t sockv){
      "</D:activelock></D:lockdiscovery></D:prop>";
    if(!is_root&&!read_only&&!fs::exists(target,ec)&&fs::is_directory(target.parent_path(),ec))
      std::ofstream(target,std::ios::binary|std::ios::app);
-   respond(s,200,x,"application/xml; charset=utf-8","Lock-Token: <"+tok+">\r\n");goto next_req;}
+   respond(s,200,x,"application/xml; charset=utf-8","Lock-Token: <"+tok+">\r\n");return;}
  if(method=="PROPPATCH"){
    std::string x="<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>"+
      xml_escape(raw_path)+"</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
-   respond(s,207,x,"application/xml; charset=utf-8");goto next_req;}
+   respond(s,207,x,"application/xml; charset=utf-8");return;}
  if(method=="PROPFIND"){
    bool children=headers["depth"]!="0";
    std::ostringstream x;x<<"<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
@@ -172,7 +172,7 @@ void WebDavServer::serve(uintptr_t sockv){
      if(children)for(auto&sh:shares)if(fs::is_directory(sh.host_path,ec))
        item(prefix+"/"+url_encode_segment(sh.name)+"/",sh.name,fs::path(sh.host_path),true);}
    else{
-     if(!fs::exists(target,ec)){respond(s,404,"not found");goto next_req;}
+     if(!fs::exists(target,ec)){respond(s,404,"not found");return;}
      bool dir=fs::is_directory(target,ec);
      std::string self=prefix+"/"+url_encode_segment(rel.substr(0,rel.find('/')));
      std::string rest=rel.size()>rel.find('/')+1&&rel.find('/')!=std::string::npos?rel.substr(rel.find('/')+1):"";
@@ -188,43 +188,43 @@ void WebDavServer::serve(uintptr_t sockv){
    }
    x<<"</D:multistatus>";respond(s,207,x.str(),"application/xml; charset=utf-8");::close(s);return;
  }
- if(is_root){respond(s,405,"share root is read-only");goto next_req;}
+ if(is_root){respond(s,405,"share root is read-only");return;}
  if(read_only&&(method=="PUT"||method=="DELETE"||method=="MKCOL"||method=="MOVE")){
-   respond(s,403,"shared folder is read-only");goto next_req;}
+   respond(s,403,"shared folder is read-only");return;}
  if(method=="GET"||method=="HEAD"){
-   if(!fs::is_regular_file(target,ec)){respond(s,404,"not found");goto next_req;}
+   if(!fs::is_regular_file(target,ec)){respond(s,404,"not found");return;}
    std::ifstream f(target,std::ios::binary);std::string data((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
    respond(s,200,method=="HEAD"?"":data,"application/octet-stream");::close(s);return;
  }
  if(method=="PUT"){
    fs::create_directories(target.parent_path(),ec);std::ofstream f(target,std::ios::binary|std::ios::trunc);
-   if(!f){respond(s,500,"cannot write");goto next_req;}f.write(body.data(),body.size());respond(s,201,"");::close(s);return;
+   if(!f){respond(s,500,"cannot write");return;}f.write(body.data(),body.size());respond(s,201,"");::close(s);return;
  }
- if(method=="DELETE"){bool ok=fs::remove_all(target,ec)>0;respond(s,ok?204:404,"");goto next_req;}
- if(method=="MKCOL"){bool ok=fs::create_directories(target,ec);respond(s,ok?201:405,"");goto next_req;}
+ if(method=="DELETE"){bool ok=fs::remove_all(target,ec)>0;respond(s,ok?204:404,"");return;}
+ if(method=="MKCOL"){bool ok=fs::create_directories(target,ec);respond(s,ok?201:405,"");return;}
  if(method=="MOVE"||method=="COPY"){
    std::string dest=headers["destination"];
    size_t scheme=dest.find("://");
    if(scheme!=std::string::npos){size_t sl=dest.find('/',scheme+3);dest=sl==std::string::npos?"/":dest.substr(sl);}
    dest=url_decode(dest);
-   if(dest.rfind(prefix+"/",0)!=0){respond(s,403,"destination outside share");goto next_req;}
+   if(dest.rfind(prefix+"/",0)!=0){respond(s,403,"destination outside share");return;}
    std::string drel=dest.substr(prefix.size()+1);
    std::string dshare=drel.substr(0,drel.find('/'));const Share* dsh=nullptr;
    for(auto&sh:shares)if(sh.name==dshare)dsh=&sh;
-   if(!dsh||dsh->read_only){respond(s,403,"destination read-only");goto next_req;}
+   if(!dsh||dsh->read_only){respond(s,403,"destination read-only");return;}
    fs::path dtarget;std::string dsub=drel.size()>dshare.size()?drel.substr(dshare.size()+1):"";
-   if(dsub.empty()||!safe_join(dsh->host_path,dsub,dtarget)){respond(s,403,"bad destination");goto next_req;}
-   if(!fs::exists(target,ec)){respond(s,404,"not found");goto next_req;}
+   if(dsub.empty()||!safe_join(dsh->host_path,dsub,dtarget)){respond(s,403,"bad destination");return;}
+   if(!fs::exists(target,ec)){respond(s,404,"not found");return;}
    bool existed=fs::exists(dtarget,ec);
-   if(existed&&headers["overwrite"]=="F"){respond(s,412,"destination exists");goto next_req;}
+   if(existed&&headers["overwrite"]=="F"){respond(s,412,"destination exists");return;}
    if(existed)fs::remove_all(dtarget,ec);ec.clear();
    if(method=="MOVE")fs::rename(target,dtarget,ec);
    else fs::copy(target,dtarget,fs::copy_options::recursive|fs::copy_options::overwrite_existing,ec);
    respond(s,ec?409:(existed?204:201),"");::close(s);return;
  }
  respond(s,405,"method not allowed");
- next_req:;
- }
+ };
+ process();
  if(headers["connection"]=="close")break;
  }
  ::close(s);
