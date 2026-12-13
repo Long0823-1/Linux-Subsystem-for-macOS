@@ -7,7 +7,9 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <ctime>
 #include <fstream>
+#include <map>
 #include <netinet/in.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -21,12 +23,32 @@ std::string url_decode(const std::string& s){std::string o;for(size_t i=0;i<s.si
 std::string xml_escape(const std::string& s){std::string o;for(char c:s){if(c=='&')o+="&amp;";else if(c=='<')o+="&lt;";else if(c=='>')o+="&gt;";else if(c=='"')o+="&quot;";else o+=c;}return o;}
 std::string home_dir(){const char*h=std::getenv("HOME");return h&&*h?h:"/tmp";}
 bool safe_join(const fs::path& base,const std::string& rel,fs::path& out){
- std::error_code ec;fs::path b=fs::weakly_canonical(base,ec);if(ec)return false;
+ std::error_code ec;fs::path b=fs::canonical(base,ec);if(ec)return false;
  fs::path t=fs::weakly_canonical(b/fs::path(rel),ec);if(ec)return false;
- std::string bs=b.string(),ts=t.string();if(ts!=bs&&ts.rfind(bs+"/",0)!=0)return false;out=t;return true;
+ // Resolve symlinks in the existing part so a link inside the share
+ // cannot escape it; the non-existing tail is appended afterwards.
+ fs::path existing=t;std::vector<fs::path> tail;
+ while(!existing.empty()&&!fs::exists(existing,ec)){tail.push_back(existing.filename());existing=existing.parent_path();}
+ fs::path resolved=fs::canonical(existing,ec);if(ec)return false;
+ for(auto it=tail.rbegin();it!=tail.rend();++it)resolved/=*it;
+ std::string bs=b.string(),ts=resolved.string();
+ if(ts!=bs&&ts.rfind(bs+"/",0)!=0)return false;out=resolved;return true;
 }
+std::string url_encode_segment(const std::string& s){std::string o;const char*hex="0123456789ABCDEF";
+ for(unsigned char c:s){if(std::isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')o+=static_cast<char>(c);
+  else{o+='%';o+=hex[c>>4];o+=hex[c&15];}}return o;}
+std::string http_date(std::time_t t){char b[64];std::tm tm{};gmtime_r(&t,&tm);
+ std::strftime(b,sizeof(b),"%a, %d %b %Y %H:%M:%S GMT",&tm);return b;}
+std::string iso_date(std::time_t t){char b[64];std::tm tm{};gmtime_r(&t,&tm);
+ std::strftime(b,sizeof(b),"%Y-%m-%dT%H:%M:%SZ",&tm);return b;}
+std::time_t mtime_of(const fs::path& p){std::error_code ec;auto ft=fs::last_write_time(p,ec);
+ if(ec)return std::time(nullptr);
+ return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()+
+   std::chrono::duration_cast<std::chrono::system_clock::duration>(ft-fs::file_time_type::clock::now()));}
 void respond(int s,int code,const std::string& body,const std::string& type="text/plain; charset=utf-8",const std::string& extra=""){
- std::ostringstream o;o<<"HTTP/1.1 "<<code<<" X\r\nContent-Length: "<<body.size()<<"\r\nContent-Type: "<<type<<"\r\nDAV: 1, 2\r\nConnection: close\r\n"<<extra<<"\r\n"<<body;send_all(s,o.str());
+ const char* reason=code==200?"OK":code==201?"Created":code==204?"No Content":code==207?"Multi-Status":
+   code==403?"Forbidden":code==404?"Not Found":code==405?"Method Not Allowed":code==409?"Conflict":"Error";
+ std::ostringstream o;o<<"HTTP/1.1 "<<code<<" "<<reason<<"\r\nServer: LSM\r\nDAV: 1,2\r\nMS-Author-Via: DAV\r\nContent-Length: "<<body.size()<<"\r\nContent-Type: "<<type<<"\r\nConnection: close\r\n"<<extra<<"\r\n"<<body;send_all(s,o.str());
 }
 }
 WebDavServer::WebDavServer(uint16_t port,std::string token):port_(port),token_(std::move(token)){}
@@ -60,7 +82,12 @@ void WebDavServer::serve(uintptr_t sockv){
  while(req.size()<65536&&(header_end=req.find("\r\n\r\n"))==std::string::npos){ssize_t n=::recv(s,buf,sizeof(buf),0);if(n<=0){::close(s);return;}req.append(buf,static_cast<size_t>(n));}
  if(header_end==std::string::npos){respond(s,431,"headers too large");::close(s);return;}
  std::istringstream hs(req.substr(0,header_end));std::string method,raw_path,version;hs>>method>>raw_path>>version;
- size_t content_length=0;std::string line;while(std::getline(hs,line)){auto p=line.find(':');if(p==std::string::npos)continue;std::string k=line.substr(0,p);std::transform(k.begin(),k.end(),k.begin(),[](unsigned char c){return std::tolower(c);});if(k=="content-length"){try{content_length=std::stoull(line.substr(p+1));}catch(...){}}}
+ size_t content_length=0;std::string line;std::map<std::string,std::string> headers;
+ while(std::getline(hs,line)){auto p=line.find(':');if(p==std::string::npos)continue;
+  std::string k=line.substr(0,p),v=line.substr(p+1);
+  std::transform(k.begin(),k.end(),k.begin(),[](unsigned char c){return std::tolower(c);});
+  size_t b=v.find_first_not_of(" \t\r");headers[k]=b==std::string::npos?"":v.substr(b,v.find_last_not_of(" \t\r")-b+1);
+  if(k=="content-length"){try{content_length=std::stoull(v);}catch(...){}}}
  std::string body=req.substr(header_end+4);
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(!enabled_){respond(s,403,"WebDAV sharing is disabled");::close(s);return;}
@@ -87,32 +114,67 @@ void WebDavServer::serve(uintptr_t sockv){
    if(!safe_join(share->host_path,sub,target)){respond(s,403,"path escapes share");::close(s);return;}
  }
  std::string base_name=target.filename().string();
- if(base_name.rfind("._",0)==0||base_name==".DS_Store"){respond(s,204,"");::close(s);return;}
+ if(base_name.rfind("._",0)==0||base_name==".DS_Store"){
+   respond(s,(method=="PUT"||method=="LOCK")?201:204,"");::close(s);return;}
  std::error_code ec;
- if(method=="OPTIONS"){respond(s,200,"","text/plain","Allow: OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL\r\n");::close(s);return;}
+ if(method=="OPTIONS"){respond(s,200,"","text/plain","Allow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n");::close(s);return;}
+ if(method=="UNLOCK"){respond(s,204,"");::close(s);return;}
+ if(method=="LOCK"){
+   // Advisory only (one user, one Mac); macOS needs DAV class 2 to mount read-write.
+   std::string tok="opaquelocktoken:lsm-"+std::to_string(static_cast<long long>(std::time(nullptr)));
+   std::string x="<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+     "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
+     "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>"+tok+"</D:href></D:locktoken>"
+     "</D:activelock></D:lockdiscovery></D:prop>";
+   if(!is_root&&!read_only&&!fs::exists(target,ec)&&fs::is_directory(target.parent_path(),ec))
+     std::ofstream(target,std::ios::binary|std::ios::app);
+   respond(s,200,x,"application/xml; charset=utf-8","Lock-Token: <"+tok+">\r\n");::close(s);return;}
+ if(method=="PROPPATCH"){
+   std::string x="<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>"+
+     xml_escape(raw_path)+"</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+   respond(s,207,x,"application/xml; charset=utf-8");::close(s);return;}
  if(method=="PROPFIND"){
+   bool children=headers["depth"]!="0";
    std::ostringstream x;x<<"<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
-   auto item=[&](const std::string& href,const fs::path& p){
-     bool dir=is_root||fs::is_directory(p,ec);uint64_t size=dir?0:fs::file_size(p,ec);
-     x<<"<D:response><D:href>"<<xml_escape(href)<<"</D:href><D:propstat><D:prop><D:displayname>"<<xml_escape(p.filename().string())
-      <<"</D:displayname><D:resourcetype>"<<(dir?"<D:collection/>":"")<<"</D:resourcetype>";
-     if(!dir)x<<"<D:getcontentlength>"<<size<<"</D:getcontentlength>";
-     x<<"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+   auto item=[&](const std::string& href,const std::string& name,const fs::path& p,bool quota){
+     bool dir=fs::is_directory(p,ec)||p==fs::path("LSM-Linux");
+     uint64_t size=dir?0:fs::file_size(p,ec);std::time_t mt=mtime_of(p);
+     x<<"<D:response><D:href>"<<xml_escape(href)<<"</D:href><D:propstat><D:prop><D:displayname>"<<xml_escape(name)
+      <<"</D:displayname><D:resourcetype>"<<(dir?"<D:collection/>":"")<<"</D:resourcetype>"
+      <<"<D:getlastmodified>"<<http_date(mt)<<"</D:getlastmodified>"
+      <<"<D:creationdate>"<<iso_date(mt)<<"</D:creationdate>";
+     if(!dir)x<<"<D:getcontentlength>"<<size<<"</D:getcontentlength>"
+              <<"<D:getcontenttype>application/octet-stream</D:getcontenttype>"
+              <<"<D:getetag>\""<<std::hex<<(static_cast<uint64_t>(mt)^(size<<20))<<std::dec<<"\"</D:getetag>";
+     if(quota){auto sp=fs::space(p,ec);if(!ec)
+       x<<"<D:quota-available-bytes>"<<sp.available<<"</D:quota-available-bytes>"
+        <<"<D:quota-used-bytes>"<<(sp.capacity-sp.free)<<"</D:quota-used-bytes>";}
+     x<<"<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>"
+        "<D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock><D:lockdiscovery/>"
+        "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
    };
-   if(is_root){item(prefix+"/",fs::path("LSM-Linux"));
-     for(auto&sh:shares)if(fs::is_directory(sh.host_path,ec))
-       item(prefix+"/"+sh.name+"/",fs::path(sh.name));}
+   if(is_root){item(prefix+"/","Linux",fs::path(home_dir()),true);
+     if(children)for(auto&sh:shares)if(fs::is_directory(sh.host_path,ec))
+       item(prefix+"/"+url_encode_segment(sh.name)+"/",sh.name,fs::path(sh.host_path),true);}
    else{
      if(!fs::exists(target,ec)){respond(s,404,"not found");::close(s);return;}
-     item(raw_path,target);
-     if(fs::is_directory(target,ec))for(auto&e:fs::directory_iterator(target,ec)){
-       std::string href=raw_path;if(href.empty()||href.back()!='/')href+='/';href+=e.path().filename().string();item(href,e.path());
+     bool dir=fs::is_directory(target,ec);
+     std::string self=prefix+"/"+url_encode_segment(rel.substr(0,rel.find('/')));
+     std::string rest=rel.size()>rel.find('/')+1&&rel.find('/')!=std::string::npos?rel.substr(rel.find('/')+1):"";
+     for(size_t i=0;i<rest.size();){size_t j=rest.find('/',i);if(j==std::string::npos)j=rest.size();
+       if(j>i)self+="/"+url_encode_segment(rest.substr(i,j-i));i=j+1;}
+     if(dir)self+="/";
+     item(self,base_name.empty()?rel:base_name,target,rest.empty());
+     if(children&&dir)for(auto&e:fs::directory_iterator(target,ec)){
+       std::string n=e.path().filename().string();
+       if(n.rfind("._",0)==0||n==".DS_Store")continue;
+       item(self+url_encode_segment(n)+(e.is_directory(ec)?"/":""),n,e.path(),false);
      }
    }
    x<<"</D:multistatus>";respond(s,207,x.str(),"application/xml; charset=utf-8");::close(s);return;
  }
  if(is_root){respond(s,405,"share root is read-only");::close(s);return;}
- if(read_only&&(method=="PUT"||method=="DELETE"||method=="MKCOL")){
+ if(read_only&&(method=="PUT"||method=="DELETE"||method=="MKCOL"||method=="MOVE")){
    respond(s,403,"shared folder is read-only");::close(s);return;}
  if(method=="GET"||method=="HEAD"){
    if(!fs::is_regular_file(target,ec)){respond(s,404,"not found");::close(s);return;}
@@ -125,6 +187,26 @@ void WebDavServer::serve(uintptr_t sockv){
  }
  if(method=="DELETE"){bool ok=fs::remove_all(target,ec)>0;respond(s,ok?204:404,"");::close(s);return;}
  if(method=="MKCOL"){bool ok=fs::create_directories(target,ec);respond(s,ok?201:405,"");::close(s);return;}
+ if(method=="MOVE"||method=="COPY"){
+   std::string dest=headers["destination"];
+   size_t scheme=dest.find("://");
+   if(scheme!=std::string::npos){size_t sl=dest.find('/',scheme+3);dest=sl==std::string::npos?"/":dest.substr(sl);}
+   dest=url_decode(dest);
+   if(dest.rfind(prefix+"/",0)!=0){respond(s,403,"destination outside share");::close(s);return;}
+   std::string drel=dest.substr(prefix.size()+1);
+   std::string dshare=drel.substr(0,drel.find('/'));const Share* dsh=nullptr;
+   for(auto&sh:shares)if(sh.name==dshare)dsh=&sh;
+   if(!dsh||dsh->read_only){respond(s,403,"destination read-only");::close(s);return;}
+   fs::path dtarget;std::string dsub=drel.size()>dshare.size()?drel.substr(dshare.size()+1):"";
+   if(dsub.empty()||!safe_join(dsh->host_path,dsub,dtarget)){respond(s,403,"bad destination");::close(s);return;}
+   if(!fs::exists(target,ec)){respond(s,404,"not found");::close(s);return;}
+   bool existed=fs::exists(dtarget,ec);
+   if(existed&&headers["overwrite"]=="F"){respond(s,412,"destination exists");::close(s);return;}
+   if(existed)fs::remove_all(dtarget,ec);ec.clear();
+   if(method=="MOVE")fs::rename(target,dtarget,ec);
+   else fs::copy(target,dtarget,fs::copy_options::recursive|fs::copy_options::overwrite_existing,ec);
+   respond(s,ec?409:(existed?204:201),"");::close(s);return;
+ }
  respond(s,405,"method not allowed");::close(s);
 }
 } // namespace lsm::runtime
