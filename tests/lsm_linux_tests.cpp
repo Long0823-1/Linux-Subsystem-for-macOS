@@ -19,6 +19,7 @@
 #include "lsm/vm_manager.hpp"
 #include "lsm/webdav_server.hpp"
 #include "lsm/usb_devices_linux.hpp"
+#include "lsm/graphical_session_linux.hpp"
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstring>
@@ -1350,6 +1351,42 @@ int main(){
     CHECK(lsm::runtime::usb_host_driver_bound("1-8.1.3",sysfs.string()));}
    // Same vendor:product selected twice -> one rule.
    CHECK(rules.find("046d",rules.find("046d")+4)==std::string::npos);
+ }
+
+ // Graphical-session env recovery (pkexec from a detached lsmd must
+ // reach the desktop polkit agent, not a textual agent on /dev/tty).
+ {
+   auto runtime=root/"run-user";auto x11=root/"x11-unix";auto home=root/"home";
+   fs::create_directories(runtime);fs::create_directories(x11);fs::create_directories(home);
+   std::ofstream(runtime/"bus");std::ofstream(runtime/"wayland-1");
+   std::ofstream(runtime/"wayland-1.lock");std::ofstream(runtime/"xauth_new");
+   std::ofstream(x11/"X0");std::ofstream(x11/"X1");
+   // Detached daemon: nothing set -> everything recovered.
+   auto up=lsm::runtime::graphical_session_env_updates({},runtime,x11,home);
+   CHECK(up["XDG_RUNTIME_DIR"]==runtime.string());
+   CHECK(up["DBUS_SESSION_BUS_ADDRESS"]=="unix:path="+(runtime/"bus").string());
+   CHECK(up["DISPLAY"]==":0");
+   CHECK(up["WAYLAND_DISPLAY"]=="wayland-1");
+   CHECK(up["XAUTHORITY"]==(runtime/"xauth_new").string());
+   // Stale values from a previous login are replaced.
+   std::map<std::string,std::string> stale{
+     {"XDG_RUNTIME_DIR","/run/user/9999"},
+     {"DBUS_SESSION_BUS_ADDRESS","unix:path=/run/user/9999/bus"},
+     {"DISPLAY",":9"},{"WAYLAND_DISPLAY","wayland-9"},
+     {"XAUTHORITY","/run/user/9999/xauth_old"}};
+   up=lsm::runtime::graphical_session_env_updates(stale,runtime,x11,home);
+   CHECK(up["DISPLAY"]==":0"&&up["WAYLAND_DISPLAY"]=="wayland-1");
+   CHECK(up["XAUTHORITY"]==(runtime/"xauth_new").string());
+   CHECK(up.count("DBUS_SESSION_BUS_ADDRESS")==1);
+   // Live values are left alone.
+   std::map<std::string,std::string> live{
+     {"XDG_RUNTIME_DIR",runtime.string()},
+     {"DBUS_SESSION_BUS_ADDRESS","unix:path="+(runtime/"bus").string()},
+     {"DISPLAY",":1"},{"WAYLAND_DISPLAY","wayland-1"},
+     {"XAUTHORITY",(runtime/"xauth_new").string()}};
+   CHECK(lsm::runtime::graphical_session_env_updates(live,runtime,x11,home).empty());
+   CHECK(lsm::runtime::graphical_display_number(":0.0")==0);
+   CHECK(lsm::runtime::graphical_display_number("otherhost:0")==-1);
  }
 
  // Additional-VM install catalog + checks.

@@ -12,6 +12,7 @@
 #include "lsm/fresh_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
+#include "lsm/graphical_session_linux.hpp"
 #include "lsm/setup_options.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/tcc_grant.hpp"
@@ -1384,7 +1385,12 @@ int main(int argc,char** argv){
        "udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --action=change";
      std::vector<std::string> argv2;
      if(::isatty(STDIN_FILENO))argv2={"sudo","/bin/sh","-c",script,"lsm-usb",staged.string()};
-     else argv2={"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()};
+     else{
+       // No TTY (Manager/SSH-detached): pkexec needs the graphical
+       // session environment or it tries a textual agent on /dev/tty.
+       lsm::runtime::recover_graphical_session_env();
+       argv2={"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()};
+     }
      int rc=spawn_wait(argv2);
      if(rc!=0){std::cerr<<"Installing the USB permission rule failed.\n";return 1;}
      std::cout<<"USB access allowed for the selected devices. "

@@ -2,6 +2,7 @@
 #include "lsm/app_registry.hpp"
 #include "lsm/compositor.hpp"
 #include "lsm/guest_bridge.hpp"
+#include "lsm/graphical_session_linux.hpp"
 #include "lsm/host_probe.hpp"
 #include "lsm/paths.hpp"
 #include "lsm/provisioner.hpp"
@@ -559,6 +560,12 @@ struct Daemon{
    {std::lock_guard<std::mutex> lk(usb_mu);
     if(usb_selected.empty()){code=409;return err_json("Select a USB device first, then allow access for it.");}
     rules=lsm::runtime::usb_udev_rules(usb_selected);}
+   // lsmd may have been started outside the graphical session
+   // (SSH/detached): without DISPLAY pkexec falls back to a textual
+   // agent on /dev/tty, which a daemon does not have.  Recover the
+   // session environment right before asking, so the desktop polkit
+   // agent shows the password prompt.
+   recover_graphical_env();
    if(!has_cmd("pkexec")){code=409;return err_json(
      "pkexec is not available. Run 'lsm usb grant-permission' in a terminal instead.");}
    std::error_code ec;fs::create_directories(config_dir(),ec);
@@ -589,34 +596,9 @@ struct Daemon{
  }
  void recover_graphical_env(){
    // lsmd is often detached from the graphical session (no DISPLAY), which
-   // used to leave the rootless compositor unstarted forever: guest frames
-   // arrived but no Linux window was ever created.
-   std::string runtime="/run/user/"+std::to_string(::getuid());
-   std::error_code ec;
-   if(!fs::exists(runtime,ec))return;
-   if(!std::getenv("XDG_RUNTIME_DIR"))::setenv("XDG_RUNTIME_DIR",runtime.c_str(),1);
-   if(!std::getenv("DBUS_SESSION_BUS_ADDRESS"))
-     ::setenv("DBUS_SESSION_BUS_ADDRESS",("unix:path="+runtime+"/bus").c_str(),1);
-   if(!std::getenv("DISPLAY")&&fs::exists("/tmp/.X11-unix/X0",ec))
-     ::setenv("DISPLAY",":0",1);
-   if(!std::getenv("WAYLAND_DISPLAY")){
-     for(auto& e:fs::directory_iterator(runtime,ec)){
-       std::string n=e.path().filename().string();
-       if(n.rfind("wayland-",0)==0&&n.find(".lock")==std::string::npos){
-         ::setenv("WAYLAND_DISPLAY",n.c_str(),1);break;}
-     }
-   }
-   if(!std::getenv("XAUTHORITY")){
-     fs::path newest;fs::file_time_type newest_time{};
-     for(auto& e:fs::directory_iterator(runtime,ec)){
-       std::string n=e.path().filename().string();
-       if(n.rfind("xauth_",0)!=0)continue;
-       auto t=fs::last_write_time(e.path(),ec);
-       if(!ec&&(newest.empty()||t>newest_time)){newest=e.path();newest_time=t;}
-       ec.clear();
-     }
-     if(!newest.empty())::setenv("XAUTHORITY",newest.string().c_str(),1);
-   }
+   // used to leave the rootless compositor unstarted forever and made
+   // pkexec fall back to a textual agent on a nonexistent /dev/tty.
+   lsm::runtime::recover_graphical_session_env();
  }
  bool ensure_compositor(){
    if(settings.display_mode!="window"){
