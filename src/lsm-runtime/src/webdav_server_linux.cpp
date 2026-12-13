@@ -101,6 +101,8 @@ void WebDavServer::serve(uintptr_t sockv){
   std::transform(k.begin(),k.end(),k.begin(),[](unsigned char c){return std::tolower(c);});
   size_t b=v.find_first_not_of(" \t\r");headers[k]=b==std::string::npos?"":v.substr(b,v.find_last_not_of(" \t\r")-b+1);
   if(k=="content-length"){try{content_length=std::stoull(v);}catch(...){}}}
+ if(headers["expect"].find("100")!=std::string::npos)
+   send_all(s,"HTTP/1.1 100 Continue\r\n\r\n");
  std::string body=req.substr(header_end+4);
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(body.size()>content_length){conn_buf=body.substr(content_length);body.resize(content_length);}
@@ -108,6 +110,9 @@ void WebDavServer::serve(uintptr_t sockv){
  if(!enabled_){respond(s,403,"WebDAV sharing is disabled");return;}
  std::string path=url_decode(raw_path.substr(0,raw_path.find('?')));
  tls_method=method;tls_path=path;tls_depth=headers["depth"];
+ if(const char* lg=std::getenv("LSM_SHARE_LOG");lg&&*lg){
+   std::ofstream o(lg,std::ios::app);o<<"REQ "<<method<<" depth="<<headers["depth"]
+     <<" ua="<<headers["user-agent"]<<" body="<<body.substr(0,500)<<"\n";}
  // First segment is the per-VM token. Only that token's mappings
  // are visible; the legacy global token keeps the home share.
  std::string token=path.size()>1?path.substr(1,path.find('/',1)-1):"";
@@ -119,6 +124,9 @@ void WebDavServer::serve(uintptr_t sockv){
   else {respond(s,403,"invalid token");return;}}
  std::string prefix="/"+token;
  std::string rel=path.size()>prefix.size()?path.substr(prefix.size()+1):"";
+ if(rel=="Linux"||rel.rfind("Linux/",0)==0){
+   prefix+="/Linux";rel=rel.size()>6?rel.substr(6):"";
+ }
  fs::path target;bool is_root=rel.empty();bool read_only=false;
  if(!is_root){
    std::string share_name=rel.substr(0,rel.find('/'));
@@ -131,7 +139,10 @@ void WebDavServer::serve(uintptr_t sockv){
  }
  std::string base_name=target.filename().string();
  if(base_name.rfind("._",0)==0||base_name==".DS_Store"){
-   respond(s,(method=="PUT"||method=="LOCK")?201:204,"");return;}
+   // Finder probes .DS_Store/._* constantly; GET/PROPFIND must 404
+   // or WebDAVFS loops treating the empty 204 as an existing file.
+   respond(s,(method=="PUT"||method=="LOCK")?201:
+             (method=="DELETE"||method=="UNLOCK")?204:404,"");return;}
  if(method=="OPTIONS"){respond(s,200,"","text/plain","Allow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n");return;}
  if(method=="UNLOCK"){respond(s,204,"");return;}
  if(method=="LOCK"){
@@ -163,7 +174,9 @@ void WebDavServer::serve(uintptr_t sockv){
               <<"<D:getetag>\""<<std::hex<<(static_cast<uint64_t>(mt)^(size<<20))<<std::dec<<"\"</D:getetag>";
      if(quota){auto sp=fs::space(p,ec);if(!ec)
        x<<"<D:quota-available-bytes>"<<sp.available<<"</D:quota-available-bytes>"
-        <<"<D:quota-used-bytes>"<<(sp.capacity-sp.free)<<"</D:quota-used-bytes>";}
+        <<"<D:quota-used-bytes>"<<(sp.capacity-sp.free)<<"</D:quota-used-bytes>"
+        <<"<D:quota>"<<sp.available<<"</D:quota>"
+        <<"<D:quotaused>"<<(sp.capacity-sp.free)<<"</D:quotaused>";}
      x<<"<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>"
         "<D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock><D:lockdiscovery/>"
         "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";

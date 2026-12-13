@@ -28,7 +28,10 @@ public:
     // What macOS mounts.
     std::string guest_url() const { return "http://10.0.2.2:" + std::to_string(port_) + "/" + token_ + "/"; }
     std::string guest_url_for(const std::string& token) const {
-        return "http://10.0.2.2:" + std::to_string(port_) + "/" + token + "/";
+        // The trailing "Linux" segment matters: WebDAVFS will not
+        // readdir a volume whose root displayname differs from the
+        // last URL segment (the token), so mount .../<token>/Linux/.
+        return "http://10.0.2.2:" + std::to_string(port_) + "/" + token + "/Linux/";
     }
 
     // Linux: per-VM shared folders. Each VM gets its own random
