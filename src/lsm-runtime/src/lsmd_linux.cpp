@@ -16,6 +16,7 @@
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
 #include "lsm/setup_options.hpp"
+#include "lsm/shared_folders_linux.hpp"
 #include "lsm/smbios.hpp"
 #include "lsm/updater.hpp"
 #include "lsm/usb_devices_linux.hpp"
@@ -226,6 +227,9 @@ struct Daemon{
  std::map<std::string,std::string> usb_errors;
  std::map<std::string,std::chrono::steady_clock::time_point> usb_retry_after;
  std::mutex usb_mu;
+ std::map<std::string,std::string> shared_applied; // vm -> config hash mounted in guest
+ std::map<std::string,std::chrono::steady_clock::time_point> shared_retry_after;
+ std::set<std::string> shared_applying;
  std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
  std::mutex desktop_window_mu; // serializes KWin desktop-window scripts
  std::atomic<int> desktop_window_script_seq{0};
@@ -566,15 +570,27 @@ struct Daemon{
    // session environment right before asking, so the desktop polkit
    // agent shows the password prompt.
    recover_graphical_env();
-   if(!has_cmd("pkexec")){code=409;return err_json(
+   std::string askpass=lsm::runtime::find_graphical_askpass();
+   auto candidates=lsm::runtime::usb_permission_argv_candidates(
+     "", "", has_cmd("pkexec"), has_cmd("sudo"), askpass);
+   if(candidates.empty()){code=409;return err_json(
      "pkexec is not available. Run 'lsm usb grant-permission' in a terminal instead.");}
    std::error_code ec;fs::create_directories(config_dir(),ec);
    fs::path staged=config_dir()/"70-lsm-usb-passthrough.rules";
    {std::ofstream f(staged,std::ios::trunc);f<<rules;if(!f){code=500;return err_json("Could not stage the udev rule.");}}
    std::string script="install -m 0644 \"$1\" /etc/udev/rules.d/70-lsm-usb-passthrough.rules && "
      "udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --action=change";
-   std::string out;
-   int rc=run_argv({"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()},&out);
+   candidates=lsm::runtime::usb_permission_argv_candidates(
+     staged.string(), script, has_cmd("pkexec"), has_cmd("sudo"), askpass);
+   if(!askpass.empty())::setenv("SUDO_ASKPASS",askpass.c_str(),1);
+   std::string out;int rc=1;
+   for(size_t i=0;i<candidates.size();++i){
+     rc=run_argv(candidates[i],&out);
+     if(rc==0)break;
+     // Only the textual-agent failure (detached session) retries via
+     // sudo askpass; a cancelled prompt stays cancelled.
+     if(!lsm::runtime::usb_permission_textual_agent_failure(out))break;
+   }
    if(rc!=0){code=409;return err_json("Installing the USB permission rule failed or was cancelled: "+out);}
    daemon_log("usb: udev permission rule installed for selected devices");
    return ok_json(true,",\"message\":\"USB access allowed for the selected devices. "
@@ -732,6 +748,16 @@ struct Daemon{
    webdav=std::make_unique<lsm::runtime::WebDavServer>(lsm::core::resolve_webdav_port(),webdav_token());
    if(fs::exists(config_dir()/"share-off"))webdav->set_enabled(false);
    if(!webdav->start(err))std::cerr<<"[lsmd] webdav: "<<err<<"\n";
+   {std::error_code ec2;
+    for(auto&e:fs::directory_iterator(
+          fs::path(root)/"runtime"/"reims-ctl"/"vms",ec2)){
+      std::string n=e.path().filename().string();
+      if(e.is_directory(ec2)&&!n.empty()&&n.size()<=63&&
+         n.find_first_not_of(
+           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+           ==std::string::npos)
+        refresh_webdav_shares(n);
+    }}
  }
  std::string apps_json(const std::string& name){
    std::lock_guard<std::recursive_mutex> lk(mu);auto reg=apps_for(name);reg.load();return reg.to_json();
@@ -1279,6 +1305,101 @@ struct Daemon{
  }
  static bool show_running(const std::string& show){
    return show.find("state         running")!=std::string::npos||show.find("state running")!=std::string::npos;
+ }
+ // ---- Shared folders (per VM, WebDAV at ~/Linux in the guest) ----
+ std::string webdav_token_for(const std::string& name){
+   fs::path p=config_dir()/("webdav-token-"+name+".txt");
+   std::string t=read_file(p);
+   while(!t.empty()&&(t.back()=='\n'||t.back()=='\r'||t.back()==' '))t.pop_back();
+   if(t.size()>=16)return t;
+   std::random_device rd;std::ostringstream o;
+   for(int i=0;i<4;++i)o<<std::hex<<rd();
+   t=o.str();std::error_code ec;fs::create_directories(config_dir(),ec);
+   std::ofstream f(p,std::ios::trunc);f<<t<<"\n";::chmod(p.c_str(),0600);
+   return t;
+ }
+ void refresh_webdav_shares(const std::string& name){
+   if(!webdav)return;
+   std::vector<lsm::runtime::WebDavServer::Share> shares;
+   const char* home=std::getenv("HOME");
+   shares.push_back({"home",home&&*home?home:"/tmp",false});
+   for(auto&f:lsm::runtime::load_shared_folders(root,name))
+     shares.push_back({f.name,f.host_path,f.read_only});
+   webdav->set_shares(webdav_token_for(name),shares);
+ }
+ std::string shared_folders_json(const std::string& name){
+   auto folders=lsm::runtime::load_shared_folders(root,name);
+   bool running=show_running(vm_show(name));
+   std::string hash=lsm::runtime::shared_folders_serialize(folders);
+   bool applied=shared_applied[name]==hash&&running;
+   std::ostringstream o;
+   o<<"{\"ok\":true,\"vm_name\":\""<<esc(name)<<"\""
+    <<",\"running\":"<<(running?"true":"false")
+    <<",\"mounted\":"<<(applied?"true":"false")
+    <<",\"guest_path\":\"~/Linux\",\"folders\":[";
+   bool first=true;
+   for(auto&f:folders){
+     if(!first)o<<",";first=false;
+     o<<"{\"id\":\""<<esc(f.id)<<"\",\"name\":\""<<esc(f.name)
+      <<"\",\"host_path\":\""<<esc(f.host_path)
+      <<"\",\"guest_path\":\"~/Linux/"<<esc(f.name)
+      <<"\",\"read_only\":"<<(f.read_only?"true":"false")
+      <<",\"exists\":"<<(f.exists?"true":"false")<<"}";
+   }
+   o<<"]}";
+   return o.str();
+ }
+ // Mounts/refreshes ~/Linux in the guest over SSH and installs the
+ // login LaunchAgent. Async: SSH/mount must not block the Manager
+ // API or the daemon tick. Retried from the tick until it succeeds
+ // (guest still booting, SSH not up yet, ...).
+ void apply_shared_folders_async(const std::string& name,bool force){
+   refresh_webdav_shares(name);
+   auto folders=lsm::runtime::load_shared_folders(root,name);
+   std::string hash=lsm::runtime::shared_folders_serialize(folders);
+   if(!force&&shared_applied[name]==hash)return;
+   if(shared_applying.count(name))return;
+   auto now=std::chrono::steady_clock::now();
+   if(!force&&shared_retry_after[name]>now)return;
+   if(!show_running(vm_show(name)))return;
+   int port=vm_ssh_port(name);
+   std::string target,key;
+   if(port<=0||!guest_ssh_for(name,target,key)){
+     shared_retry_after[name]=now+std::chrono::seconds(30);
+     return;
+   }
+   std::string url=webdav?webdav->guest_url_for(webdav_token_for(name)):"";
+   std::string script=lsm::runtime::shared_folder_guest_script(url);
+   if(script.empty())return;
+   std::vector<std::string> argv;
+   if(has_cmd("timeout")){argv.push_back("timeout");argv.push_back("25");}
+   argv.insert(argv.end(),{"ssh","-o","BatchMode=yes","-o","ConnectTimeout=5",
+     "-p",std::to_string(port)});
+   if(!key.empty()){argv.push_back("-i");argv.push_back(key);
+     argv.push_back("-o");argv.push_back("IdentitiesOnly=yes");}
+   argv.insert(argv.end(),{"-o","StrictHostKeyChecking=no","-o",
+     "UserKnownHostsFile=/dev/null","-o","LogLevel=ERROR",target,script});
+   shared_applying.insert(name);
+   std::thread([this,name,hash,argv]{
+     std::string out;int rc=run_argv(argv,&out);
+     std::lock_guard<std::recursive_mutex> lk(state_mu);
+     shared_applying.erase(name);
+     if(rc==0){
+       shared_applied[name]=hash;
+       daemon_log("shared folders mounted in "+name+" at ~/Linux");
+     }else{
+       shared_retry_after[name]=
+         std::chrono::steady_clock::now()+std::chrono::seconds(30);
+       daemon_log("shared folders mount failed for "+name+": "+out);
+     }
+   }).detach();
+ }
+ void shared_folders_tick(){
+   build_cfg();
+   // Only the current VM is auto-applied; other running VMs keep
+   // their login LaunchAgent mount, and their token mappings stay
+   // registered in the WebDAV server.
+   apply_shared_folders_async(cfg.name,false);
  }
  static std::string toml_value(const std::string& text,const std::string& key){
    std::istringstream is(text);std::string line;
@@ -3196,6 +3317,50 @@ struct Daemon{
        if(webdav)webdav->set_enabled(on);return ok_json(true,std::string(",\"enabled\":")+(on?"true":"false"));}
      return std::string("{\"enabled\":")+(webdav&&webdav->enabled()?"true":"false")+",\"mac_path\":\"~/Linux\",\"guest_url\":\""+(webdav?esc(webdav->guest_url()):"")+"\"}";
    }
+   if(path=="/api/vm/shared-folders"||path=="/api/vm/shared-folders/add"||
+      path=="/api/vm/shared-folders/remove"||
+      path=="/api/vm/shared-folders/pick"){
+     build_cfg();
+     std::string name=query_get(query,"name");
+     if(name.empty())name=query_get(query,"vm");
+     if(name.empty())name=cfg.name;
+     if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
+     if(!fs::is_directory(vm_dir_for(name))){
+       code=404;return err_json("VM not found: "+name);}
+     if(method=="GET")return shared_folders_json(name);
+     if(method!="POST"){code=405;return err_json("method not allowed");}
+     auto folders=lsm::runtime::load_shared_folders(root,name);
+     if(path=="/api/vm/shared-folders/remove"){
+       std::string id=json_string(body,"id");
+       if(id.empty())id=body;
+       if(!lsm::runtime::remove_shared_folder(folders,id)){
+         code=404;return err_json("shared folder not found");}
+     }else{
+       std::string folder_path=json_string(body,"path");
+       bool read_only=json_bool(body,"read_only",false);
+       if(path=="/api/vm/shared-folders/pick"&&folder_path.empty()){
+         folder_path=pick_path(true);
+         if(folder_path.empty()){
+           code=409;return err_json("No folder was chosen.");}
+       }
+       lsm::runtime::SharedFolder added;std::string err;
+       if(!lsm::runtime::add_shared_folder(folders,root,folder_path,
+                                           read_only,added,err)){
+         code=400;return err_json(err);}
+     }
+     std::string err;
+     if(!lsm::runtime::save_shared_folders(root,name,folders,err)){
+       code=500;return err_json(err);}
+     shared_applied.erase(name);
+     refresh_webdav_shares(name);
+     bool running=show_running(vm_show(name));
+     if(running)apply_shared_folders_async(name,true);
+     return ok_json(true,",\"vm_name\":\""+esc(name)+
+       "\",\"message\":\""+(running
+         ? "Shared folders updated; mounting in macOS at ~/Linux."
+         : "Shared folders saved; they mount at ~/Linux when this VM starts.")+
+       "\",\"shared\":"+shared_folders_json(name));
+   }
    if(method=="POST"&&path=="/api/fs/open"){
      fs::path shared=fs::path(root)/"fs";std::error_code ec;fs::create_directories(shared,ec);
      if(has_cmd("xdg-open")){spawn_detached({"xdg-open",shared.string()});return ok_json(true);}
@@ -3595,6 +3760,7 @@ struct Daemon{
      send_rootless_visible(); // agent restart defaults to visible
      if(tick%15==3)ensure_no_focus_steal(); // KWin restart loses it
      if(tick%15==7)send_guest_performance(); // agent restart re-applies
+     if(tick%15==11)shared_folders_tick(); // mount ~/Linux once guest SSH is up
      apply_cpu_pinning(); // pin new QEMU/reims threads as they appear
      // Periodic re-assert is hide-only: in Desktop mode it must
      // never unminimize or activate over the user's work.

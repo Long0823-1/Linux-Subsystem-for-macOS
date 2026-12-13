@@ -1388,6 +1388,16 @@ int main(){
    CHECK(lsm::runtime::graphical_display_number(":0.0")==0);
    CHECK(lsm::runtime::graphical_display_number("otherhost:0")==-1);
  }
+ {
+   auto cand=lsm::runtime::usb_permission_argv_candidates(
+     "/tmp/rules","script",true,true,"/usr/bin/ksshaskpass");
+   CHECK(cand.size()==2&&cand[0][0]=="pkexec"&&cand[1][0]=="sudo"&&cand[1][1]=="-A");
+   CHECK(lsm::runtime::usb_permission_argv_candidates(
+     "/tmp/rules","script",false,true,"").empty());
+   CHECK(lsm::runtime::usb_permission_textual_agent_failure(
+     "Error creating textual authentication agent: /dev/tty"));
+   CHECK(!lsm::runtime::usb_permission_textual_agent_failure("Request dismissed"));
+ }
 
  // Additional-VM install catalog + checks.
  {

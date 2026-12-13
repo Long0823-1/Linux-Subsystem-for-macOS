@@ -1383,15 +1383,29 @@ int main(int argc,char** argv){
       if(!o){std::cerr<<"Could not stage the udev rule.\n";return 1;}}
      std::string script="install -m 0644 \"$1\" /etc/udev/rules.d/70-lsm-usb-passthrough.rules && "
        "udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --action=change";
-     std::vector<std::string> argv2;
-     if(::isatty(STDIN_FILENO))argv2={"sudo","/bin/sh","-c",script,"lsm-usb",staged.string()};
-     else{
-       // No TTY (Manager/SSH-detached): pkexec needs the graphical
-       // session environment or it tries a textual agent on /dev/tty.
+     int rc=1;
+     if(::isatty(STDIN_FILENO)){
+       rc=spawn_wait({"sudo","/bin/sh","-c",script,"lsm-usb",staged.string()});
+     }else{
+       // No TTY (Manager/SSH-detached): recover the graphical session
+       // environment, try pkexec, and on its textual-agent failure
+       // (detached logind session) retry via sudo + graphical askpass.
        lsm::runtime::recover_graphical_session_env();
-       argv2={"pkexec","/bin/sh","-c",script,"lsm-usb",staged.string()};
+       auto has=[&](const char* n){
+         return ::access((std::string("/usr/bin/")+n).c_str(),X_OK)==0||
+                ::access((std::string("/bin/")+n).c_str(),X_OK)==0;};
+       std::string askpass=lsm::runtime::find_graphical_askpass();
+       if(!askpass.empty())::setenv("SUDO_ASKPASS",askpass.c_str(),1);
+       auto candidates=lsm::runtime::usb_permission_argv_candidates(
+         staged.string(),script,has("pkexec"),has("sudo"),askpass);
+       std::string out;
+       for(size_t i=0;i<candidates.size();++i){
+         rc=spawn_capture(candidates[i],out);
+         if(rc==0)break;
+         if(!lsm::runtime::usb_permission_textual_agent_failure(out))break;
+       }
+       if(rc!=0&&!out.empty())std::cerr<<out;
      }
-     int rc=spawn_wait(argv2);
      if(rc!=0){std::cerr<<"Installing the USB permission rule failed.\n";return 1;}
      std::cout<<"USB access allowed for the selected devices. "
                 "If a device still cannot connect, unplug and replug it.\n";

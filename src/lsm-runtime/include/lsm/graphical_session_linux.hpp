@@ -148,4 +148,21 @@ inline void recover_graphical_session_env() {
     for (auto& [k, v] : updates) ::setenv(k.c_str(), v.c_str(), 1);
 }
 
+
+// Graphical sudo askpass program, if one is installed.  Used when
+// pkexec cannot reach the desktop polkit agent from a detached
+// process (see usb_permission_argv_candidates).
+inline std::string find_graphical_askpass() {
+    if (const char* env = std::getenv("SUDO_ASKPASS");
+        env && ::access(env, X_OK) == 0) return env;
+    static const char* candidates[] = {
+        "/usr/bin/ksshaskpass", "/usr/bin/ssh-askpass",
+        "/usr/lib/ssh/ssh-askpass", "/usr/libexec/ssh-askpass",
+        "/usr/bin/lxqt-openssh-askpass", "/usr/bin/gnome-ssh-askpass",
+        "/usr/bin/x11-ssh-askpass",
+    };
+    for (auto* c : candidates) if (::access(c, X_OK) == 0) return c;
+    return {};
+}
+
 } // namespace lsm::runtime

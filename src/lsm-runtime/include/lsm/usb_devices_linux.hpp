@@ -222,6 +222,28 @@ inline std::string usb_udev_rules(const std::map<std::string, std::string>& sel)
     return out;
 }
 
+// How to run the one-shot root install of the udev rule, in order.
+// pkexec first (desktop polkit agent).  But when the caller is not
+// part of the graphical logind session (lsmd started over SSH or
+// detached), pkexec cannot use the desktop agent even with DISPLAY
+// set: it falls back to a textual agent on /dev/tty and fails.
+// Measured on Arch/KDE 2026-12-13.  In that specific failure mode
+// retry with sudo + a graphical askpass program, which only needs
+// the session environment.  A cancelled pkexec prompt must NOT fall
+// through to a second prompt.
+inline bool usb_permission_textual_agent_failure(const std::string& output) {
+    return output.find("textual authentication agent") != std::string::npos;
+}
+inline std::vector<std::vector<std::string>> usb_permission_argv_candidates(
+        const std::string& staged_path, const std::string& script,
+        bool has_pkexec, bool has_sudo, const std::string& askpass) {
+    std::vector<std::vector<std::string>> out;
+    if (has_pkexec)
+        out.push_back({"pkexec", "/bin/sh", "-c", script, "lsm-usb", staged_path});
+    if (has_sudo && !askpass.empty())
+        out.push_back({"sudo", "-A", "/bin/sh", "-c", script, "lsm-usb", staged_path});
+    return out;
+}
 
 // Legacy candidate view (Apple / Bluetooth / Wi-Fi only), kept for
 // callers that only care about radios and Apple devices.
