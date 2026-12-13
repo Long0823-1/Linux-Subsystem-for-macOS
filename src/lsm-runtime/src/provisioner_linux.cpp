@@ -645,7 +645,10 @@ bool Provisioner::boot_into_recovery(){
        const uint8_t* q=at(x,y);
        if(q[2]>140&&q[0]<90&&q[1]<140)++blue;
      }
-     bool language=c1[0]+c1[1]+c1[2]<90&&c2[0]+c2[1]+c2[2]<90&&n&&blue*20>n;
+     // Measured on Tahoe at 3840x2160 (2026-12-13): the blue
+     // selection row is only ~2.6% of the centre sample, so a 5%
+     // threshold never fired and repair looped on this screen.
+     bool language=c1[0]+c1[1]+c1[2]<90&&c2[0]+c2[1]+c2[2]<90&&n&&blue*100>n;
      if(!language)break;
      log("Recovery Language picker detected; confirming preselected language");
      send_picker_key("Recovery Language Return","ret");sleep_s(10);
