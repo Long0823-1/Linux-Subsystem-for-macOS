@@ -1058,7 +1058,7 @@ struct Daemon{
    // a deleted GoldenGate's, and Tahoe Refresh apps logged in with
    // it (2026-12-13).
    lsm::runtime::GuestSshConfig cfg;
-   if(!lsm::runtime::load_guest_ssh_config(root,name,cfg))return false;
+   if(!lsm::runtime::load_or_backfill_guest_ssh_config(root,name,cfg))return false;
    target=cfg.target;key=cfg.key;
    return true;
  }

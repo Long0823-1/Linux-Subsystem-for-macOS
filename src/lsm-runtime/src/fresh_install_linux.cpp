@@ -328,6 +328,31 @@ bool save_fresh_install_state(const std::string& root, const std::string& vm_nam
     return save_state_file(fresh_install_state_path(root, vm_name), state, error);
 }
 
+bool load_or_backfill_guest_ssh_config(const std::string& root,
+                                       const std::string& vm_name,
+                                       GuestSshConfig& out) {
+    if (load_guest_ssh_config(root, vm_name, out)) return true;
+    // Per-VM state file only — load_fresh_install_state(root, vm)
+    // falls back to the legacy single-VM file, which is exactly the
+    // cross-VM attribution that must not happen here.
+    FreshInstallState state;
+    if (!load_state_file(fresh_install_state_path(root, vm_name), state))
+        return false;
+    const std::string& user = state.settings.username;
+    if (state.origin != "fresh" || state.phase != "ready" || user.empty() ||
+        user.size() > 64 ||
+        user.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+            std::string::npos)
+        return false;
+    std::string key = fresh_install_ssh_key_path(root);
+    std::error_code ec;
+    if (!fs::is_regular_file(key, ec)) return false;
+    if (!save_guest_ssh_config(root, vm_name, user + "@127.0.0.1", key, user))
+        return false;
+    return load_guest_ssh_config(root, vm_name, out);
+}
+
 bool mark_imported_install(const std::string& root, std::string& error) {
     FreshInstallState state;
     if (load_fresh_install_state(root, state) && state.origin == "fresh" &&

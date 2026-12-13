@@ -975,6 +975,32 @@ int main(){
    CHECK(!load_guest_ssh_config(sroot.string(),"GoldenGate",ssh));
    CHECK(load_guest_ssh_config(sroot.string(),"Tahoe",ssh));
    CHECK(ssh.user=="tahoeuser");
+
+   // Backfill: an older GoldenGate finish wrote no guest-ssh conf.
+   // Its own per-VM fresh state (ready, mastertest) recreates the
+   // scoped conf; the legacy single-VM state must not backfill Tahoe.
+   fs::create_directories(scfg/"guest");
+   {std::ofstream(scfg/"guest/id_ed25519")<<"key";}
+   {std::ofstream(scfg/"fresh-install-GoldenGate-AcctTest.state")
+      <<"origin=fresh\nphase=ready\nusername=mastertest\n";}
+   {std::ofstream(scfg/"fresh-install.state")
+      <<"origin=fresh\nphase=ready\nusername=legacyuser\n";}
+   CHECK(load_or_backfill_guest_ssh_config(
+       sroot.string(),"GoldenGate-AcctTest",ssh));
+   CHECK(ssh.vm=="GoldenGate-AcctTest"&&ssh.user=="mastertest");
+   CHECK(fs::exists(scfg/"guest-ssh-GoldenGate-AcctTest.conf"));
+   CHECK(remove_guest_ssh_config(sroot.string(),"Tahoe"));
+   CHECK(!load_or_backfill_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+   // Switching back and forth never disturbs either VM's settings.
+   CHECK(save_guest_ssh_config(sroot.string(),"Tahoe",
+                               "tahoeuser@127.0.0.1","/keys/tahoe","tahoeuser"));
+   for(int i=0;i<3;++i){
+     CHECK(load_or_backfill_guest_ssh_config(sroot.string(),"Tahoe",ssh));
+     CHECK(ssh.user=="tahoeuser");
+     CHECK(load_or_backfill_guest_ssh_config(
+         sroot.string(),"GoldenGate-AcctTest",ssh));
+     CHECK(ssh.user=="mastertest");
+   }
  }
 
  // Fresh-install pre-input: free choice preserved, validation before install,

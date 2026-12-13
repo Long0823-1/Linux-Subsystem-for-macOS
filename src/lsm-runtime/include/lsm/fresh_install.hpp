@@ -1,4 +1,5 @@
 #pragma once
+#include "lsm/app_registry.hpp"
 #include <string>
 
 namespace lsm::runtime {
@@ -51,6 +52,13 @@ bool save_fresh_install_state(const std::string& root, const std::string& vm_nam
 bool mark_imported_install(const std::string& root, std::string& error);
 
 std::string fresh_install_ssh_key_path(const std::string& root);
+// Load this VM's scoped guest SSH settings, backfilling them from
+// this VM's own per-VM fresh-install state when an older GoldenGate
+// finish never wrote guest-ssh-<vm>.conf. The legacy unscoped state
+// and guest-ssh.conf are never used: they can belong to another VM.
+bool load_or_backfill_guest_ssh_config(const std::string& root,
+                                       const std::string& vm_name,
+                                       GuestSshConfig& out);
 std::string fresh_install_payload_dir(const std::string& root);
 // Creates/reuses the host SSH key and writes the offline payload (settings,
 // password, kcpassword, public key, guest scripts). Call only immediately

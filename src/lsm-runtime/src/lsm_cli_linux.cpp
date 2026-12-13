@@ -402,7 +402,7 @@ int main(int argc,char** argv){
    std::string target,key;
    {
      lsm::runtime::GuestSshConfig cfg;
-     if(lsm::runtime::load_guest_ssh_config(root,vm,cfg)){
+     if(lsm::runtime::load_or_backfill_guest_ssh_config(root,vm,cfg)){
        target=cfg.target;key=cfg.key;
      }
    }
