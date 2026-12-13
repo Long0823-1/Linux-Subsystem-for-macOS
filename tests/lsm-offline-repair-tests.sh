@@ -1,6 +1,9 @@
 #!/bin/sh
 # Mocked-Recovery tests for lsm-offline-repair.sh. Synthetic Data volume,
-# real sqlite3 TCC.db fixture, PATH mocks for diskutil/dscl/defaults/chown.
+# real sqlite3 TCC.db fixtures (modern auth_value, Catalina
+# allowed/prompt_count with explicit indirect_object_identifier='UNUSED'
+# on both grant paths, legacy-minimal, unsupported schema), PATH mocks
+# for diskutil/dscl/defaults/chown.
 set -eu
 SCRIPT=${1:?usage: lsm-offline-repair-tests.sh /path/to/lsm-offline-repair.sh}
 command -v sqlite3 >/dev/null 2>&1 || { echo "sqlite3 missing; skipping"; exit 0; }
@@ -240,6 +243,8 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
   || fail "post_event row not granted"
 [ "$(sqlite3 "$TCC" "SELECT hex(csreq) FROM access WHERE service='kTCCServiceAccessibility' AND client='com.lsm.guestagent';")" = "01020304" ] \
   || fail "csreq not copied from ScreenCapture row"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceAccessibility','kTCCServicePostEvent') AND indirect_object_identifier='UNUSED';")" = 2 ] \
+  || fail "modern copied rows must carry indirect_object_identifier='UNUSED'"
 [ "$(grep -c AAAATEST "$DATA/Users/hirata/.ssh/authorized_keys")" = 1 ] \
   || fail "authorized key duplicated"
 grep -q 'com.openssh.sshd -bool false' "$MOCK_LOG" || fail "sshd override missing"
@@ -411,4 +416,81 @@ grep -q "chown -R .* $USER_BUNDLE" "$MOCK_LOG" \
   || fail "user bundle ownership not handed back"
 echo "$out" | grep -q 'user guest agent bundle replaced' \
   || fail "user bundle replacement not logged: $out"
+# Catalina (10.15) schema: allowed/prompt_count, no auth_value, and
+# indirect_object_identifier defaults to NULL on purpose -- the repair
+# must write 'UNUSED' explicitly (tccd ignores NULL rows) on both the
+# csreq-copy path and the fresh-rows path. A pre-existing denied
+# Accessibility row (allowed=0, prompt_count=5) must be updated to
+# allowed=1/prompt_count=1, and a pre-existing NULL-indirect PostEvent
+# row stays (ignored) beside the granted UNUSED row.
+rm -f "$TCC"
+sqlite3 "$TCC" "CREATE TABLE access (service TEXT NOT NULL, client TEXT NOT NULL,
+  client_type INTEGER NOT NULL, allowed INTEGER NOT NULL,
+  prompt_count INTEGER NOT NULL, csreq BLOB, policy_id INTEGER,
+  indirect_object_identifier_type INTEGER,
+  indirect_object_identifier TEXT DEFAULT NULL,
+  indirect_object_code_identity BLOB, flags INTEGER,
+  last_modified INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (service, client, client_type, indirect_object_identifier));
+  INSERT INTO access (service,client,client_type,allowed,prompt_count,csreq,flags,last_modified,indirect_object_identifier)
+  VALUES ('kTCCServiceScreenCapture','com.lsm.guestagent',0,1,1,X'01020304',0,1,'UNUSED');
+  INSERT INTO access (service,client,client_type,allowed,prompt_count,csreq,flags,last_modified,indirect_object_identifier)
+  VALUES ('kTCCServiceAccessibility','com.lsm.guestagent',0,0,5,X'FF',0,1,'UNUSED');
+  INSERT INTO access (service,client,client_type,allowed,prompt_count,csreq,flags,last_modified,indirect_object_identifier)
+  VALUES ('kTCCServicePostEvent','com.lsm.guestagent',0,0,1,X'FF',0,1,NULL);"
+out=$(run_repair) || fail "catalina csreq-copy repair failed: $out"
+echo "$out" | grep -q 'tcc schema: legacy' \
+  || fail "catalina schema not detected as legacy: $out"
+grep -q '^tcc=granted$' "$PAYLOAD/lsm-repair-result.txt" \
+  || fail "catalina result tcc not granted"
+for service in kTCCServiceAccessibility kTCCServicePostEvent; do
+  [ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE service='$service' AND client='com.lsm.guestagent' AND allowed=1 AND prompt_count=1 AND indirect_object_identifier='UNUSED' AND hex(csreq)='01020304';")" = 1 ] \
+    || fail "catalina $service row not granted by csreq copy"
+done
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE indirect_object_identifier IS NULL;")" = 1 ] \
+  || fail "catalina pre-existing NULL row should be left alone"
+out=$(run_repair) || fail "catalina csreq-copy re-repair failed: $out"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access;")" = 4 ] \
+  || fail "catalina re-repair duplicated rows (3 UNUSED + 1 pre-existing NULL)"
+# Fresh rows on Catalina: mock codesign installs the bundle and all
+# 3 services x 3 client spellings land as allowed=1/prompt_count=1
+# with explicit 'UNUSED'.
+export LSM_REPAIR_CODESIGN="$BIN2/codesign" LSM_REPAIR_CSREQ="$BIN2/csreq"
+out=$(run_repair) || fail "catalina fresh-rows repair failed: $out"
+unset LSM_REPAIR_CODESIGN LSM_REPAIR_CSREQ
+grep -q '^tcc=granted$' "$PAYLOAD/lsm-repair-result.txt" \
+  || fail "catalina fresh-rows result tcc not granted"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE allowed=1 AND prompt_count=1 AND indirect_object_identifier='UNUSED' AND hex(csreq)='01020304';")" = 9 ] \
+  || fail "catalina fresh rows not granted for all services/clients"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE indirect_object_identifier IS NULL;")" = 1 ] \
+  || fail "catalina fresh rows overwrote the pre-existing NULL row"
+# Older allowed-era table (pre-10.15 shape): no indirect/flags/
+# last_modified columns at all. The csreq-copy path must still grant.
+rm -f "$TCC"
+sqlite3 "$TCC" "CREATE TABLE access (service TEXT NOT NULL, client TEXT NOT NULL,
+  client_type INTEGER NOT NULL, allowed INTEGER NOT NULL,
+  prompt_count INTEGER NOT NULL, csreq BLOB,
+  PRIMARY KEY (service, client, client_type));
+  INSERT INTO access (service,client,client_type,allowed,prompt_count,csreq)
+  VALUES ('kTCCServiceScreenCapture','com.lsm.guestagent',0,1,1,X'01020304');"
+out=$(run_repair) || fail "legacy-minimal repair failed: $out"
+grep -q '^tcc=granted$' "$PAYLOAD/lsm-repair-result.txt" \
+  || fail "legacy-minimal result tcc not granted"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access WHERE allowed=1 AND prompt_count=1 AND hex(csreq)='01020304';")" = 3 ] \
+  || fail "legacy-minimal rows not granted"
+out=$(run_repair) || fail "legacy-minimal re-repair failed: $out"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access;")" = 3 ] \
+  || fail "legacy-minimal re-repair duplicated rows"
+# Unsupported schema (neither auth_value nor allowed): repair reports
+# grant-failed, exits non-zero, and writes nothing to the table.
+rm -f "$TCC"
+sqlite3 "$TCC" "CREATE TABLE access (service TEXT, client TEXT,
+  client_type INTEGER, csreq BLOB);"
+if out=$(run_repair 2>&1); then fail "unsupported schema unexpectedly succeeded"; fi
+echo "$out" | grep -q 'tcc access schema unsupported' \
+  || fail "unsupported schema not logged: $out"
+grep -q '^tcc=grant-failed$' "$PAYLOAD/lsm-repair-result.txt" \
+  || fail "unsupported schema result tcc not grant-failed"
+[ "$(sqlite3 "$TCC" "SELECT count(*) FROM access;")" = 0 ] \
+  || fail "unsupported schema was written to"
 echo "lsm-offline-repair-tests: all checks passed"

@@ -14,6 +14,15 @@
 #   - if codesign+csreq exist in Recovery, also installs the new agent
 #     bundle system-wide and writes fresh TCC rows for all services.
 #
+# The TCC grant detects the access-table schema generation (same
+# branching as lsm-tcc-grant.sh): auth_value present = modern (Big Sur+,
+# auth_value=2); allowed present = legacy (Catalina and earlier,
+# allowed=1/prompt_count=1, no auth_value column). Optional columns are
+# only written when present, and indirect_object_identifier is written
+# explicitly as 'UNUSED' when it exists (NULL rows are ignored by tccd).
+# A schema matching neither generation is left untouched and reported
+# as tcc=grant-failed.
+#
 # It never resets a password, never adds a sudoers entry, and backs up
 # TCC.db (and the old agent bundle / LaunchAgent) before changing them.
 # A machine-readable result is written to <payload>/lsm-repair-result.txt
@@ -639,8 +648,86 @@ if [ -z "$SQLITE" ] || [ ! -x "$SQLITE" ]; then
   RESULT_TCC=no-sqlite3; write_result; exit 3
 fi
 
+# Detect the access-table schema generation. Both grant paths below
+# (fresh rows for a newly signed bundle, and copying the csreq from the
+# existing ScreenCapture row) share the column list built here; only
+# the value expressions differ (fixed values vs copied from the source
+# row). GRANT_COLUMNS is service,client,client_type,<grant columns>,
+# csreq,<trailing optional columns>; FRESH_VALUES/COPY_VALUES cover the
+# grant columns and FRESH_SUFFIX/COPY_SUFFIX the trailing ones.
+COLUMNS=$("$SQLITE" "$TCC_DB" "PRAGMA table_info(access);" 2>/dev/null || true)
+COLUMN_NAMES=" $(printf '%s\n' "$COLUMNS" | cut -d'|' -f2 | tr '\n' ' ')"
+has_column() { case "$COLUMN_NAMES" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+TCC_SCHEMA=unsupported
+GRANT_COLUMNS="service,client,client_type"
+FRESH_VALUES=""; COPY_VALUES=""; FRESH_SUFFIX=""; COPY_SUFFIX=""
+FRESH_UPDATE="csreq=excluded.csreq"; COPY_UPDATE="csreq=excluded.csreq"
+GRANTED_PREDICATE="1=0"; VERIFY_INDIRECT=""
+for required in service client client_type csreq; do
+  has_column "$required" || TCC_SCHEMA=missing-required
+done
+if [ "$TCC_SCHEMA" != missing-required ]; then
+  if has_column auth_value; then
+    TCC_SCHEMA=modern; GRANTED_PREDICATE="auth_value=2"
+    GRANT_COLUMNS="$GRANT_COLUMNS,auth_value"
+    FRESH_VALUES="$FRESH_VALUES,2"; COPY_VALUES="$COPY_VALUES,2"
+    FRESH_UPDATE="auth_value=2,$FRESH_UPDATE"
+    COPY_UPDATE="auth_value=2,$COPY_UPDATE"
+    if has_column auth_reason; then
+      GRANT_COLUMNS="$GRANT_COLUMNS,auth_reason"
+      FRESH_VALUES="$FRESH_VALUES,4"; COPY_VALUES="$COPY_VALUES,auth_reason"
+      FRESH_UPDATE="$FRESH_UPDATE,auth_reason=4"
+    fi
+    if has_column auth_version; then
+      GRANT_COLUMNS="$GRANT_COLUMNS,auth_version"
+      FRESH_VALUES="$FRESH_VALUES,1"; COPY_VALUES="$COPY_VALUES,auth_version"
+      FRESH_UPDATE="$FRESH_UPDATE,auth_version=1"
+    fi
+  elif has_column allowed; then
+    TCC_SCHEMA=legacy; GRANTED_PREDICATE="allowed=1"
+    GRANT_COLUMNS="$GRANT_COLUMNS,allowed"
+    FRESH_VALUES="$FRESH_VALUES,1"; COPY_VALUES="$COPY_VALUES,1"
+    FRESH_UPDATE="allowed=1,$FRESH_UPDATE"
+    COPY_UPDATE="allowed=1,$COPY_UPDATE"
+    if has_column prompt_count; then
+      GRANT_COLUMNS="$GRANT_COLUMNS,prompt_count"
+      FRESH_VALUES="$FRESH_VALUES,1"; COPY_VALUES="$COPY_VALUES,1"
+      FRESH_UPDATE="$FRESH_UPDATE,prompt_count=1"
+      COPY_UPDATE="$COPY_UPDATE,prompt_count=1"
+    fi
+  fi
+fi
+if [ "$TCC_SCHEMA" = modern ] || [ "$TCC_SCHEMA" = legacy ]; then
+  GRANT_COLUMNS="$GRANT_COLUMNS,csreq"
+  if has_column flags; then
+    GRANT_COLUMNS="$GRANT_COLUMNS,flags"
+    FRESH_SUFFIX="$FRESH_SUFFIX,0"; COPY_SUFFIX="$COPY_SUFFIX,flags"
+    FRESH_UPDATE="$FRESH_UPDATE,flags=0"
+  fi
+  if has_column last_modified; then
+    GRANT_COLUMNS="$GRANT_COLUMNS,last_modified"
+    FRESH_SUFFIX="$FRESH_SUFFIX,$NOW"; COPY_SUFFIX="$COPY_SUFFIX,$NOW"
+    FRESH_UPDATE="$FRESH_UPDATE,last_modified=$NOW"
+    COPY_UPDATE="$COPY_UPDATE,last_modified=$NOW"
+  fi
+  CONFLICT_TARGET="service,client,client_type"
+  if has_column indirect_object_identifier; then
+    # Explicit 'UNUSED', never NULL/default: tccd ignores NULL rows.
+    GRANT_COLUMNS="$GRANT_COLUMNS,indirect_object_identifier"
+    FRESH_SUFFIX="$FRESH_SUFFIX,'UNUSED'"
+    COPY_SUFFIX="$COPY_SUFFIX,'UNUSED'"
+    CONFLICT_TARGET="$CONFLICT_TARGET,indirect_object_identifier"
+    VERIFY_INDIRECT=" AND indirect_object_identifier='UNUSED'"
+  fi
+  log "tcc schema: $TCC_SCHEMA"
+else
+  log "tcc access schema unsupported (neither auth_value nor allowed); leaving TCC.db untouched"
+fi
+
 grant_ok=false
-if [ "$RESULT_AGENT_UPDATED" = true ]; then
+if [ "$TCC_SCHEMA" = unsupported ] || [ "$TCC_SCHEMA" = missing-required ]; then
+  : # grant_ok stays false; reported as grant-failed below.
+elif [ "$RESULT_AGENT_UPDATED" = true ]; then
   # Fresh rows for the newly signed bundle, all services/clients.
   REQ=$("$CODESIGN" -d -r- "$D/$BUNDLE_REL" 2>/dev/null \
         | sed -n 's/^#* *designated => //p' | head -1)
@@ -653,10 +740,9 @@ if [ "$RESULT_AGENT_UPDATED" = true ]; then
                     "/$BUNDLE_REL/Contents/MacOS/lsm-guest-agent|1" \
                     "/usr/local/bin/lsm-guest-agent|1"; do
         c=${client%|*}; t=${client#*|}
-        SQL="$SQL INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
-          VALUES ('$service','$c',$t,2,4,1,X'$CSREQ_HEX',0,$NOW)
-          ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
-            auth_value=2,auth_reason=4,auth_version=1,csreq=excluded.csreq,flags=0,last_modified=$NOW;"
+        SQL="$SQL INSERT INTO access ($GRANT_COLUMNS)
+          VALUES ('$service','$c',$t$FRESH_VALUES,X'$CSREQ_HEX'$FRESH_SUFFIX)
+          ON CONFLICT($CONFLICT_TARGET) DO UPDATE SET $FRESH_UPDATE;"
       done
     done
     SQL="$SQL COMMIT;"
@@ -664,28 +750,27 @@ if [ "$RESULT_AGENT_UPDATED" = true ]; then
   fi
   rm -f "$CSREQ_FILE"
 fi
-if [ "$grant_ok" != true ]; then
+if [ "$grant_ok" != true ] && \
+   { [ "$TCC_SCHEMA" = modern ] || [ "$TCC_SCHEMA" = legacy ]; }; then
   # Copy the csreq from the agent's existing ScreenCapture row: the same
   # signed identity then holds Accessibility + PostEvent too. This is the
   # path when Recovery has no codesign (the usual case).
   ROWS=$("$SQLITE" "$TCC_DB" \
-    "SELECT count(*) FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    "SELECT count(*) FROM access WHERE service='kTCCServiceScreenCapture' AND $GRANTED_PREDICATE AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
     2>/dev/null || echo 0)
   case "$ROWS" in ''|*[!0-9]*) ROWS=0 ;; esac
   if [ "$ROWS" -gt 0 ]; then
     SQL="BEGIN IMMEDIATE;
-      INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
-        SELECT 'kTCCServiceAccessibility',client,client_type,2,auth_reason,auth_version,csreq,flags,$NOW
-        FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2
+      INSERT INTO access ($GRANT_COLUMNS)
+        SELECT 'kTCCServiceAccessibility',client,client_type$COPY_VALUES,csreq$COPY_SUFFIX
+        FROM access WHERE service='kTCCServiceScreenCapture' AND $GRANTED_PREDICATE
           AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%')
-        ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
-          auth_value=2,csreq=excluded.csreq,last_modified=$NOW;
-      INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,flags,last_modified)
-        SELECT 'kTCCServicePostEvent',client,client_type,2,auth_reason,auth_version,csreq,flags,$NOW
-        FROM access WHERE service='kTCCServiceScreenCapture' AND auth_value=2
+        ON CONFLICT($CONFLICT_TARGET) DO UPDATE SET $COPY_UPDATE;
+      INSERT INTO access ($GRANT_COLUMNS)
+        SELECT 'kTCCServicePostEvent',client,client_type$COPY_VALUES,csreq$COPY_SUFFIX
+        FROM access WHERE service='kTCCServiceScreenCapture' AND $GRANTED_PREDICATE
           AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%')
-        ON CONFLICT(service,client,client_type,indirect_object_identifier) DO UPDATE SET
-          auth_value=2,csreq=excluded.csreq,last_modified=$NOW;
+        ON CONFLICT($CONFLICT_TARGET) DO UPDATE SET $COPY_UPDATE;
       COMMIT;"
     if "$SQLITE" "$TCC_DB" "$SQL" >/dev/null 2>&1; then grant_ok=true; fi
   else
@@ -695,10 +780,10 @@ fi
 
 if [ "$grant_ok" = true ]; then
   AX=$("$SQLITE" "$TCC_DB" \
-    "SELECT count(*) FROM access WHERE service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    "SELECT count(*) FROM access WHERE service='kTCCServiceAccessibility' AND $GRANTED_PREDICATE$VERIFY_INDIRECT AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
     2>/dev/null || echo 0)
   PE=$("$SQLITE" "$TCC_DB" \
-    "SELECT count(*) FROM access WHERE service='kTCCServicePostEvent' AND auth_value=2 AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
+    "SELECT count(*) FROM access WHERE service='kTCCServicePostEvent' AND $GRANTED_PREDICATE$VERIFY_INDIRECT AND (client='$IDENTIFIER' OR client LIKE '%lsm-guest-agent%');" \
     2>/dev/null || echo 0)
   log "tcc rows granted: accessibility=$AX post_event=$PE"
   case "$AX" in ''|*[!0-9]*) AX=0 ;; esac
