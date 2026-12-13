@@ -45,9 +45,17 @@ std::time_t mtime_of(const fs::path& p){std::error_code ec;auto ft=fs::last_writ
  if(ec)return std::time(nullptr);
  return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()+
    std::chrono::duration_cast<std::chrono::system_clock::duration>(ft-fs::file_time_type::clock::now()));}
+thread_local std::string tls_method,tls_path,tls_depth;
+void share_log(const std::string& method,const std::string& path,int code,const std::string& depth){
+ const char* lg=std::getenv("LSM_SHARE_LOG");if(!lg||!*lg)return;
+ size_t second=path.find('/',1);
+ std::ofstream(lg,std::ios::app)<<method<<" "<<(second==std::string::npos?"/":path.substr(second))
+   <<" -> "<<code<<" depth="<<depth<<"\n";
+}
 void respond(int s,int code,const std::string& body,const std::string& type="text/plain; charset=utf-8",const std::string& extra=""){
  const char* reason=code==200?"OK":code==201?"Created":code==204?"No Content":code==207?"Multi-Status":
    code==403?"Forbidden":code==404?"Not Found":code==405?"Method Not Allowed":code==409?"Conflict":"Error";
+ share_log(tls_method,tls_path,code,tls_depth);
  std::ostringstream o;o<<"HTTP/1.1 "<<code<<" "<<reason<<"\r\nServer: LSM\r\nDAV: 1,2\r\nMS-Author-Via: DAV\r\nContent-Length: "<<body.size()<<"\r\nContent-Type: "<<type<<"\r\nConnection: close\r\n"<<extra<<"\r\n"<<body;send_all(s,o.str());
 }
 }
@@ -92,6 +100,7 @@ void WebDavServer::serve(uintptr_t sockv){
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(!enabled_){respond(s,403,"WebDAV sharing is disabled");::close(s);return;}
  std::string path=url_decode(raw_path.substr(0,raw_path.find('?')));
+ tls_method=method;tls_path=path;tls_depth=headers["depth"];
  // First segment is the per-VM token. Only that token's mappings
  // are visible; the legacy global token keeps the home share.
  std::string token=path.size()>1?path.substr(1,path.find('/',1)-1):"";
