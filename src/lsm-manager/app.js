@@ -1895,6 +1895,11 @@ if (location.hash === "#vm-settings-sip") {
   setVmSettings(true);
   setTimeout(() => $("vm-sip-section")?.scrollIntoView({ block: "start" }), 600);
 }
+// #vm-add opens VM settings with the Add VM form (locale listboxes).
+if (location.hash === "#vm-add") {
+  setVmSettings(true);
+  setTimeout(() => $("vm-add-toggle")?.click(), 600);
+}
 
 // Screen Recording permission state (user-granted in macOS Settings when
 // offline auto-grant was not possible). Poll and show/hide the banner.
