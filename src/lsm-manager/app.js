@@ -693,6 +693,83 @@ function renderVmSip(r) {
   syncVmSipForm();
 }
 
+function renderSharedFolders(shared) {
+  const list = $("vm-shared-list");
+  list.replaceChildren();
+  const folders = shared?.folders || [];
+  $("vm-shared-note").textContent =
+    `Folders chosen here appear in ${shared?.vm_name || "this VM"} at ~/Linux/<name> ` +
+    `(your Linux home is ~/Linux/home). Settings are per VM and are kept across restarts. ` +
+    (shared?.running
+      ? (shared.mounted ? "Mounted now." : "Mounting in macOS…")
+      : "They mount when this VM starts.");
+  if (!folders.length) {
+    list.textContent = "No shared folders yet for this VM.";
+    return;
+  }
+  for (const folder of folders) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const label = document.createElement("span");
+    label.textContent =
+      `${folder.guest_path}  ←  ${folder.host_path}` +
+      (folder.read_only ? " · read-only" : " · read/write") +
+      (folder.exists ? "" : " · ⚠ folder not found on Linux");
+    const button = document.createElement("button");
+    button.className = "btn";
+    button.textContent = "Remove";
+    button.onclick = async () => {
+      const name = $("vm-select").value;
+      button.disabled = true;
+      try {
+        const r = await api(
+          `/api/vm/shared-folders/remove?name=${encodeURIComponent(name)}`,
+          { method: "POST", body: JSON.stringify({ id: folder.id }) });
+        if (!r.ok) { toast(r.error || "Couldn't remove the shared folder.", "bad"); return; }
+        toast(r.message || "Shared folder removed.");
+        renderSharedFolders(r.shared);
+      } catch {
+        toast("Couldn't remove the shared folder.", "bad");
+      } finally {
+        button.disabled = false;
+      }
+    };
+    row.append(label, button);
+    list.appendChild(row);
+  }
+}
+async function refreshSharedFolders(name) {
+  try {
+    const shared = await api(
+      `/api/vm/shared-folders?name=${encodeURIComponent(name)}`);
+    if (shared.ok && $("vm-select").value === name)
+      renderSharedFolders(shared);
+  } catch { /* keep previous list */ }
+}
+async function addSharedFolder(pick) {
+  const name = $("vm-select").value;
+  const path = $("vm-shared-path").value.trim();
+  if (!pick && !path) { toast("Enter a Linux folder path, or choose one.", "bad"); return; }
+  const button = $(pick ? "vm-shared-pick" : "vm-shared-add");
+  button.disabled = true;
+  try {
+    const r = await api(
+      `/api/vm/shared-folders/${pick ? "pick" : "add"}?name=${encodeURIComponent(name)}`,
+      { method: "POST",
+        body: JSON.stringify({ path, read_only: $("vm-shared-readonly").checked }) });
+    if (!r.ok) { toast(r.error || "Couldn't add the shared folder.", "bad"); return; }
+    $("vm-shared-path").value = "";
+    toast(r.message || "Shared folder added.");
+    renderSharedFolders(r.shared);
+  } catch {
+    toast("Couldn't add the shared folder.", "bad");
+  } finally {
+    button.disabled = false;
+  }
+}
+$("vm-shared-add").onclick = () => addSharedFolder(false);
+$("vm-shared-pick").onclick = () => addSharedFolder(true);
+
 function renderVmSettings(r) {
   vmSettingsState = r;
   $("vm-state").textContent = `${r.name} · ${vmStateLabel(r.state)}${r.current ? " · current VM" : ""}`;
@@ -852,6 +929,7 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
     const settings = await api(`/api/vm/settings?name=${encodeURIComponent(name)}`);
     if (!settings.ok) throw new Error(settings.error || "VM settings unavailable");
     renderVmSettings(settings);
+    await refreshSharedFolders(name);
   } catch (e) {
     toast(e.message || "Couldn't load VM settings.", "bad");
   }

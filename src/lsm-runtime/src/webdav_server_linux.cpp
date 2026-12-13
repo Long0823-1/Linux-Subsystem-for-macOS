@@ -30,6 +30,12 @@ void respond(int s,int code,const std::string& body,const std::string& type="tex
 }
 }
 WebDavServer::WebDavServer(uint16_t port,std::string token):port_(port),token_(std::move(token)){}
+void WebDavServer::set_shares(const std::string& token,std::vector<Share> shares){
+ std::lock_guard<std::mutex> lk(shares_mu_);shares_by_token_[token]=std::move(shares);
+}
+void WebDavServer::clear_shares(const std::string& token){
+ std::lock_guard<std::mutex> lk(shares_mu_);shares_by_token_.erase(token);
+}
 WebDavServer::~WebDavServer(){stop();}
 bool WebDavServer::start(std::string& err){
  if(running_)return true;
@@ -59,14 +65,26 @@ void WebDavServer::serve(uintptr_t sockv){
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(!enabled_){respond(s,403,"WebDAV sharing is disabled");::close(s);return;}
  std::string path=url_decode(raw_path.substr(0,raw_path.find('?')));
- std::string prefix="/"+token_;
- if(path!=prefix&&path.rfind(prefix+"/",0)!=0){respond(s,403,"invalid token");::close(s);return;}
+ // First segment is the per-VM token. Only that token's mappings
+ // are visible; the legacy global token keeps the home share.
+ std::string token=path.size()>1?path.substr(1,path.find('/',1)-1):"";
+ std::vector<Share> shares;
+ {std::lock_guard<std::mutex> lk(shares_mu_);
+  auto it=shares_by_token_.find(token);
+  if(it!=shares_by_token_.end())shares=it->second;
+  else if(token==token_)shares={{"home",home_dir(),false}};
+  else {respond(s,403,"invalid token");::close(s);return;}}
+ std::string prefix="/"+token;
  std::string rel=path.size()>prefix.size()?path.substr(prefix.size()+1):"";
- // Mapping: /home/... -> $HOME/... ; bare / lists the mapping.
- fs::path target;bool is_root=rel.empty();
+ fs::path target;bool is_root=rel.empty();bool read_only=false;
  if(!is_root){
-   if(rel=="home"||rel.rfind("home/",0)==0){std::string sub=rel.size()>4?rel.substr(5):"";if(!safe_join(home_dir(),sub,target)){respond(s,403,"path escapes share");::close(s);return;}}
-   else {respond(s,404,"unknown share");::close(s);return;}
+   std::string share_name=rel.substr(0,rel.find('/'));
+   const Share* share=nullptr;
+   for(auto&sh:shares)if(sh.name==share_name)share=&sh;
+   if(!share){respond(s,404,"unknown share");::close(s);return;}
+   read_only=share->read_only;
+   std::string sub=rel.size()>share_name.size()?rel.substr(share_name.size()+1):"";
+   if(!safe_join(share->host_path,sub,target)){respond(s,403,"path escapes share");::close(s);return;}
  }
  std::string base_name=target.filename().string();
  if(base_name.rfind("._",0)==0||base_name==".DS_Store"){respond(s,204,"");::close(s);return;}
@@ -81,7 +99,9 @@ void WebDavServer::serve(uintptr_t sockv){
      if(!dir)x<<"<D:getcontentlength>"<<size<<"</D:getcontentlength>";
      x<<"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
    };
-   if(is_root){item(prefix+"/",fs::path("LSM-Linux"));item(prefix+"/home/",fs::path(home_dir()));}
+   if(is_root){item(prefix+"/",fs::path("LSM-Linux"));
+     for(auto&sh:shares)if(fs::is_directory(sh.host_path,ec))
+       item(prefix+"/"+sh.name+"/",fs::path(sh.name));}
    else{
      if(!fs::exists(target,ec)){respond(s,404,"not found");::close(s);return;}
      item(raw_path,target);
@@ -92,6 +112,8 @@ void WebDavServer::serve(uintptr_t sockv){
    x<<"</D:multistatus>";respond(s,207,x.str(),"application/xml; charset=utf-8");::close(s);return;
  }
  if(is_root){respond(s,405,"share root is read-only");::close(s);return;}
+ if(read_only&&(method=="PUT"||method=="DELETE"||method=="MKCOL")){
+   respond(s,403,"shared folder is read-only");::close(s);return;}
  if(method=="GET"||method=="HEAD"){
    if(!fs::is_regular_file(target,ec)){respond(s,404,"not found");::close(s);return;}
    std::ifstream f(target,std::ios::binary);std::string data((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());

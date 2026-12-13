@@ -8,8 +8,11 @@
 // and .DS_Store files are accepted and dropped, so they never litter the Windows drives.
 #include <atomic>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace lsm::runtime {
 
@@ -24,6 +27,20 @@ public:
     bool enabled() const { return enabled_.load(); }
     // What macOS mounts.
     std::string guest_url() const { return "http://10.0.2.2:" + std::to_string(port_) + "/" + token_ + "/"; }
+    std::string guest_url_for(const std::string& token) const {
+        return "http://10.0.2.2:" + std::to_string(port_) + "/" + token + "/";
+    }
+
+    // Linux: per-VM shared folders. Each VM gets its own random
+    // token; only that token's mappings are visible under it, so
+    // folders configured for one VM never appear in another.
+    struct Share {
+        std::string name;      // guest-visible name under ~/Linux
+        std::string host_path; // absolute Linux path
+        bool read_only = false;
+    };
+    void set_shares(const std::string& token, std::vector<Share> shares);
+    void clear_shares(const std::string& token);
 
 private:
     void accept_loop();
@@ -31,6 +48,8 @@ private:
 
     uint16_t port_;
     std::string token_;
+    std::mutex shares_mu_;
+    std::map<std::string, std::vector<Share>> shares_by_token_;
     uintptr_t listen_ = ~static_cast<uintptr_t>(0);
     std::atomic<bool> running_{false}, enabled_{true};
     std::atomic<int> clients_{0};

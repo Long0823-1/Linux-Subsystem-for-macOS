@@ -94,6 +94,7 @@ add_library(lsm-appman STATIC
     src/guest_session_policy_linux.cpp
     src/guest_app_sync_linux.cpp
     src/webdav_server_linux.cpp
+    src/shared_folders_linux.cpp
     src/updater_linux.cpp
 )
 target_include_directories(lsm-appman PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

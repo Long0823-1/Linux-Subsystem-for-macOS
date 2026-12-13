@@ -78,6 +78,11 @@ ctest --test-dir build-linux --output-on-failure
   `lsm-guest-agent` is auto-granted during setup / guest-agent install
   (no user toggle) and live rootless frames are verified.
 - WebDAV share of `$HOME` for the guest (`~/Linux/home`), token-protected.
+  VM Settings → Shared folders adds per-VM Linux folders (read/write or
+  read-only) at `~/Linux/<name>`; each VM has its own token and folder
+  list, settings persist across restarts, and a guest LaunchAgent
+  remounts `~/Linux` at login. Missing folders are shown in VM
+  Settings and omitted from the guest until they exist again.
 - Provisioning asset discovery and LSM runtime invocation when a Linux
   runtime is installed.
 

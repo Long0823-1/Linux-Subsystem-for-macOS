@@ -18,6 +18,7 @@
 #include "lsm/updater.hpp"
 #include "lsm/vm_manager.hpp"
 #include "lsm/webdav_server.hpp"
+#include "lsm/shared_folders_linux.hpp"
 #include "lsm/usb_devices_linux.hpp"
 #include "lsm/graphical_session_linux.hpp"
 #include <arpa/inet.h>
@@ -1525,6 +1526,64 @@ int main(){
    FreshInstallState la,lb;
    CHECK(load_fresh_install_state(root.string(),"Tahoe",la)&&la.phase=="ready");
    CHECK(load_fresh_install_state(root.string(),"Tahoe-2",lb)&&lb.phase=="installing");
+ }
+ { // Per-VM shared folders: config isolation, validation, WebDAV.
+   using namespace lsm::runtime;
+   auto docs=root/"My Docs";fs::create_directories(docs);
+   {std::ofstream(docs/"hello.txt")<<"shared-hello";}
+   auto pics=root/"pics";fs::create_directories(pics);
+   std::vector<SharedFolder> tahoe,gg;SharedFolder added;std::string err;
+   CHECK(add_shared_folder(tahoe,root.string(),docs.string(),false,added,err));
+   CHECK(added.name=="My-Docs"&&added.exists);
+   CHECK(add_shared_folder(gg,root.string(),pics.string(),true,added,err));
+   CHECK(save_shared_folders(root.string(),"Tahoe",tahoe,err));
+   CHECK(save_shared_folders(root.string(),"GoldenGate",gg,err));
+   auto lt=load_shared_folders(root.string(),"Tahoe");
+   auto lg=load_shared_folders(root.string(),"GoldenGate");
+   CHECK(lt.size()==1&&lt[0].host_path==fs::canonical(docs).string());
+   CHECK(lg.size()==1&&lg[0].read_only);
+   CHECK(lt[0].name!=lg[0].name);
+   // Duplicate path updates read-only instead of duplicating.
+   CHECK(add_shared_folder(tahoe,root.string(),docs.string(),true,added,err));
+   CHECK(tahoe.size()==1&&tahoe[0].read_only);
+   CHECK(add_shared_folder(tahoe,root.string(),docs.string(),false,added,err));
+   // Rejections: relative, missing, root, VM storage.
+   std::string canon;
+   CHECK(!validate_shared_folder_path(root.string(),"relative",canon,err));
+   CHECK(!validate_shared_folder_path(root.string(),(root/"nope").string(),canon,err));
+   CHECK(!validate_shared_folder_path(root.string(),"/",canon,err));
+   auto vms=root/"runtime"/"reims-ctl"/"vms";fs::create_directories(vms);
+   CHECK(!validate_shared_folder_path(root.string(),vms.string(),canon,err));
+   // Missing folder is reported, not dropped.
+   auto gone=root/"gone";fs::create_directories(gone);
+   std::vector<SharedFolder> gf;
+   CHECK(add_shared_folder(gf,root.string(),gone.string(),false,added,err));
+   fs::remove_all(gone);
+   auto parsed=shared_folders_parse(shared_folders_serialize(gf));
+   CHECK(parsed.size()==1&&!parsed[0].exists);
+   CHECK(remove_shared_folder(gf,parsed[0].id)&&gf.empty());
+   // Guest script installs a login LaunchAgent and mounts ~/Linux.
+   std::string script=shared_folder_guest_script(
+       "http://10.0.2.2:17422/token/");
+   CHECK(script.find("com.lsm.shared-folders")!=std::string::npos);
+   CHECK(script.find("mount_webdav")!=std::string::npos);
+   CHECK(script.find("$HOME/Linux")!=std::string::npos);
+   // WebDAV: per-VM tokens see only their own folders; read-only
+   // shares refuse writes.
+   WebDavServer dav(27423,"legacy-token");
+   dav.set_shares("tahoe-token",{{"My-Docs",docs.string(),false}});
+   dav.set_shares("gg-token",{{"pics",pics.string(),true}});
+   std::string derr;CHECK(dav.start(derr));
+   std::string root_listing=http_get(27423,"/tahoe-token/");
+   CHECK(root_listing.find("My-Docs")!=std::string::npos);
+   CHECK(root_listing.find("pics")==std::string::npos);
+   std::string file=http_get(27423,"/tahoe-token/My-Docs/hello.txt");
+   CHECK(file.find("hello.txt")!=std::string::npos);
+   std::string denied=http_get(27423,"/gg-token/My-Docs/hello.txt");
+   CHECK(denied.find("404")!=std::string::npos);
+   std::string bad=http_get(27423,"/wrong-token/");
+   CHECK(bad.find("403")!=std::string::npos);
+   dav.stop();
  }
  fs::remove_all(root);
  if(failures){std::cerr<<failures<<" failures\n";return 1;}

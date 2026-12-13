@@ -1640,6 +1640,10 @@ struct Daemon{
      fs::remove(lsm::runtime::app_registry_path(root,name),ec);
      fs::remove_all(config_dir()/"apps"/name,ec);
      lsm::runtime::remove_guest_ssh_config(root,name);
+     if(webdav)webdav->clear_shares(webdav_token_for(name));
+     fs::remove(lsm::runtime::shared_folders_config_path(root,name),ec);
+     fs::remove(config_dir()/("webdav-token-"+name+".txt"),ec);
+     shared_applied.erase(name);shared_retry_after.erase(name);
      if(lsm::runtime::legacy_app_registry_owner(root)==name){
        fs::remove(config_dir()/"apps.json",ec);
        fs::remove(config_dir()/"apps"/".legacy-owner",ec);
