@@ -280,7 +280,7 @@ Installs above were isolated verification VMs on the Arch SSD with the
 QEMU window shown; verification targets were deleted after recording
 (except paused/failing remnants).
 
-### Guest-agent linkage (2026-12-13, agent 0.3.32)
+### Guest-agent linkage (2026-12-13, agent 0.3.32; Monterey re-verified on 0.3.33)
 
 Reinstalled isolated VMs, legacy flavor unless noted, probe =
 `scripts/lsm-agent-probe.py` (stats/descriptor/frame/launch):
@@ -290,9 +290,9 @@ Reinstalled isolated VMs, legacy flavor unless noted, probe =
 | Big Sur 11.7.11 | legacy | **OK** after Screen Recording TCC grant (frames=0 before) | OK, probe rc=0 again | LSM registration/rootless/apps-sync, input injection |
 | Mojave 10.14.4 | legacy | **OK** (no ScreenCapture TCC on 10.14) | OK | LSM registration/rootless/apps-sync, Accessibility input (denied) |
 | El Capitan 10.11.6 | legacy (minOS floor runs) | **OK** | OK | LSM registration/rootless/apps-sync, Accessibility input |
-| Ventura 13.7.8 | legacy | 0 — Screen Recording TCC denied; stats wrongly said granted (dlsym preflight fix pending prebuilt rebuild) | unverified | TCC grant then frame, reboot, LSM registration |
+| Ventura 13.7.8 | legacy | **OK** after TCC grant (frames=0 denied before; stats wrongly said granted under 0.3.32) | OK | LSM registration/rootless/apps-sync |
 | Catalina 10.15 | legacy | unverified (install interrupted by Arch outage) | unverified | agent linkage incl. first-generation TCC |
-| Monterey 12 | legacy | unverified (not started) | unverified | agent linkage |
+| Monterey 12.7.6 | legacy | **OK** after TCC grant; 0.3.33 dlsym preflight verified: grant row deleted -> `screen_recording=denied`, frames=0; re-grant -> granted, frame OK | OK | LSM registration/rootless/apps-sync |
 | Sonoma 14 / Sequoia 15 | modern | unverified | unverified | agent linkage |
 
 `legacy_promotion_blockers()` now lists only the remaining items

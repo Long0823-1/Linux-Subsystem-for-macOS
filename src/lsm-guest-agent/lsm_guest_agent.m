@@ -41,7 +41,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.32"
+#define LSM_AGENT_VERSION "0.3.33"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -3314,9 +3314,24 @@ int main(int argc, const char *argv[]) {
                         // ScreenCapture TCC arrived in 10.15 and the
                         // preflight calls with it. Below that window
                         // capture needs no grant; event posting is
-                        // governed by Accessibility (10.9+).
-                        int granted = 1;
-                        int post = ax;
+                        // governed by Accessibility (10.9+). On
+                        // 10.15..13.x the legacy binary still runs, so
+                        // resolve the preflight calls at runtime:
+                        // Ventura measured frames=0 under a denied
+                        // grant while a fixed "granted" hid it.
+                        typedef int (*LsmPreflightFn)(void);
+                        static LsmPreflightFn preflightCapture = NULL;
+                        static LsmPreflightFn preflightPost = NULL;
+                        static int preflightResolved = 0;
+                        if (!preflightResolved) {
+                            preflightResolved = 1;
+                            preflightCapture = (LsmPreflightFn)dlsym(
+                                RTLD_DEFAULT, "CGPreflightScreenCaptureAccess");
+                            preflightPost = (LsmPreflightFn)dlsym(
+                                RTLD_DEFAULT, "CGPreflightPostEventAccess");
+                        }
+                        int granted = preflightCapture ? preflightCapture() : 1;
+                        int post = preflightPost ? preflightPost() : ax;
 #else
                         int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
                         int post = CGPreflightPostEventAccess() ? 1 : 0;
