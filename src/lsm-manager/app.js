@@ -862,6 +862,41 @@ async function refreshVmSettings(selectedName = $("vm-select").value) {
 let vmAddCatalog = null;
 let vmAddPoll = null;
 let vmAddNameEdited = false;
+let vmAddLocaleCombos = null;
+let vmAddLocaleLoading = null;
+// Locale listboxes (same searchable catalog as the setup wizard).
+// The catalog is large, so it loads only when Add VM first opens.
+async function ensureVmAddLocaleCombos() {
+  if (vmAddLocaleCombos) return vmAddLocaleCombos;
+  if (!vmAddLocaleLoading) {
+    vmAddLocaleLoading = (async () => {
+      for (const src of ["/ui/locale-catalog.js", "/ui/locale-combo.js"]) {
+        if (src.includes("catalog") && window.LSM_LOCALE_CATALOG) continue;
+        if (src.includes("combo") && window.LsmLocaleCombo) continue;
+        await new Promise((resolve, reject) => {
+          const el = document.createElement("script");
+          el.src = src; el.onload = resolve; el.onerror = reject;
+          document.head.appendChild(el);
+        });
+      }
+      const noteFor = (kind, e) => !e ? "" :
+        kind === "language"
+          ? (e.support === "macos" ? `macOS system language · ${e.value}` :
+             e.support === "family" ? `Regional variant · ${e.value}` :
+             `Preferred language · ${e.value} — macOS UI falls back to English`)
+        : kind === "region" ? `Formats, calendar and store region · ${e.value}`
+        : kind === "keyboard" ? `macOS input source · ${e.value}`
+        : `IANA time zone · ${e.value}${e.detail ? " · " + e.detail : ""}`;
+      vmAddLocaleCombos = window.LsmLocaleCombo.createLocaleCombos(
+        "vm-add-",
+        { language: "ja-JP", region: "JP",
+          keyboard: "com.apple.keylayout.Japanese", timezone: "Asia/Tokyo" },
+        noteFor);
+      return vmAddLocaleCombos;
+    })();
+  }
+  return vmAddLocaleLoading;
+}
 function vmAddSelectedOs() {
   return vmAddCatalog?.os?.find((os) => os.id === $("vm-add-os").value) || null;
 }
@@ -920,7 +955,11 @@ function setVmAddBar(percent) {
 $("vm-add-toggle").onclick = async () => {
   const panel = $("vm-add-panel");
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) await loadVmAddCatalog(true);
+  if (!panel.hidden) {
+    await loadVmAddCatalog(true);
+    await ensureVmAddLocaleCombos().catch(() =>
+      toast("Couldn't load the language/region list.", "bad"));
+  }
 };
 $("vm-add-os").onchange = renderVmAddOs;
 $("vm-add-name").oninput = () => { vmAddNameEdited = true; };
@@ -941,10 +980,23 @@ $("vm-add-install").onclick = async () => {
     body.username = $("vm-add-username").value.trim();
     body.display_name = $("vm-add-display-name").value.trim() || body.username;
     body.password = $("vm-add-password").value;
-    body.language = $("vm-add-language").value.trim();
-    body.region = $("vm-add-region").value.trim();
-    body.keyboard = $("vm-add-keyboard").value.trim();
-    body.timezone = $("vm-add-timezone").value.trim();
+    const locale = await ensureVmAddLocaleCombos().catch(() => null);
+    if (!locale) {
+      toast("Couldn't load the language/region list.", "bad");
+      return;
+    }
+    body.language = locale.language.value;
+    body.region = locale.region.value.toUpperCase();
+    body.keyboard = locale.keyboard.value;
+    body.timezone = locale.timezone.value;
+    if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(body.language) ||
+        !/^[A-Z]{2}$/.test(body.region) ||
+        !/^[A-Za-z0-9._-]{2,80}$/.test(body.keyboard) ||
+        !(/^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+$/.test(body.timezone) ||
+          body.timezone === "UTC")) {
+      toast("Choose language, region, keyboard and time zone from the lists.", "bad");
+      return;
+    }
     if (!body.username || !body.password) {
       toast("Enter an account name and password for the new macOS.", "bad");
       return;

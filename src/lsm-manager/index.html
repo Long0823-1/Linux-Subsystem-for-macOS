@@ -114,14 +114,58 @@
               <div class="row"><div><div class="row-title">Password</div>
                 <div class="row-sub">Used for auto-login; never stored by LSM.</div></div>
                 <input id="vm-add-password" type="password" autocomplete="new-password" /></div>
-              <div class="row"><div><div class="row-title">Language / Region</div>
-                <div class="row-sub">Language tag and two-letter region, e.g. ja-JP / JP.</div></div>
-                <span><input id="vm-add-language" value="ja-JP" autocomplete="off" size="10" />
-                <input id="vm-add-region" value="JP" autocomplete="off" size="4" /></span></div>
-              <div class="row"><div><div class="row-title">Keyboard / Time zone</div>
-                <div class="row-sub">macOS input-source ID and IANA time zone.</div></div>
-                <span><input id="vm-add-keyboard" value="com.apple.keylayout.Japanese" autocomplete="off" size="24" />
-                <input id="vm-add-timezone" value="Asia/Tokyo" autocomplete="off" size="14" /></span></div>
+              <div class="row locale-row"><div><div class="row-title">Language</div>
+                <div class="row-sub">Search by name or code; freely combined with region.</div></div>
+                <div class="locale-field">
+                  <div class="combo" id="vm-add-language-combo">
+                    <input id="vm-add-language" class="combo-input" type="text" role="combobox"
+                           aria-label="Language" aria-expanded="false"
+                           aria-controls="vm-add-language-list" aria-autocomplete="list"
+                           autocomplete="off" spellcheck="false" placeholder="Search…" />
+                    <button type="button" class="combo-toggle" tabindex="-1" aria-hidden="true">▾</button>
+                    <ul class="combo-list" id="vm-add-language-list" role="listbox" hidden></ul>
+                  </div>
+                  <p class="field-note" id="vm-add-language-note"></p>
+                </div></div>
+              <div class="row locale-row"><div><div class="row-title">Region</div>
+                <div class="row-sub">Formats, calendar and store region.</div></div>
+                <div class="locale-field">
+                  <div class="combo" id="vm-add-region-combo">
+                    <input id="vm-add-region" class="combo-input" type="text" role="combobox"
+                           aria-label="Region" aria-expanded="false"
+                           aria-controls="vm-add-region-list" aria-autocomplete="list"
+                           autocomplete="off" spellcheck="false" placeholder="Search…" />
+                    <button type="button" class="combo-toggle" tabindex="-1" aria-hidden="true">▾</button>
+                    <ul class="combo-list" id="vm-add-region-list" role="listbox" hidden></ul>
+                  </div>
+                  <p class="field-note" id="vm-add-region-note"></p>
+                </div></div>
+              <div class="row locale-row"><div><div class="row-title">Keyboard</div>
+                <div class="row-sub">macOS keyboard / input method.</div></div>
+                <div class="locale-field">
+                  <div class="combo" id="vm-add-keyboard-combo">
+                    <input id="vm-add-keyboard" class="combo-input" type="text" role="combobox"
+                           aria-label="Keyboard" aria-expanded="false"
+                           aria-controls="vm-add-keyboard-list" aria-autocomplete="list"
+                           autocomplete="off" spellcheck="false" placeholder="Search…" />
+                    <button type="button" class="combo-toggle" tabindex="-1" aria-hidden="true">▾</button>
+                    <ul class="combo-list" id="vm-add-keyboard-list" role="listbox" hidden></ul>
+                  </div>
+                  <p class="field-note" id="vm-add-keyboard-note"></p>
+                </div></div>
+              <div class="row locale-row"><div><div class="row-title">Time zone</div>
+                <div class="row-sub">IANA time zone.</div></div>
+                <div class="locale-field">
+                  <div class="combo" id="vm-add-timezone-combo">
+                    <input id="vm-add-timezone" class="combo-input" type="text" role="combobox"
+                           aria-label="Time zone" aria-expanded="false"
+                           aria-controls="vm-add-timezone-list" aria-autocomplete="list"
+                           autocomplete="off" spellcheck="false" placeholder="Search…" />
+                    <button type="button" class="combo-toggle" tabindex="-1" aria-hidden="true">▾</button>
+                    <ul class="combo-list" id="vm-add-timezone-list" role="listbox" hidden></ul>
+                  </div>
+                  <p class="field-note" id="vm-add-timezone-note"></p>
+                </div></div>
             </div>
             <div class="row"><div><div class="row-title">Apple license</div>
               <div class="row-sub">macOS is Apple's software. Install only if you accept Apple's license terms for the version you selected.</div></div>
