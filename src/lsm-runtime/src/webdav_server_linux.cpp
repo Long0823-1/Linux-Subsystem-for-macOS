@@ -104,6 +104,7 @@ void WebDavServer::serve(uintptr_t sockv){
  std::string body=req.substr(header_end+4);
  while(body.size()<content_length){ssize_t n=::recv(s,buf,std::min(sizeof(buf),content_length-body.size()),0);if(n<=0)break;body.append(buf,static_cast<size_t>(n));}
  if(body.size()>content_length){conn_buf=body.substr(content_length);body.resize(content_length);}
+ { // request scope (goto next_req must not cross initializations)
  if(!enabled_){respond(s,403,"WebDAV sharing is disabled");goto next_req;}
  std::string path=url_decode(raw_path.substr(0,raw_path.find('?')));
  tls_method=method;tls_path=path;tls_depth=headers["depth"];
@@ -222,7 +223,8 @@ void WebDavServer::serve(uintptr_t sockv){
    respond(s,ec?409:(existed?204:201),"");::close(s);return;
  }
  respond(s,405,"method not allowed");
- next_req:
+ next_req:;
+ }
  if(headers["connection"]=="close")break;
  }
  ::close(s);
