@@ -3340,10 +3340,11 @@ int main(int argc, const char *argv[]) {
 #endif
                         char msg[640];
                         snprintf(msg, sizeof(msg),
-                            "agent_version=%s screen_recording=%s accessibility=%s post_event=%s rootless_visible=%d"
+                            "agent_version=%s user=%s screen_recording=%s accessibility=%s post_event=%s rootless_visible=%d"
                             " stream_complete=%llu win_complete=%llu coalesced=%llu sent=%llu"
                             " dirty_rect_seen=%llu dirty_rect_full=%llu dirty_rect_used=%llu dirty_rect_rows=%llu dirty_rect_frame_rows=%llu",
                             LSM_AGENT_VERSION,
+                            [NSUserName() UTF8String],
                             (lastPerm & 1) ? "granted" : "denied",
                             (lastPerm & 2) ? "granted" : "denied",
                             (lastPerm & 4) ? "granted" : "denied",

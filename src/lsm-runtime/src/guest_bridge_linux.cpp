@@ -410,6 +410,7 @@ void GuestBridge::io_loop(){
    }else if(type==proto::MsgType::GuestStats){
      std::string msg(payload.begin(),payload.end());
      {auto vp=msg.find("agent_version=");if(vp!=std::string::npos){auto ve=msg.find(' ',vp);std::lock_guard<std::mutex> lk(version_mutex_);agent_version_=msg.substr(vp+14,ve==std::string::npos?std::string::npos:ve-vp-14);}}
+     {auto up=msg.find(" user=");if(up!=std::string::npos){auto ue=msg.find(' ',up+6);std::lock_guard<std::mutex> lk(version_mutex_);guest_user_=msg.substr(up+6,ue==std::string::npos?std::string::npos:ue-up-6);}}
      if(msg.find("screen_recording=granted")!=std::string::npos)screen_recording_=1;
      else if(msg.find("screen_recording=denied")!=std::string::npos)screen_recording_=0;
      if(msg.find("accessibility=granted")!=std::string::npos)accessibility_=1;
@@ -437,7 +438,7 @@ void GuestBridge::io_loop(){
    }
   }
   connected_=false;session_frames_=0;screen_recording_=-1;accessibility_=-1;post_event_=-1;
-  {std::lock_guard<std::mutex> lk(version_mutex_);agent_version_.clear();}
+  {std::lock_guard<std::mutex> lk(version_mutex_);agent_version_.clear();guest_user_.clear();}
   // Guest gone (stop/restart/crash): do not keep listing its windows.
   compositor_.clear_windows();
   {std::lock_guard<std::mutex> lk(send_mutex_);if(sock_!=~static_cast<uintptr_t>(0)){::close(static_cast<int>(sock_));sock_=~static_cast<uintptr_t>(0);}}

@@ -38,6 +38,10 @@ public:
     int accessibility() const noexcept { return accessibility_.load(); }
     int post_event() const noexcept { return post_event_.load(); }
     std::string agent_version() const { std::lock_guard<std::mutex> lk(version_mutex_); return agent_version_; }
+    // Console user the agent runs as (GuestStats user=, newer agents);
+    // empty with older agents. Used to hint offline repair so the
+    // scoped guest-ssh config names the real macOS account.
+    std::string guest_user() const { std::lock_guard<std::mutex> lk(version_mutex_); return guest_user_; }
     uint64_t frames_received() const noexcept { return frames_rx_.load(); }
     // Cumulative guest-agent pipeline counters from GuestStats
     // (agent 0.3.22+; 0 with older agents): SCK complete frames
@@ -87,6 +91,7 @@ private:
 
     mutable std::mutex version_mutex_;
     std::string agent_version_;
+    std::string guest_user_;
     std::mutex send_mutex_;
     uintptr_t sock_ = static_cast<uintptr_t>(~0ULL);
     std::thread thread_;

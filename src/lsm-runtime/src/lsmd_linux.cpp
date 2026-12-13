@@ -2353,6 +2353,10 @@ struct Daemon{
    if(method=="POST"&&path=="/api/guest/offline-repair"){
      build_cfg();
      std::string user=json_string(body,"user");
+     // The connected agent knows its console user; hinting it keeps
+     // the scoped guest-ssh config on the real account even when the
+     // Recovery result file cannot come back through the payload.
+     if(user.empty()&&bridge.agent_ready())user=bridge.guest_user();
      std::string err;
      if(provisioner.offline_agent_repair(cfg.name,cfg.ssh_forward_port,user,err))
        return ok_json(true,",\"repair\":\"started\",\"progress\":\"/api/setup/progress\"");
