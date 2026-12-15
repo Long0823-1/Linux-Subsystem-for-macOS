@@ -41,7 +41,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.33"
+#define LSM_AGENT_VERSION "0.3.34"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a

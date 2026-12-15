@@ -1569,13 +1569,13 @@ int main(){
    CHECK(unlock.valid&&unlock.stage.index==0&&!unlock.input_locked);
    auto stale=evaluate_kit_manifest("",87377838080ull,1765500000);
    CHECK(!stale.fresh&&stale.protocol==0&&!stale.resume_hint.empty());
-   std::string manifest="{\"kit_protocol\":2,"
+   std::string manifest="{\"kit_protocol\":3,"
        "\"account_before_unmount\":true,\"image_size\":100,"
        "\"image_mtime\":1000}";
    CHECK(evaluate_kit_manifest(manifest,100,1000).fresh);
    CHECK(!evaluate_kit_manifest(manifest,101,1000).fresh);
    CHECK(!evaluate_kit_manifest(
-       "{\"kit_protocol\":1,\"account_before_unmount\":true}",100,1000).fresh);
+       "{\"kit_protocol\":2,\"account_before_unmount\":true}",100,1000).fresh);
    // Arch-class host (80 threads/64GiB) with Tahoe running 6/12GiB.
    auto res=choose_install_resources(80,65536,6,12288);
    CHECK(res.cpus==16&&res.memory_mib==24576);

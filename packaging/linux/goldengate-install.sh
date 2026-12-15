@@ -196,9 +196,13 @@ qemu-img create -f qcow2 -o cluster_size=1M,lazy_refcounts=on "$WORK" 160G >/dev
 fi
 # Full visual effects for a new Golden Gate desktop (Liquid Glass /
 # Metal); guest performance is per-VM and can be raised in Manager.
+mkdir -p "$VM_DIR"
 if [ ! -f "$VM_DIR/lsm-settings.conf" ]; then
-  mkdir -p "$VM_DIR"
   printf 'display_mode=desktop\nguest_performance=off\n' > "$VM_DIR/lsm-settings.conf"
+elif ! grep -q '^guest_performance=' "$VM_DIR/lsm-settings.conf"; then
+  # A pre-created settings file (lsmd) must not inherit another VM's
+  # global performance mode: new Golden Gate defaults to full glass.
+  printf 'guest_performance=off\n' >> "$VM_DIR/lsm-settings.conf"
 fi
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222

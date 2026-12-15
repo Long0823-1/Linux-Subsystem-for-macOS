@@ -896,7 +896,7 @@ def strip_amfi_force_policy(esp, vm_dir):
         with open(cfg_tmp, "rb") as fh:
             cfg = plistlib.load(fh)
         changed = False
-        for vals in cfg.get("NVRAM", {}).get("Add", {}).values():
+        for guid, vals in cfg.get("NVRAM", {}).get("Add", {}).items():
             if not isinstance(vals, dict):
                 continue
             args = vals.get("boot-args")
@@ -907,6 +907,14 @@ def strip_amfi_force_policy(esp, vm_dir):
             if kept != args.split():
                 vals["boot-args"] = " ".join(kept)
                 changed = True
+            # A stale NVRAM boot-args (written during the Recovery
+            # assembly boot) would override Add; Delete forces the
+            # config value to win on the installed system.
+            delete = cfg.setdefault("NVRAM", {}).setdefault("Delete", {})
+            lst = delete.setdefault(guid, [])
+            if "boot-args" not in lst:
+                lst.append("boot-args")
+                changed = True
         if not changed:
             return False
         with open(cfg_tmp, "wb") as fh:
@@ -914,6 +922,19 @@ def strip_amfi_force_policy(esp, vm_dir):
         subprocess.run(["mcopy", "-o", "-i", str(esp), str(cfg_tmp),
                         "::/EFI/OC/config.plist"],
                        check=True, capture_output=True, text=True)
+        # Verify by re-reading: a silent mcopy failure must not
+        # leave the token in the installed ESP.
+        subprocess.run(["mcopy", "-n", "-i", str(esp),
+                        "::/EFI/OC/config.plist", str(cfg_tmp)],
+                       check=True, capture_output=True, text=True)
+        with open(cfg_tmp, "rb") as fh:
+            verify = plistlib.load(fh)
+        for vals in verify.get("NVRAM", {}).get("Add", {}).values():
+            if isinstance(vals, dict) and isinstance(
+                    vals.get("boot-args"), str):
+                assert not any(
+                    t.startswith("amfi_force_policy=")
+                    for t in vals["boot-args"].split()), vals["boot-args"]
         log("removed amfi_force_policy from installed boot-args "
             "(dyld @executable_path / Chrome renderer)")
         return True

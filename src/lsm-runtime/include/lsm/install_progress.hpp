@@ -13,10 +13,13 @@ inline constexpr int kInstallStageTotal = 10;
 // Kit protocol 2: recovery-install.sh creates the account (from the
 // LSMPAYLOAD volume) before unmounting the target Data volume and
 // logs ACCOUNT_RC, and the packed image carries a sidecar manifest.
+// Protocol 3: it also strips amfi_force_policy from the target ESP
+// itself (the inherited token made dyld refuse @executable_path and
+// Chrome's renderer died at launch, measured 2026-12-15).
 // Protocol 1 (no manifest, e.g. the 2026-12-12 image) unmounted Data
 // first and account creation then failed in the same Recovery
 // session (ACCOUNT_RC:2, Data volume not found).
-inline constexpr int kGoldengateKitProtocol = 2;
+inline constexpr int kGoldengateKitProtocol = 3;
 
 struct InstallStageInfo {
     int index = 0;                 // 1..10, 0 = unspecified

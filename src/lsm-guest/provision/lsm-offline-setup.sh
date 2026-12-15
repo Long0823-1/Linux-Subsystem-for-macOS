@@ -680,6 +680,8 @@ defaults write "$H/Library/Preferences/com.apple.dock" launchanim -bool false
 # (measured 2026-12-15: Golden Gate looked non-Metal, solid Dock).
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool false
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool false
+defaults write "$H/Library/Preferences/com.apple.Accessibility" ReduceMotionEnabled -bool false
+defaults write "$H/Library/Preferences/com.apple.Accessibility" ReduceTransparencyEnabled -bool false
 defaults write "$H/Library/Preferences/NSGlobalDomain" NSAutomaticWindowAnimationsEnabled -bool false
 defaults write "$H/Library/Preferences/com.apple.loginwindow" TALLogoutSavesState -bool false
 # Record the current macOS build/version for UserAccountUpdater so loginwindow launches Dock and

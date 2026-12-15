@@ -241,6 +241,8 @@ grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \
   || fail "secondary VM folder not linked into root vms folder"
 [ -f "$ROOT/runtime/reims-ctl/vms/GoldenGate-9/vm.toml" ] \
   || fail "linked VM folder has no vm.toml"
+grep -q '^guest_performance=off$' "$VM_DIR/lsm-settings.conf" \
+  || fail "new GoldenGate guest_performance default is not off"
 grep -q 'LSM_PROGRESS2 stage=' "$TMP/install.log" \
   || fail "progress v2 lines missing"
 grep -q 'LSM_PROGRESS [0-9]' "$TMP/install.log" \
@@ -253,6 +255,10 @@ for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
   : > "$PAYLOAD/$f"
 done
 DISK2="$TMP/secondary/lsm-vms/GoldenGate-10/disk.qcow2"
+# lsmd may pre-create the settings file without guest_performance;
+# the installer must still default this VM to full glass (off).
+mkdir -p "$(dirname "$DISK2")"
+printf 'display_mode=desktop\n' > "$(dirname "$DISK2")/lsm-settings.conf"
 PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
 LSM_GG_WORK_DIR="$TMP/workarea" \
 BOOT_LOG="$TMP/boot-cmd.log" LSM_GG_BOOT_CMD='echo "payload=$LSM_GG_ACCOUNT_PAYLOAD {account_payload}" > "$BOOT_LOG"' \
@@ -261,6 +267,8 @@ BOOT_LOG="$TMP/boot-cmd.log" LSM_GG_BOOT_CMD='echo "payload=$LSM_GG_ACCOUNT_PAYL
   || { cat "$TMP/install2.log"; fail "install.sh account payload run"; }
 grep -q "payload=$PAYLOAD $PAYLOAD" "$TMP/boot-cmd.log" \
   || fail "account payload not passed to boot command"
+grep -q '^guest_performance=off$' "$(dirname "$DISK2")/lsm-settings.conf" \
+  || fail "pre-created settings did not gain guest_performance=off"
 # incomplete payload refuses before creating a VM
 rm "$PAYLOAD/password"
 if PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \

@@ -6,10 +6,12 @@ assembly scripts (gg-run.sh, recovery-install.sh) inside it, so an
 image packed before a kit fix silently runs the old scripts. Kit
 protocol 2 requires recovery-install.sh to create the account
 (from /Volumes/LSMPAYLOAD) BEFORE unmounting the target Data
-volume and to log ACCOUNT_RC; protocol 1 images (no manifest,
-e.g. the 2026-12-12 image) unmounted Data first and account
-creation then failed in the same Recovery session
-(ACCOUNT_RC:2, Data volume not found).
+volume and to log ACCOUNT_RC; protocol 3 additionally strips
+amfi_force_policy from the target ESP itself (inherited token made
+dyld refuse @executable_path and Chrome's renderer died at launch,
+measured 2026-12-15). Protocol 1 images (no manifest, e.g. the
+2026-12-12 image) unmounted Data first and account creation then
+failed in the same Recovery session (ACCOUNT_RC:2).
 
 Freshness is recorded in a sidecar "<image>.kit.json" written at
 pack time and checked against image size+mtime -- never by
@@ -31,7 +33,7 @@ import sys
 import time
 from pathlib import Path
 
-KIT_PROTOCOL = 2
+KIT_PROTOCOL = 3
 REBUILD = (
     "Rebuild the Golden Gate installer image with the current kit "
     "(ARM-Support repo: fetch-inputs.py, stage the hao-kit in a Tahoe "
