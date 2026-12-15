@@ -7,6 +7,7 @@
 #include "lsm/disk_import.hpp"
 #include "lsm/vm_import.hpp"
 #include "lsm/fresh_install.hpp"
+#include "lsm/install_progress.hpp"
 #include "lsm/vm_install.hpp"
 #include "lsm/guest_session_policy.hpp"
 #include "lsm/guest_app_sync.hpp"
@@ -1526,6 +1527,62 @@ int main(){
    FreshInstallState la,lb;
    CHECK(load_fresh_install_state(root.string(),"Tahoe",la)&&la.phase=="ready");
    CHECK(load_fresh_install_state(root.string(),"Tahoe-2",lb)&&lb.phase=="installing");
+   // Failed-job progress persists (phase/error/stage/hint/times).
+   FreshInstallState f;f.origin="fresh";f.phase="failed";
+   f.settings.username="carol";f.os_kind="goldengate";
+   f.stage_index=6;f.stage_name="offline-provisioning";
+   f.current_activity="Creating account";f.last_error="ACCOUNT_RC:2\nno Data";
+   f.resume_hint=install_resume_hint("goldengate","offline-provisioning");
+   f.started_at=1000;f.stage_started_at=2000;
+   CHECK(save_fresh_install_state(root.string(),"GoldenGate-9",f,e));
+   FreshInstallState lf;
+   CHECK(load_fresh_install_state(root.string(),"GoldenGate-9",lf));
+   CHECK(lf.phase=="failed"&&lf.os_kind=="goldengate"&&lf.stage_index==6);
+   CHECK(lf.stage_name=="offline-provisioning"&&lf.started_at==1000);
+   CHECK(lf.stage_started_at==2000&&!lf.resume_hint.empty());
+   CHECK(lf.last_error.find("ACCOUNT_RC:2")!=std::string::npos);
+   CHECK(lf.last_error.find('\n')==std::string::npos);
+ }
+ { // Install progress contract: 10-stage normalization, measured
+   // percent only, v1 guessed percent discarded, kit freshness,
+   // host-resource sizing with another VM running.
+   using namespace lsm::runtime;
+   CHECK(normalize_install_stage("assembly").index==5);
+   CHECK(normalize_install_stage("recovery").index==4);
+   CHECK(normalize_install_stage("offline-provisioning").index==6);
+   CHECK(normalize_install_stage("done").index==10);
+   CHECK(normalize_install_stage("bogus").index==0);
+   auto v2=parse_install_progress_line(
+       "LSM_PROGRESS2 stage=assembly bytes_done=50 bytes_total=200 "
+       "input_locked=1 qemu_visible=1 activity=Assembling now");
+   CHECK(v2.valid&&v2.stage.index==5&&v2.bytes_done==50);
+   CHECK(v2.bytes_total==200&&v2.input_locked&&v2.qemu_visible);
+   CHECK(v2.current_activity=="Assembling now");
+   auto v1=parse_install_progress_line("LSM_PROGRESS 87 assembly Guessed");
+   CHECK(v1.valid&&v1.stage.index==5&&v1.bytes_total==0);
+   CHECK(measured_stage_percent(5,50,200)==25);
+   CHECK(measured_stage_percent(5,50,0)==-1);
+   CHECK(measured_stage_percent(10,0,0)==100);
+   CHECK(!parse_install_progress_line("hello").valid);
+   auto unlock=parse_install_progress_line(
+       "LSM_PROGRESS2 input_locked=0 qemu_visible=0 activity=stopped");
+   CHECK(unlock.valid&&unlock.stage.index==0&&!unlock.input_locked);
+   auto stale=evaluate_kit_manifest("",87377838080ull,1765500000);
+   CHECK(!stale.fresh&&stale.protocol==0&&!stale.resume_hint.empty());
+   std::string manifest="{\"kit_protocol\":2,"
+       "\"account_before_unmount\":true,\"image_size\":100,"
+       "\"image_mtime\":1000}";
+   CHECK(evaluate_kit_manifest(manifest,100,1000).fresh);
+   CHECK(!evaluate_kit_manifest(manifest,101,1000).fresh);
+   CHECK(!evaluate_kit_manifest(
+       "{\"kit_protocol\":1,\"account_before_unmount\":true}",100,1000).fresh);
+   // Arch-class host (80 threads/64GiB) with Tahoe running 6/12GiB.
+   auto res=choose_install_resources(80,65536,6,12288);
+   CHECK(res.cpus==16&&res.memory_mib==24576);
+   auto small=choose_install_resources(8,16384,0,0);
+   CHECK(small.cpus==6&&small.memory_mib==8192);
+   auto tiny=choose_install_resources(4,8192,2,4096);
+   CHECK(tiny.cpus>=2&&tiny.memory_mib>=4096);
  }
  { // Per-VM shared folders: config isolation, validation, WebDAV.
    using namespace lsm::runtime;

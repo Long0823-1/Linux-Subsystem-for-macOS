@@ -4,6 +4,7 @@ add_library(lsm-appman STATIC
     src/guest_bridge.cpp
     src/shell_integration.cpp
     src/provisioner.cpp
+    src/install_progress.cpp
     src/runtime_host.cpp
     src/window_streamer.cpp
     src/setup_assistant.cpp
@@ -83,6 +84,7 @@ add_library(lsm-appman STATIC
     src/guest_bridge_linux.cpp
     src/shell_integration_linux.cpp
     src/provisioner_linux.cpp
+    src/install_progress.cpp
     src/fresh_install_linux.cpp
     src/setup_assistant.cpp
     src/setup_options_linux.cpp

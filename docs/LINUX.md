@@ -453,16 +453,76 @@ time zone) in the Manager Add VM panel, the CLI (password prompted,
 never an argument), and `POST /api/vm/install`. lsmd writes them to
 the usual 0700 offline payload and passes only its path
 (`--account-payload`, template `{account_payload}`) to the installer;
-the boot driver attaches it read-only as `/Volumes/LSMPAYLOAD` and,
-after assembly, runs `lsm-offline-setup.sh` in Recovery against the
-target Data volume (newer kits do this inside `recovery-install.sh`
-and log `ACCOUNT_RC:0`). The payload is erased as soon as assembly
-finishes. lsmd then boots the new VM once and only calls it ready
+the boot driver attaches it read-only as `/Volumes/LSMPAYLOAD`.
+Kit protocol 2 (required; see below) runs `lsm-offline-setup.sh`
+inside `recovery-install.sh` **before** the target Data volume is
+unmounted and logs `ACCOUNT_RC:0` there. If account creation still
+fails in the assembly Recovery session, the driver automatically
+restarts Recovery and resumes account-only (a fresh Recovery boot
+rediscovers the Data volume); assembly is never repeated for an
+account failure. The payload is erased as soon as assembly
+finishes.
+
+Installer-kit freshness: the packed image carries the assembly
+scripts inside it, so an old image silently runs old scripts (the
+2026-12-12 image unmounted Data before account creation and failed
+with `ACCOUNT_RC:2`). `goldengate-install.sh` checks the sidecar
+manifest `<image>.kit.json` (protocol, account-before-unmount,
+image size/mtime; never a full-image hash) before creating
+anything. A stale kit is rebuilt automatically when
+`LSM_GG_KIT_UPDATE_CMD` is set, otherwise the install stops with
+the rebuild steps; `LSM_GG_ALLOW_STALE_KIT=1` proceeds anyway
+(account creation then uses the Recovery-restart resume). After
+packing a new image, record its manifest once:
+`goldengate-kit-check.py --installer <image> --write-manifest
+--repo <ARM-Support repo>`. Account-only resume is exempt from
+the freshness gate. lsmd then boots the new VM once and only calls it ready
 after auto-login to the Finder desktop (no Setup Assistant), guest
 agent startup, and app sync are verified over SSH; the VM is shut
 down cleanly afterwards.
-Progress lines `LSM_PROGRESS <percent> <stage> <detail>` from the
-script/driver appear in Manager and `lsm setup-progress`. Missing
+Progress is one normalized 10-stage contract for Tahoe, Golden
+Gate, and import (`GET /api/setup/progress`): `stage_index`,
+`stage_total`/`stage_count`, `stage_name`, `current_activity`,
+`bytes_done`, `bytes_total` (0 when a stage has no honest total),
+`started_at`/`started_epoch`, `stage_started_at`, `elapsed_sec`,
+`stage_elapsed_sec`, `error`, `resume_hint`, `input_locked`,
+`qemu_visible`, `vm_name`, `os_kind`, plus `state`
+(`failed`/`ready` are kept until the next job starts, across lsmd
+restarts; a job interrupted by an lsmd stop is reported
+`failed`, never left `installing`). Percentages are derived only
+from measured bytes or the terminal ready state — elapsed-time
+and script-guessed percents are discarded. Installers report
+`LSM_PROGRESS2 stage=<stage> bytes_done=<n> bytes_total=<n>
+input_locked=<0|1> qemu_visible=<0|1> activity=<text>` lines;
+the full installer output is kept in `logs/install-<vm>.log`.
+
+During Tahoe and Golden Gate installs the QEMU window is shown
+on the desktop with physical input locked out: the Golden Gate
+driver attaches no mouse/tablet device and opens Terminal by
+keyboard (automation is QMP-only), Tahoe starts visibly instead
+of headless, and lsmd's KWin guard bounces keyboard focus away
+from the VM window while a job runs. On completion, failure, or
+cancellation the lock is released and the VM returns to its
+normal `display_mode` (`LSM_GG_PHYSICAL_INPUT=1` opts out for
+debugging).
+
+Install speed (measured bottlenecks, 2026-12-14 investigation):
+Recovery boot used fixed 35+210+120s sleeps, typing cost
+~880ms/character (a new monitor connection per key), assembly
+completion was polled every 120s, and account setup every 34s.
+Now: condition waits (lit/stable screen or OCR marker, old fixed
+waits as deadlines), persistent monitor/QMP with batched key
+events (~12ms/character; the ~180-character account command drops
+from ~158s to ~2s), 25s assembly poll, 6s account poll. The work
+disk stays on the root SSD whenever it has >=175 GiB free (peak
+work+target ~160 GiB; NTFS HDD assembly measured ~172min vs
+~75min on SSD), the installer overlay lives on the VM filesystem
+instead of a tmpfs snapshot, drives use
+`cache=writeback,discard=unmap,detect-zeroes=unmap` (NTFS:
+locking off, no discard), qcow2 images use 1M clusters with lazy
+refcounts, and assembly vCPU/RAM are sized from the host minus
+other running VMs (80-thread/64GiB host with Tahoe at 6 vCPU/
+12GiB: 16 vCPU/24GiB, was fixed 8/16GiB). Missing
 inputs stop the install before any VM is created. The Manager Add VM
 panel shows free space up front and requires explicit Apple license
 acceptance before Install is enabled.

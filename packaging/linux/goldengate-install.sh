@@ -24,8 +24,11 @@
 #                     override it when set
 #   ARM-Support repo: $LSM_GG_REPO (only needed to prepare the above)
 #
-# Progress: lines "LSM_PROGRESS <percent> <stage> <detail...>" on stdout
-# are parsed by lsmd into setup progress. Exit codes: 0 installed,
+# Progress: lines "LSM_PROGRESS2 stage=<stage> bytes_done=<n>
+# bytes_total=<n> input_locked=<0|1> qemu_visible=<0|1>
+# activity=<text>" on stdout are parsed by lsmd into setup
+# progress (measured bytes only, no guessed percent).
+# Exit codes: 0 installed,
 # 3 inputs missing (nothing created), other = assembly failed.
 set -u
 
@@ -49,7 +52,9 @@ VM_DIR=$(dirname "$DISK")
 # assembly, on top of the ~45G assembled target disk. Keep it off the
 # root filesystem unless that has room for both: LSM_GG_WORK_DIR
 # wins, else fall back to a large secondary mount when the VM folder's
-# filesystem has <200G free. Removed after a successful assembly
+# filesystem has <175G free (peak work+target is ~160G; the root
+# SSD is preferred over the NTFS HDD whenever it can hold both).
+# Removed after a successful assembly
 # (LSM_GG_KEEP_WORK=1 keeps it); kept on failure for diagnosis.
 # Keep this threshold in sync with goldengate_required_bytes().
 free_gb() { d="$1"; while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done; df -Pk "$d" 2>/dev/null | awk 'NR==2 {print int($4/1048576)}'; }
@@ -59,7 +64,7 @@ if [ "$RESUME_ACCOUNT" -eq 1 ] && [ -f "$VM_DIR/work.qcow2" ]; then
   WORK_DIR="$VM_DIR"
 elif [ -n "${LSM_GG_WORK_DIR:-}" ]; then
   WORK_DIR="$LSM_GG_WORK_DIR/$VM"
-elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 200 ] \
+elif [ "$(free_gb "$VM_DIR" 2>/dev/null || echo 0)" -lt 175 ] \
      && [ -d /mnt/ntfs-sda1 ] && [ -w /mnt/ntfs-sda1 ] \
      && [ "$(free_gb /mnt/ntfs-sda1 || echo 0)" -gt 200 ]; then
   WORK_DIR="/mnt/ntfs-sda1/lsm-gg-work/$VM"
@@ -68,7 +73,7 @@ else
 fi
 WORK="$WORK_DIR/work.qcow2"
 
-progress() { echo "LSM_PROGRESS $1 $2 $3"; }
+progress() { echo "LSM_PROGRESS2 stage=$1 bytes_done=0 bytes_total=0 input_locked=1 qemu_visible=0 activity=$2"; }
 
 INSTALLER=""
 for c in "${LSM_GG_INSTALLER_IMG:-}" \
@@ -86,6 +91,12 @@ for c in "$SCRIPT_DIR/goldengate-boot-install.py" \
   [ -f "$c" ] && { BUNDLED_DRIVER="$c"; break; }
 done
 QEMU="$ROOT/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64"
+KIT_CHECK=""
+for c in "$SCRIPT_DIR/goldengate-kit-check.py" \
+         "$ROOT/share/lsm/goldengate-kit-check.py" \
+         "$HOME/.local/share/lsm/goldengate-kit-check.py"; do
+  [ -f "$c" ] && { KIT_CHECK="$c"; break; }
+done
 
 missing=""
 add_missing() { missing="$missing
@@ -102,6 +113,32 @@ if [ -n "$ACCOUNT_PAYLOAD" ]; then
   for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
     [ -f "$ACCOUNT_PAYLOAD/$f" ] || add_missing "account payload file $f (lsmd prepares it from the Manager/CLI account settings)"
   done
+fi
+# Kit freshness: an image packed before kit protocol 2 runs old
+# assembly scripts inside Recovery (account creation after Data
+# unmount -> ACCOUNT_RC:2). Detect it before creating anything;
+# auto-update via LSM_GG_KIT_UPDATE_CMD when configured, else an
+# explicit error. Resume-account is exempt: it needs no assembly.
+# A custom boot command owns its own kit, so it is exempt too.
+if [ -n "$INSTALLER" ] && [ "$RESUME_ACCOUNT" -eq 0 ] \
+   && [ -z "$BOOT_CMD" ] && [ ! -x "$BOOT_SCRIPT" ] \
+   && [ "${LSM_GG_ALLOW_STALE_KIT:-0}" != 1 ]; then
+  if [ -z "$KIT_CHECK" ]; then
+    add_missing "goldengate-kit-check.py (bundled kit freshness checker not found beside this script; reinstall LSM)."
+  elif ! python3 "$KIT_CHECK" --installer "$INSTALLER" >/dev/null 2>&1; then
+    if [ -n "${LSM_GG_KIT_UPDATE_CMD:-}" ] && [ "$CHECK" -eq 0 ]; then
+      echo "Golden Gate installer kit is stale; running LSM_GG_KIT_UPDATE_CMD to rebuild it"
+      progress preflight "Updating the Golden Gate installer kit"
+      if sh -c "$LSM_GG_KIT_UPDATE_CMD" \
+         && python3 "$KIT_CHECK" --installer "$INSTALLER" >/dev/null 2>&1; then
+        echo "Golden Gate installer kit updated."
+      else
+        add_missing "Golden Gate installer kit is stale and LSM_GG_KIT_UPDATE_CMD did not produce a current image. $(python3 "$KIT_CHECK" --installer "$INSTALLER" 2>&1 | head -2)"
+      fi
+    else
+      add_missing "Golden Gate installer kit is stale. $(python3 "$KIT_CHECK" --installer "$INSTALLER" 2>&1 | tr '\n' ' ')"
+    fi
+  fi
 fi
 if [ -n "${LSM_GG_REPO:-}" ] && [ ! -f "$LSM_GG_REPO/scripts/recovery-install.sh" ]; then
   add_missing "ARM-Support repo at LSM_GG_REPO=$LSM_GG_REPO has no scripts/recovery-install.sh; clone https://github.com/Long0823-1/Linux-Subsystem-for-macOS-ARM-Support there."
@@ -124,7 +161,7 @@ if [ "$CHECK" -eq 1 ]; then
   exit 0
 fi
 
-progress 2 preflight "Checking Golden Gate installer inputs"
+progress preflight "Checking Golden Gate installer inputs"
 if [ -n "$missing" ]; then
   echo "Golden Gate install cannot start; missing inputs:$missing" >&2
   echo "No VM was created and existing VMs were not modified." >&2
@@ -141,18 +178,21 @@ if [ "$RESUME_ACCOUNT" -eq 1 ]; then
     echo "Cannot resume account setup for $VM without --account-payload" >&2
     exit 1
   fi
-  progress 5 preparing "Resuming Golden Gate account setup for $VM (assembly already done)"
+  progress preparing "Resuming Golden Gate account setup for $VM (assembly already done)"
 elif [ -e "$DISK" ]; then
   echo "Refusing to overwrite existing disk: $DISK" >&2
   exit 1
 else
-progress 5 preparing "Preparing VM folder and disks for $VM"
+progress preparing "Preparing VM folder and disks for $VM"
 mkdir -p "$VM_DIR" "$WORK_DIR" || exit 1
 echo "Golden Gate work disk: $WORK (VM folder free $(free_gb "$VM_DIR")G)"
 # Sizes match gg-run.sh disk selection in Recovery (target 85.9 GB,
 # work 171.8 GB decimal); do not change one without the other.
-qemu-img create -f qcow2 "$DISK" 80G >/dev/null || exit 1
-qemu-img create -f qcow2 "$WORK" 160G >/dev/null || exit 1
+# 1M clusters + lazy refcounts: assembly writes >100G through these
+# images; larger clusters cut qcow2 metadata work on both SSD and
+# NTFS. (cache/discard are set by the boot driver per-drive.)
+qemu-img create -f qcow2 -o cluster_size=1M,lazy_refcounts=on "$DISK" 80G >/dev/null || exit 1
+qemu-img create -f qcow2 -o cluster_size=1M,lazy_refcounts=on "$WORK" 160G >/dev/null || exit 1
 fi
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222
@@ -179,8 +219,8 @@ if [ ! -f "$VM_DIR/vm.toml" ]; then
   cat > "$VM_DIR/vm.toml" <<EOF
 name = "$VM"
 profile = "q35-x86_64"
-cpus = 8
-memory_mib = 16384
+cpus = ${LSM_GG_CPUS:-8}
+memory_mib = ${LSM_GG_MEMORY_MIB:-16384}
 disk = "disk.qcow2"
 disk_format = "qcow2"
 stop_timeout_secs = 90
@@ -216,7 +256,7 @@ disk_port = 3
 EOF
 fi
 
-progress 10 assembly "Assembling macOS Golden Gate (existing VMs keep running)"
+progress assembly "Assembling macOS Golden Gate (existing VMs keep running)"
 if [ -n "$BOOT_CMD" ]; then
   cmd=$(printf '%s' "$BOOT_CMD" | sed \
     -e "s|{vm}|$VM|g" -e "s|{root}|$ROOT|g" -e "s|{disk}|$DISK|g" \
@@ -253,11 +293,11 @@ if [ "$rc" -ne 0 ]; then
   echo "Golden Gate assembly driver exited with code $rc; partial VM folder kept at $VM_DIR for diagnosis." >&2
   exit "$rc"
 fi
-progress 95 verifying "Verifying installed Golden Gate disk"
+progress verifying "Verifying installed Golden Gate disk"
 qemu-img check "$DISK" >/dev/null || { echo "installed disk failed qemu-img check: $DISK" >&2; exit 1; }
 # Bootable OpenCore comes from the assembled target ESP (hao OpenCore);
 # a generic reims-ctl opencore.qcow2 has no Golden Gate boot entries.
-progress 96 finalize "Extracting OpenCore from target ESP"
+progress finalize "Extracting OpenCore from target ESP"
 if [ -n "$BUNDLED_DRIVER" ]; then
   python3 "$BUNDLED_DRIVER" --finalize --root "$ROOT" --disk "$DISK" \
     --installer "$INSTALLER" --work "$WORK" || {
@@ -288,5 +328,5 @@ fi
 if [ "${LSM_GG_KEEP_WORK:-0}" != 1 ] && [ "$WORK" != "$DISK" ]; then
   rm -f "$WORK"
 fi
-progress 100 done "macOS Golden Gate installed as $VM"
+progress done "macOS Golden Gate installed as $VM"
 echo "Golden Gate VM '$VM' installed: $DISK"

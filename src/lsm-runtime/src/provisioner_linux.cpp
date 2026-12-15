@@ -1,6 +1,7 @@
 #include "lsm/provisioner.hpp"
 #include "lsm/app_registry.hpp"
 #include "lsm/guest_app_sync.hpp"
+#include "lsm/install_progress.hpp"
 #include "lsm/host_probe.hpp"
 #include "lsm/qemu_extra_args.hpp"
 #include "lsm/qmp_unix.hpp"
@@ -168,15 +169,25 @@ void Provisioner::refresh_initial_snapshot(){
  snap_.stage="preflight";snap_.stage_index=1;snap_.stage_percent=-1;
  snap_.started_epoch=0;snap_.stage_started_epoch=0;snap_.resumable=false;
  if(disk&&load_fresh_install_state(root_,vm_,st)&&st.origin=="fresh"&&st.phase!="ready"){
-   snap_.state=ProvState::Failed;snap_.percent=90;snap_.title="macOS setup needs your settings again";
+   snap_.state=ProvState::Failed;snap_.percent=-1;snap_.stage_percent=-1;
+   snap_.title="macOS setup needs your settings again";
    snap_.detail="Re-enter the account settings in LSM Manager to resume; the password is not stored.";
-   snap_.error=snap_.detail;snap_.resumable=true;
+   snap_.error=st.last_error.empty()?snap_.detail:st.last_error;
+   snap_.resumable=true;snap_.input_locked=false;snap_.qemu_visible=false;
+   if(!st.os_kind.empty())snap_.os_kind=st.os_kind;
+   if(st.stage_index>=1&&st.stage_index<=10){
+     snap_.stage_index=st.stage_index;
+     if(!st.stage_name.empty())snap_.stage=st.stage_name;}
+   snap_.resume_hint=!st.resume_hint.empty()?st.resume_hint
+       :install_resume_hint(snap_.os_kind,st.phase);
+   snap_.started_epoch=st.started_at;
+   snap_.stage_started_epoch=st.stage_started_at;
  }else if(disk){
    snap_.state=ProvState::Ready;snap_.percent=100;snap_.title="macOS is ready";
    snap_.detail.clear();snap_.error.clear();
    snap_.stage="done";snap_.stage_index=10;snap_.stage_percent=100;
  }else{
-   snap_.state=ProvState::Idle;snap_.percent=0;snap_.title="macOS setup required";
+   snap_.state=ProvState::Idle;snap_.percent=-1;snap_.input_locked=false;snap_.qemu_visible=false;snap_.title="macOS setup required";
    snap_.detail=reims_ctl_.empty()?"Linux reims-ctl runtime component is missing":"Enter your macOS account and locale settings to install";
    snap_.error.clear();
  }
@@ -237,11 +248,17 @@ void Provisioner::set(ProvState s,double pct,const std::string& title,const std:
  snap_.percent=(s==ProvState::Ready)?100:-1;
  snap_.stage_percent=(s==ProvState::Ready)?100:-1;
  (void)pct;
- if(s!=ProvState::Failed){snap_.error.clear();snap_.resumable=false;}
+ if(s!=ProvState::Failed){snap_.error.clear();snap_.resumable=false;snap_.resume_hint.clear();}
+ bool qemu_stage=index>=4&&index<10;
+ snap_.qemu_visible=qemu_stage&&s!=ProvState::Failed&&s!=ProvState::Ready;
+ snap_.input_locked=snap_.qemu_visible;
 }
 void Provisioner::fail(const std::string& why){
  {std::lock_guard<std::mutex> lk(mu_);snap_.state=ProvState::Failed;snap_.error=why;snap_.title="macOS setup failed";snap_.detail=why;
-  snap_.percent=-1;snap_.stage_percent=-1;snap_.resumable=true;}
+  snap_.percent=-1;snap_.stage_percent=-1;snap_.resumable=true;
+  snap_.input_locked=false;snap_.qemu_visible=false;
+  if(snap_.resume_hint.empty())
+    snap_.resume_hint=install_resume_hint(snap_.os_kind,snap_.stage);}
  log("FAIL: "+why);
 }
 ProvSnapshot Provisioner::snapshot() const {std::lock_guard<std::mutex> lk(mu_);return snap_;}
@@ -258,7 +275,16 @@ std::string Provisioner::to_json() const {
    }
    if(bytes==0&&s.stage_index>=4)bytes=allocated_bytes(fs::path(vm_dir_)/"disk.qcow2");
  }
- if(s.state==ProvState::Ready){s.stage="done";s.stage_index=10;s.stage_percent=100;s.percent=100;}
+ if(s.state==ProvState::Ready){s.stage="done";s.stage_index=10;s.stage_percent=100;s.percent=100;
+   s.input_locked=false;s.qemu_visible=false;s.resume_hint.clear();}
+ // Measured stage total only: the Tahoe offline installer download
+ // size while a .part file is growing; other stages have no honest
+ // total (0), so no percent is derived for them.
+ uint64_t bytes_total=s.bytes_total;
+ if(bytes_total==0&&s.stage_index==2&&bytes>0)bytes_total=19700000000ull;
+ if(s.stage_percent<0)
+   s.stage_percent=measured_stage_percent(s.stage_index,bytes,bytes_total);
+ if(s.percent<0&&s.stage_percent>=0)s.percent=s.stage_percent;
  int64_t now=static_cast<int64_t>(std::time(nullptr));
  int64_t elapsed=s.started_epoch?std::max<int64_t>(0,now-s.started_epoch):0;
  int64_t stage_elapsed=s.stage_started_epoch?std::max<int64_t>(0,now-s.stage_started_epoch):0;
@@ -273,11 +299,20 @@ std::string Provisioner::to_json() const {
  std::ostringstream o;
  o<<"{\"state\":\""<<prov_state_name(s.state)<<"\",\"percent\":"<<s.percent
   <<",\"stage\":\""<<s.stage<<"\",\"stage_index\":"<<s.stage_index
-  <<",\"stage_count\":"<<s.stage_count<<",\"stage_percent\":"<<s.stage_percent
+  <<",\"stage_count\":"<<s.stage_count<<",\"stage_total\":"<<kInstallStageTotal
+  <<",\"stage_name\":\""<<s.stage<<"\""
+  <<",\"stage_percent\":"<<s.stage_percent
   <<",\"indeterminate\":"<<(s.stage_percent<0?"true":"false")
-  <<",\"bytes_done\":"<<bytes
+  <<",\"bytes_done\":"<<bytes<<",\"bytes_total\":"<<bytes_total
+  <<",\"current_activity\":\""<<esc(s.detail)<<"\""
+  <<",\"resume_hint\":\""<<esc(s.resume_hint)<<"\""
+  <<",\"input_locked\":"<<(s.input_locked?"true":"false")
+  <<",\"qemu_visible\":"<<(s.qemu_visible?"true":"false")
+  <<",\"os_kind\":\""<<esc(s.os_kind)<<"\""
   <<",\"elapsed_sec\":"<<elapsed<<",\"stage_elapsed_sec\":"<<stage_elapsed
   <<",\"started_epoch\":"<<s.started_epoch
+  <<",\"started_at\":"<<s.started_epoch
+  <<",\"stage_started_at\":"<<s.stage_started_epoch
   <<",\"resumable\":"<<(s.resumable?"true":"false")
   <<",\"title\":\""<<esc(s.title)
   <<"\",\"detail\":\""<<esc(s.detail)<<"\",\"error\":\""<<esc(s.error)
@@ -395,6 +430,19 @@ int Provisioner::reims(const std::string& args,std::string* out) const {
 }
 bool Provisioner::vm_running() const {
  std::string resp;return core::QmpUnixClient(qmp_socket_for(vm_dir_)).execute("{\"execute\":\"query-status\"}",resp,1500);
+}
+int Provisioner::start_visible_vm(){
+ // Install-time display: the QEMU window is shown so the person can
+ // watch progress; physical input is locked out by lsmd's KWin
+ // activation guard while setup runs (automation uses QMP, which
+ // bypasses the host window). Headless is only the fallback for a
+ // session with no display. Unlock/return to display_mode happens
+ // in lsmd when the job leaves the running state.
+ std::string out;
+ int rc=reims("start "+vm_,&out);
+ if(rc==0)return 0;
+ log("visible start failed ("+out+"); falling back to headless");
+ return reims("start --headless "+vm_,&out);
 }
 bool Provisioner::screen_dump(std::vector<uint8_t>& rgb,int& w,int& h) const {
  std::string ppm=root_+"/cache/tmp/prov_screen.ppm",err;
@@ -605,7 +653,7 @@ bool Provisioner::boot_into_recovery(){
    reims("stop "+vm_+" --force");
    for(int i=0;i<30&&vm_running();++i)sleep_s(1);
    sleep_s(3);
-   if(reims("start --headless "+vm_)!=0)continue;
+   if(start_visible_vm()!=0)continue;
    for(int i=0;i<50;++i){std::string r;if(q.execute("{\"execute\":\"query-status\"}",r,500))break;
      std::this_thread::sleep_for(std::chrono::milliseconds(200));}
    // Two entry routes, interleaved:
@@ -789,6 +837,7 @@ bool Provisioner::begin(bool license_accepted,FreshInstallSettings settings,CsrO
  if(worker_.joinable())worker_.join();
  fresh_settings_=std::move(settings);csr_options_=std::move(csr);has_fresh_settings_=true;
  {std::lock_guard<std::mutex> lk(mu_);
+  snap_.os_kind="tahoe";snap_.error.clear();snap_.resume_hint.clear();
   snap_.started_epoch=static_cast<int64_t>(std::time(nullptr));
   snap_.stage_started_epoch=snap_.started_epoch;snap_.resumable=false;}
  set(ProvState::Preparing,-1,"Checking this PC","KVM, storage and runtime components");
@@ -866,6 +915,10 @@ void Provisioner::run(){
    FreshInstallState st;st.origin="fresh";st.phase=phase;
    if(has_fresh_settings_)st.settings=fresh_settings_;
    st.settings.password.clear();st.last_error=why;st.screen_recording=grant_status;
+   {auto snap=snapshot();st.os_kind=snap.os_kind;st.stage_index=snap.stage_index;
+    st.stage_name=snap.stage;st.current_activity=snap.detail;
+    st.resume_hint=install_resume_hint(snap.os_kind,phase);
+    st.started_at=snap.started_epoch;st.stage_started_at=snap.stage_started_epoch;}
    std::string e;save_fresh_install_state(root_,vm_,st,e);
    fail(why);
  };
@@ -924,7 +977,7 @@ void Provisioner::run(){
    }
    if(!setup_screen){
      set(ProvState::BootingRecovery,42,"Starting the macOS installer");
-     if(!vm_running()&&reims("start --headless "+vm_)!=0){finish_fail("The macOS installer didn't start.","needs-password");return;}
+     if(!vm_running()&&start_visible_vm()!=0){finish_fail("The macOS installer didn't start.","needs-password");return;}
      // Wait for Recovery UI, then Terminal.
      bool terminal=false;
      for(int t=0;t<600&&!terminal;t+=5){
@@ -984,7 +1037,7 @@ void Provisioner::run(){
    set(ProvState::Installing,70,"Installing macOS","Waiting for first start");
    bool reached=false;
    for(int t=0;t<4*3600;t+=10){
-     if(!vm_running()){reims("start --headless "+vm_);sleep_s(5);continue;}
+     if(!vm_running()){start_visible_vm();sleep_s(5);continue;}
      std::vector<uint8_t> px;int w=0,h=0;
      if(screen_dump(px,w,h)){
        auto step=recognize_setup_assistant(px.data(),w,h).step;
@@ -1000,7 +1053,7 @@ void Provisioner::run(){
      }
      {
        std::lock_guard<std::mutex> lk(mu_);
-       snap_.percent=std::min(92.0,70.0+t/240.0);
+       snap_.percent=-1;snap_.stage_percent=-1;
        snap_.detail="macOS is installing and may restart several times; "+std::to_string(t/60)+" min elapsed.";
      }
      sleep_s(10);
@@ -1061,13 +1114,13 @@ void Provisioner::run(){
    std::string e;save_fresh_install_state(root_,vm_,st,e);
  }
  set(ProvState::FirstBoot,96,"Starting macOS","Auto-login to your desktop");
- if(reims("start --headless "+vm_)!=0){finish_fail("macOS didn't start after setup.","failed");return;}
+ if(start_visible_vm()!=0){finish_fail("macOS didn't start after setup.","failed");return;}
  set(ProvState::FirstBoot,97,"Checking your desktop","Waiting for auto-login to the Finder desktop");
  bool desktop=false;
  for(int t=0;t<1800;t+=10){
    hostfwd_add(vm_dir_,ssh_port_);
    if(ssh_desktop_ready(root_,fresh_settings_.username,ssh_port_)){desktop=true;break;}
-   if(!vm_running())reims("start --headless "+vm_);
+   if(!vm_running())start_visible_vm();
    sleep_s(10);
  }
  if(!desktop){
@@ -1095,7 +1148,7 @@ void Provisioner::run(){
        for(int t=0;t<timeout_s;t+=5){
          hostfwd_add(vm_dir_,ssh_port_);
          if(ssh_desktop_ready(root_,user,ssh_port_))return true;
-         if(!vm_running())reims("start --headless "+vm_);
+         if(!vm_running())start_visible_vm();
          sleep_s(5);
        }
        return ssh_desktop_ready(root_,user,ssh_port_);
@@ -1110,7 +1163,7 @@ void Provisioner::run(){
      hooks.start_vm=[&]{
        std::string o;
        reims_argv({"set",vm_,"--ssh-port",std::to_string(ssh_port_)},&o);
-       if(reims("start --headless "+vm_)!=0)return false;
+       if(start_visible_vm()!=0)return false;
        for(int i=0;i<10;++i){hostfwd_add(vm_dir_,ssh_port_);sleep_s(1);}
        return true;
      };
@@ -1166,14 +1219,14 @@ void Provisioner::run(){
        finish_fail("Setup completed but restoring the original csr-active-config failed. The relaxed value is still applied; restore it from VM Settings before trusting this VM.","failed");
        return;
      }
-     if(reims("start --headless "+vm_)!=0){
+     if(start_visible_vm()!=0){
        finish_fail("macOS did not restart after restoring the original csr-active-config.","failed");return;
      }
      bool desktop2=false;
      for(int t=0;t<900;t+=10){
        hostfwd_add(vm_dir_,ssh_port_);
        if(ssh_desktop_ready(root_,user,ssh_port_)){desktop2=true;break;}
-       if(!vm_running())reims("start --headless "+vm_);
+       if(!vm_running())start_visible_vm();
        sleep_s(10);
      }
      if(!desktop2){
@@ -1203,6 +1256,10 @@ bool Provisioner::finish_goldengate_first_boot(
  if(running_.exchange(true)){error="macOS setup is already running";return false;}
  struct RunningGuard{std::atomic<bool>& f;~RunningGuard(){f=false;}} guard{running_};
  vm_=vm_name;vm_dir_=vm_dir;
+ {std::lock_guard<std::mutex> lk(mu_);snap_.os_kind="goldengate";
+  if(!snap_.started_epoch)
+    snap_.started_epoch=snap_.stage_started_epoch=
+        static_cast<int64_t>(std::time(nullptr));}
  if(ssh_port>0&&ssh_port<65536)ssh_port_=ssh_port;
  fresh_settings_=settings;has_fresh_settings_=true;
  auto report=[&](int pct,const std::string& stage,const std::string& detail){
@@ -1229,7 +1286,7 @@ bool Provisioner::finish_goldengate_first_boot(
  report(96,"first-boot","Starting Golden Gate for first-boot verification");
  // Visible window when a desktop session is reachable (the assembly
  // already ran visibly); headless fallback for daemon-only sessions.
- if(reims("start "+vm_)!=0&&reims("start --headless "+vm_)!=0)
+ if(start_visible_vm()!=0)
    return fail_with("Golden Gate didn't start after assembly.");
  report(97,"desktop-check","Waiting for auto-login to the Finder desktop");
  bool desktop=false;
@@ -1237,7 +1294,7 @@ bool Provisioner::finish_goldengate_first_boot(
    hostfwd_add(vm_dir_,ssh_port_);
    if(ssh_desktop_ready(root_,fresh_settings_.username,ssh_port_)){
      desktop=true;break;}
-   if(!vm_running())reims("start --headless "+vm_);
+   if(!vm_running())start_visible_vm();
    sleep_s(10);
  }
  if(!desktop)
@@ -1334,7 +1391,7 @@ bool Provisioner::repair_first_boot(const std::string& vm,int ssh_port,std::stri
      if(worker_.joinable())worker_.join();
      worker_=std::thread([this,vm,ssh_port]{
        set(ProvState::FirstBoot,90,"Checking macOS sign-in");
-       std::string out;reims("start --headless "+vm,&out);
+       std::string out;start_visible_vm();
        FreshInstallState s;load_fresh_install_state(root_,vm_,s);
        for(int i=0;i<60;++i){
          if(ssh_desktop_ready(root_,s.settings.username,ssh_port)){
@@ -1387,7 +1444,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
       for(int i=0;i<30&&vm_running();++i)sleep_s(1);
     }
     restore_picker();
-    if(!vm_running())reims("start --headless "+vm_,&out);
+    if(!vm_running())start_visible_vm();
     // The restart above drops the QMP-added host forwards (the
     // guest-agent 4445 forward has no reims option): re-add them or
     // the agent stays disconnected after a failed repair (measured
@@ -1588,7 +1645,7 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
   {
     std::string out;
     reims_argv({"set",vm_,"--ssh-port",std::to_string(ssh_port_)},&out);
-    if(reims("start --headless "+vm_,&out)!=0){
+    if(start_visible_vm()!=0){
       finish_fail("macOS did not restart after repair: "+out);running_=false;return;
     }
   }

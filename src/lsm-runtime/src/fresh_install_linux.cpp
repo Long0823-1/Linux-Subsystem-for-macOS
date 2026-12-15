@@ -283,6 +283,13 @@ bool load_state_file(const std::string& path, FreshInstallState& state) {
         else if (k == "keyboard") state.settings.keyboard = v;
         else if (k == "timezone") state.settings.timezone = v;
         else if (k == "last_error") state.last_error = v;
+        else if (k == "os_kind") state.os_kind = v;
+        else if (k == "stage_index") state.stage_index = std::atoi(v.c_str());
+        else if (k == "stage_name") state.stage_name = v;
+        else if (k == "current_activity") state.current_activity = v;
+        else if (k == "resume_hint") state.resume_hint = v;
+        else if (k == "started_at") state.started_at = std::atoll(v.c_str());
+        else if (k == "stage_started_at") state.stage_started_at = std::atoll(v.c_str());
         else if (k == "screen_recording") state.screen_recording = v;
     }
     state.settings.password.clear();  // never persisted
@@ -292,6 +299,10 @@ bool save_state_file(const std::string& path, const FreshInstallState& state,
                      std::string& error) {
     // Non-secret fields only. Display name may contain '='; keep it last-line
     // safe by rejecting newlines at validation time.
+    auto one_line = [](std::string v) {
+        for (char& c : v) if (c == '\n' || c == '\r') c = ' ';
+        return v;
+    };
     std::ostringstream o;
     o << "origin=" << state.origin << "\nphase=" << state.phase
       << "\nusername=" << state.settings.username
@@ -300,7 +311,14 @@ bool save_state_file(const std::string& path, const FreshInstallState& state,
       << "\nregion=" << state.settings.region
       << "\nkeyboard=" << state.settings.keyboard
       << "\ntimezone=" << state.settings.timezone
-      << "\nlast_error=" << state.last_error
+      << "\nlast_error=" << one_line(state.last_error)
+      << "\nos_kind=" << state.os_kind
+      << "\nstage_index=" << state.stage_index
+      << "\nstage_name=" << one_line(state.stage_name)
+      << "\ncurrent_activity=" << one_line(state.current_activity)
+      << "\nresume_hint=" << one_line(state.resume_hint)
+      << "\nstarted_at=" << state.started_at
+      << "\nstage_started_at=" << state.stage_started_at
       << "\nscreen_recording=" << state.screen_recording << "\n";
     if (!write_file(path, o.str(), 0600)) {
         error = "could not write fresh-install state";

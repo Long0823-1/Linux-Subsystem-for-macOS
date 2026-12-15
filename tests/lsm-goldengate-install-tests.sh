@@ -1,11 +1,12 @@
 #!/bin/sh
-# goldengate-install.sh + goldengate-boot-install.py: OCR language
+# goldengate-install.sh + goldengate-boot-install.py + kit check: OCR language
 # fallback (no eng traineddata), tolerant RESULT/FIXUP_DONE classify,
 # opencore.qcow2 extraction from target ESP, vms.toml registration,
 # work disk placement. Uses fake qemu/qemu-img/tesseract where needed.
 set -eu
 INSTALL_SH=${1:?usage: lsm-goldengate-install-tests.sh <goldengate-install.sh> <goldengate-boot-install.py>}
 DRIVER=${2:?usage: lsm-goldengate-install-tests.sh <goldengate-install.sh> <goldengate-boot-install.py>}
+KIT_CHECK=${3:-$(dirname "$DRIVER")/goldengate-kit-check.py}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -78,7 +79,12 @@ with tempfile.TemporaryDirectory() as td:
     drv.qemu = pathlib.Path("/r/qemu")
     drv.account_payload = pathlib.Path(a.account_payload)
     joined = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
-    assert "snapshot=on" in joined, joined
+    assert "snapshot=on" in joined or "installer-overlay" in joined, joined
+    assert "cache=writeback" in joined, joined
+    # Input lock by default: no tablet/mouse device reaches the
+    # guest; automation is QMP keyboard only.
+    assert "usb-tablet" not in joined, joined
+    assert "usb-kbd,id=lsm-auto-kbd" in joined, joined
     assert "driver=vvfat" in joined and "label=LSMPAYLOAD" in joined, joined
     assert "read-only=on" in joined, joined
     assert "file.locking=off" in joined, joined
@@ -91,8 +97,13 @@ with tempfile.TemporaryDirectory() as td:
         assert "-display none" in " ".join(
             drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
         os.environ["WAYLAND_DISPLAY"] = "wayland-1"
-        assert "-display gtk" in " ".join(
-            drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        locked_args = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        assert "-display gtk,grab-on-hover=off" in locked_args, locked_args
+        assert "window-close=off" in locked_args, locked_args
+        os.environ["LSM_GG_PHYSICAL_INPUT"] = "1"
+        phys = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        assert "usb-tablet" in phys and "-display gtk " in phys + " ", phys
+        del os.environ["LSM_GG_PHYSICAL_INPUT"]
         os.environ["LSM_GG_DISPLAY"] = "none"
         assert "-display none" in " ".join(
             drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
@@ -112,7 +123,21 @@ mkdir -p "$ROOT/runtime/reims-ctl/qemu/current/bin" \
          "$BIN" "$SHARE" "$TMP/config/reims-ctl" "$TMP/workarea"
 cp "$INSTALL_SH" "$SHARE/goldengate-install.sh"
 cp "$DRIVER" "$SHARE/goldengate-boot-install.py"
+cp "$KIT_CHECK" "$SHARE/goldengate-kit-check.py"
 : > "$ROOT/goldengate/installer.img"
+# Stale kit (no manifest) must refuse before creating a VM when the
+# bundled driver would run; BOOT_CMD override owns its own kit.
+if PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
+   sh "$SHARE/goldengate-install.sh" --check --root "$ROOT" \
+   > "$TMP/stale.log" 2>&1; then
+  fail "stale kit accepted by --check"
+fi
+grep -qi 'stale' "$TMP/stale.log" || fail "stale kit reason missing"
+python3 "$SHARE/goldengate-kit-check.py" --installer \
+  "$ROOT/goldengate/installer.img" --write-manifest >/dev/null \
+  || fail "kit manifest write"
+python3 "$SHARE/goldengate-kit-check.py" --installer \
+  "$ROOT/goldengate/installer.img" >/dev/null || fail "fresh kit rejected"
 printf 'name = "Existing"\n[network]\nssh_port = 2222\n' \
   > "$ROOT/runtime/reims-ctl/vms/Existing/vm.toml"
 printf '[[vm]]\nname = "Existing"\ndir = "%s"\n' \
@@ -126,7 +151,7 @@ cat > "$BIN/qemu-img" <<'EOF'
 #!/bin/sh
 cmd=$1; shift
 case "$cmd" in
-  create) : > "$3" ;;
+  create) for a in "$@"; do prev=$last; last=$a; done; : > "$prev" ;;
   check) [ -f "$1" ] ;;
   convert) cp "$5" "$6" ;;
   dd)
@@ -184,6 +209,10 @@ grep -q "work disk: $TMP/workarea/GoldenGate-9/work.qcow2" "$TMP/install.log" \
   || fail "secondary VM folder not linked into root vms folder"
 [ -f "$ROOT/runtime/reims-ctl/vms/GoldenGate-9/vm.toml" ] \
   || fail "linked VM folder has no vm.toml"
+grep -q 'LSM_PROGRESS2 stage=' "$TMP/install.log" \
+  || fail "progress v2 lines missing"
+grep -q 'LSM_PROGRESS [0-9]' "$TMP/install.log" \
+  && fail "legacy guessed-percent progress still emitted"
 
 # account payload: validated and handed to the boot command by path
 # (template placeholder + env), never by value.

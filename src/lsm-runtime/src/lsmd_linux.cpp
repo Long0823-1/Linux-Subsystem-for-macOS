@@ -4,6 +4,7 @@
 #include "lsm/guest_bridge.hpp"
 #include "lsm/graphical_session_linux.hpp"
 #include "lsm/host_probe.hpp"
+#include "lsm/install_progress.hpp"
 #include "lsm/paths.hpp"
 #include "lsm/provisioner.hpp"
 #include "lsm/fresh_install.hpp"
@@ -197,7 +198,10 @@ struct ExportJob{
 struct ImportJob{
  std::mutex mu;bool active=false,running=false,failed=false,ready=false,resumable=false;
  int stage_index=1;int percent=-1;int64_t started=0,stage_started=0;
+ uint64_t bytes_done=0,bytes_total=0;
+ bool input_locked=false,qemu_visible=false;
  std::string state="idle",stage="preflight",title,detail,error,vm_name,dest_dir,source_kind;
+ std::string os_kind,resume_hint;
 };
 struct Daemon{
  std::string root,ui_dir;
@@ -233,9 +237,11 @@ struct Daemon{
  std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
  std::mutex desktop_window_mu; // serializes KWin desktop-window scripts
  std::atomic<int> desktop_window_script_seq{0};
+ bool install_lock_active=false;
  std::chrono::steady_clock::time_point last_window_seen=std::chrono::steady_clock::now();
  explicit Daemon(std::string r):root(std::move(r)),ui_dir(find_ui_dir(root)),provisioner(root),updater(root),bridge(compositor,clipboard,audio){
    load_settings();build_cfg();bridge_vm_name=cfg.name;load_usb_selection();
+   load_persisted_import_job();
  }
  fs::path config_dir()const{return fs::path(root)/"runtime"/"config";}
  void load_settings(){
@@ -734,6 +740,64 @@ struct Daemon{
      out.pop_back();
    run_argv({qdbus,"org.kde.KWin","/Scripting/Script"+out,
              "org.kde.kwin.Script.run"});
+ }
+ // Install-time physical-input lock (KWin): while an install drives
+ // a VM through QMP, the QEMU window is visible for watching but
+ // must not take keyboard focus from the person's work. This script
+ // hands activation straight back whenever a VM window activates;
+ // QMP automation is unaffected (it bypasses the host window). The
+ // Golden Gate driver additionally attaches no mouse/tablet device,
+ // so pointer input cannot reach that guest at all. Removed when
+ // the job ends, restoring normal display_mode behaviour.
+ void ensure_install_input_lock(bool want){
+   if(want==install_lock_active)return;
+   const char* qdbus=has_cmd("qdbus6")?"qdbus6":(has_cmd("qdbus")?"qdbus":nullptr);
+   if(!qdbus){install_lock_active=want;return;}
+   if(!std::getenv("DBUS_SESSION_BUS_ADDRESS")){
+     std::string bus="unix:path=/run/user/"+
+       std::to_string(static_cast<long long>(::getuid()))+"/bus";
+     ::setenv("DBUS_SESSION_BUS_ADDRESS",bus.c_str(),0);
+   }
+   if(!want){
+     run_argv({qdbus,"org.kde.KWin","/Scripting",
+               "org.kde.kwin.Scripting.unloadScript","lsm-install-input-lock"});
+     install_lock_active=false;
+     // Back to the person's display_mode for the current VM.
+     if(settings.display_mode=="window")desktop_window_set_visible(false);
+     else desktop_window_set_visible(true,false);
+     daemon_log("install input lock released");
+     return;
+   }
+   std::error_code ec;
+   fs::path dir=fs::path(root)/"runtime"/"config";
+   fs::create_directories(dir,ec);
+   fs::path script=dir/"lsm-kwin-install-input-lock.js";
+   {std::ofstream f(script,std::ios::trunc);
+    f<<"let lsmPrev = null;\n"
+     <<"function lsmIsVm(w){ return w && (w.resourceClass === 'reims-vgpu'"
+       " || w.caption.includes('Golden Gate assembly')"
+       " || w.caption.startsWith('Linux Subsystem for macOS')); }\n"
+     <<"workspace.windowActivated.connect(function(w){\n"
+     <<"  if (!w) return;\n"
+     <<"  if (!lsmIsVm(w)) { lsmPrev = w; return; }\n"
+     <<"  if (lsmPrev && !lsmPrev.minimized) workspace.activeWindow = lsmPrev;\n"
+     <<"});\n";}
+   std::string out;
+   if(run_argv({qdbus,"org.kde.KWin","/Scripting",
+                "org.kde.kwin.Scripting.loadScript",
+                script.string(),"lsm-install-input-lock"},&out)!=0)return;
+   while(!out.empty()&&(out.back()=='\n'||out.back()=='\r'||out.back()==' '))
+     out.pop_back();
+   run_argv({qdbus,"org.kde.KWin","/Scripting/Script"+out,
+             "org.kde.kwin.Script.run"});
+   install_lock_active=true;
+   daemon_log("install input lock engaged (QEMU visible, physical "
+              "keyboard focus locked out)");
+ }
+ bool install_job_running(){
+   if(provisioner.busy())return true;
+   std::lock_guard<std::mutex> lk(import_job.mu);
+   return import_job.running&&import_job.input_locked;
  }
  void start_services(){
    std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);fs::create_directories(fs::path(root)/"fs"/"Applications",ec);
@@ -1726,11 +1790,88 @@ struct Daemon{
    }
    return true;
  }
+
+ // Install-job persistence: the latest job (Golden Gate / import)
+ // survives an lsmd restart. A job that was running when lsmd died
+ // is reported failed+interrupted (never left "installing"), and a
+ // failed/ready job is kept until the next job starts.
+ fs::path import_job_state_path()const{
+   return config_dir()/"install-job.state";}
+ void persist_import_job(){
+   std::lock_guard<std::mutex> lk(import_job.mu);
+   if(!import_job.active)return;
+   auto one=[](std::string v){for(char&c:v)if(c=='\n'||c=='\r')c=' ';return v;};
+   std::error_code ec;fs::create_directories(config_dir(),ec);
+   fs::path tmp=import_job_state_path();tmp+=".tmp";
+   {std::ofstream f(tmp,std::ios::trunc);if(!f)return;
+    f<<"state="<<import_job.state<<"\nstage="<<import_job.stage
+     <<"\nstage_index="<<import_job.stage_index
+     <<"\nvm_name="<<import_job.vm_name
+     <<"\nos_kind="<<import_job.os_kind
+     <<"\nsource_kind="<<import_job.source_kind
+     <<"\nstarted_at="<<import_job.started
+     <<"\nstage_started_at="<<import_job.stage_started
+     <<"\nbytes_done="<<import_job.bytes_done
+     <<"\nbytes_total="<<import_job.bytes_total
+     <<"\ntitle="<<one(import_job.title)
+     <<"\ndetail="<<one(import_job.detail)
+     <<"\nerror="<<one(import_job.error)
+     <<"\nresume_hint="<<one(import_job.resume_hint)
+     <<"\ndest_dir="<<import_job.dest_dir<<"\n";}
+   fs::rename(tmp,import_job_state_path(),ec);
+ }
+ void load_persisted_import_job(){
+   std::ifstream f(import_job_state_path());if(!f)return;
+   std::map<std::string,std::string> kv;std::string line;
+   while(std::getline(f,line)){
+     auto eq=line.find('=');if(eq==std::string::npos)continue;
+     kv[line.substr(0,eq)]=line.substr(eq+1);}
+   if(kv["vm_name"].empty()||kv["state"].empty())return;
+   std::lock_guard<std::mutex> lk(import_job.mu);
+   import_job.active=true;import_job.running=false;
+   import_job.vm_name=kv["vm_name"];import_job.os_kind=kv["os_kind"];
+   import_job.source_kind=kv["source_kind"];
+   import_job.stage=kv["stage"].empty()?"preflight":kv["stage"];
+   try{import_job.stage_index=std::stoi(kv["stage_index"]);}catch(...){}
+   try{import_job.started=std::stoll(kv["started_at"]);}catch(...){}
+   try{import_job.stage_started=std::stoll(kv["stage_started_at"]);}catch(...){}
+   try{import_job.bytes_done=std::stoull(kv["bytes_done"]);}catch(...){}
+   try{import_job.bytes_total=std::stoull(kv["bytes_total"]);}catch(...){}
+   import_job.title=kv["title"];import_job.detail=kv["detail"];
+   import_job.error=kv["error"];import_job.resume_hint=kv["resume_hint"];
+   import_job.dest_dir=kv["dest_dir"];
+   import_job.input_locked=false;import_job.qemu_visible=false;
+   if(kv["state"]=="ready"){
+     import_job.state="ready";import_job.ready=true;import_job.failed=false;
+     import_job.stage="done";import_job.stage_index=10;import_job.percent=100;
+   }else if(kv["state"]=="failed"){
+     import_job.state="failed";import_job.failed=true;import_job.ready=false;
+     import_job.resumable=true;import_job.percent=-1;
+   }else{
+     // Was running when lsmd stopped: interrupted, not installing.
+     import_job.state="failed";import_job.failed=true;import_job.ready=false;
+     import_job.resumable=true;import_job.percent=-1;
+     import_job.title="Install interrupted";
+     if(import_job.error.empty())
+       import_job.error="lsmd stopped while the install was running; "
+                        "the partial VM folder was kept.";
+     import_job.detail=import_job.error;
+     if(import_job.resume_hint.empty())
+       import_job.resume_hint=lsm::runtime::install_resume_hint(
+           import_job.os_kind,import_job.stage);
+   }
+ }
+ void append_install_log(const std::string& vm,const std::string& line){
+   std::error_code ec;fs::create_directories(fs::path(root)/"logs",ec);
+   std::ofstream f(fs::path(root)/"logs"/("install-"+vm+".log"),
+                   std::ios::app);
+   if(f)f<<line<<"\n";
+ }
  std::string import_progress_json(){
    std::lock_guard<std::mutex> lk(import_job.mu);
    int64_t now=static_cast<int64_t>(std::time(nullptr));
-   uint64_t bytes=0;std::error_code ec;
-   if(!import_job.dest_dir.empty())
+   uint64_t bytes=import_job.bytes_done;std::error_code ec;
+   if(bytes==0&&!import_job.dest_dir.empty())
      for(auto& e:fs::recursive_directory_iterator(import_job.dest_dir,ec)){
        struct stat st{};if(e.is_regular_file(ec)&&::stat(e.path().c_str(),&st)==0)
          bytes+=static_cast<uint64_t>(st.st_blocks)*512;
@@ -1738,16 +1879,28 @@ struct Daemon{
    lsm::runtime::TemporaryCsrState cst;
    bool pending=lsm::runtime::load_temporary_csr_state(root,cst)&&cst.temporary;
    std::ostringstream o;
-   int pct=import_job.ready?100:import_job.percent;
+   // Percent only from measured bytes or the terminal ready state.
+   int pct=import_job.ready?100:lsm::runtime::measured_stage_percent(
+       import_job.stage_index,bytes,import_job.bytes_total);
    o<<"{\"state\":\""<<import_job.state<<"\",\"percent\":"
     <<pct
     <<",\"stage\":\""<<import_job.stage<<"\",\"stage_index\":"<<import_job.stage_index
-    <<",\"stage_count\":10,\"stage_percent\":"<<pct
+    <<",\"stage_count\":10,\"stage_total\":"<<lsm::runtime::kInstallStageTotal
+    <<",\"stage_name\":\""<<import_job.stage<<"\""
+    <<",\"stage_percent\":"<<pct
     <<",\"indeterminate\":"<<(pct>=0?"false":"true")
     <<",\"bytes_done\":"<<bytes
+    <<",\"bytes_total\":"<<import_job.bytes_total
+    <<",\"current_activity\":\""<<esc(import_job.detail)<<"\""
+    <<",\"resume_hint\":\""<<esc(import_job.resume_hint)<<"\""
+    <<",\"input_locked\":"<<(import_job.input_locked?"true":"false")
+    <<",\"qemu_visible\":"<<(import_job.qemu_visible?"true":"false")
+    <<",\"os_kind\":\""<<esc(import_job.os_kind)<<"\""
     <<",\"elapsed_sec\":"<<(import_job.started?std::max<int64_t>(0,now-import_job.started):0)
     <<",\"stage_elapsed_sec\":"<<(import_job.stage_started?std::max<int64_t>(0,now-import_job.stage_started):0)
     <<",\"started_epoch\":"<<import_job.started
+    <<",\"started_at\":"<<import_job.started
+    <<",\"stage_started_at\":"<<import_job.stage_started
     <<",\"resumable\":"<<(import_job.resumable?"true":"false")
     <<",\"title\":\""<<esc(import_job.title)<<"\",\"detail\":\""<<esc(import_job.detail)
     <<"\",\"error\":\""<<esc(import_job.error)
@@ -1757,16 +1910,26 @@ struct Daemon{
     <<",\"job_vm_exists\":"<<(fs::exists(vm_dir_for(import_job.vm_name)/"disk.qcow2")?"true":"false")
     <<",\"platform\":\"linux\",\"mode\":\"import\",\"vm_name\":\""<<esc(import_job.vm_name)
     <<",\"job_vm_name\":\""<<esc(import_job.vm_name)
-    <<",\"runtime_vm_name\":\""<<esc(cfg.name)
+    <<"\",\"runtime_vm_name\":\""<<esc(cfg.name)
     <<"\",\"csr_pending_restore\":"<<(pending?"true":"false")<<"}";
    return o.str();
  }
  void import_set(int stage_index,const std::string& stage,const std::string& title,
                  const std::string& detail=""){
-   std::lock_guard<std::mutex> lk(import_job.mu);
-   if(import_job.stage!=stage)import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
-   import_job.stage_index=stage_index;import_job.stage=stage;
-   import_job.title=title;import_job.detail=detail;
+   {
+     std::lock_guard<std::mutex> lk(import_job.mu);
+     auto norm=lsm::runtime::normalize_install_stage(stage);
+     std::string name=norm.index>0?norm.name:stage;
+     int index=norm.index>0?norm.index:stage_index;
+     if(import_job.stage!=name){
+       import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
+       import_job.bytes_done=0;import_job.bytes_total=0;}
+     import_job.stage_index=index;import_job.stage=name;
+     import_job.title=title;import_job.detail=detail;
+     if(import_job.running&&import_job.state=="preparing"&&index>=2)
+       import_job.state="installing";
+   }
+   persist_import_job();
  }
 
  // Preflight: refuse before any stage/job state when the destination
@@ -1824,6 +1987,8 @@ struct Daemon{
      import_job.active=true;import_job.failed=false;import_job.ready=false;
      import_job.resumable=false;import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.error.clear();import_job.running=true;import_job.source_kind="vm";
+     import_job.os_kind="import";import_job.resume_hint.clear();import_job.bytes_done=0;import_job.bytes_total=0;
+     import_job.input_locked=false;import_job.qemu_visible=false;
      import_job.vm_name=name;import_job.dest_dir=vm_dir_for(name).string();
      import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
      import_job.title="Checking the LSM VM";
@@ -1831,10 +1996,16 @@ struct Daemon{
    }
    import_thread=std::thread([this,cand,name,cpus,memory,display,agent_iso,csr]{
      auto fail=[this](const std::string& why){
-       std::lock_guard<std::mutex> lk(import_job.mu);
-       import_job.running=false;import_job.failed=true;import_job.state="failed";
-       import_job.title="Import failed";import_job.detail=why;import_job.error=why;
-       import_job.resumable=true;
+       {
+         std::lock_guard<std::mutex> lk(import_job.mu);
+         import_job.running=false;import_job.failed=true;import_job.state="failed";
+         import_job.title="Import failed";import_job.detail=why;import_job.error=why;
+         import_job.resumable=true;import_job.input_locked=false;
+         import_job.qemu_visible=false;
+         import_job.resume_hint="Fix the cause and retry the import; "
+             "the source is never modified.";
+       }
+       persist_import_job();
      };
      import_set(2,"download","Inspecting the LSM VM",
                 cand.disk_format+" disk · "+std::to_string(cand.cpus)+" CPUs · "+
@@ -1883,9 +2054,12 @@ struct Daemon{
       lsm::runtime::create_manager_desktop_shortcut(shortcut,shortcut_err);}
      {std::lock_guard<std::mutex> lk(import_job.mu);
       import_job.running=false;import_job.ready=true;import_job.state="ready";
-      import_job.stage_index=10;import_job.stage="done";
+      import_job.stage_index=10;import_job.stage="done";import_job.percent=100;
+      import_job.input_locked=false;import_job.qemu_visible=false;
+      import_job.error.clear();import_job.resume_hint.clear();
       import_job.title="Imported LSM VM is ready";
       import_job.detail=res.note+" Boot it from Mac Apps or VM Settings. "+iso_note;}
+     persist_import_job();
    });
    return true;
  }
@@ -1995,8 +2169,13 @@ struct Daemon{
      lsm::runtime::CsrOptions csr;
      if(!lsm::runtime::parse_csr_options_json(body,csr,error)){
        fresh.wipe_password();return false;}
-     return provisioner.begin_additional(check.vm_name,accepted,std::move(fresh),
+     bool ok=provisioner.begin_additional(check.vm_name,accepted,std::move(fresh),
                                          csr,allocate_ssh_port(),error);
+     if(ok){std::lock_guard<std::mutex> lk(import_job.mu);
+       import_job.active=false;import_job.running=false;
+       import_job.failed=false;import_job.ready=false;
+       import_job.input_locked=false;import_job.qemu_visible=false;}
+     return ok;
    }
    if(kind!=lsm::runtime::VmOsKind::GoldenGate){
      // No automated install route for legacy releases yet. Guard
@@ -2032,6 +2211,27 @@ struct Daemon{
        root,exe_dir().string(),check.vm_name,disk.string(),payload);
    if(gg_resume&&cmd.find("goldengate-install.sh")!=std::string::npos)
      cmd+=" --resume-account";
+   if(!cmd.empty()){
+     // Assembly sizing from host resources minus other running VMs
+     // (Tahoe keeps running beside the assembly).
+     int other_cpus=0;uint64_t other_mem=0;
+     for(auto&other:vm_names()){
+       if(other==check.vm_name||!show_running(vm_show(other)))continue;
+       std::string toml=read_file(vm_dir_for(other)/"vm.toml");
+       try{other_cpus+=std::stoi(toml_value(toml,"cpus"));}catch(...){}
+       try{other_mem+=std::stoull(toml_value(toml,"memory_mib"));}catch(...){}
+     }
+     uint64_t host_mem=0;
+     {std::ifstream f("/proc/meminfo");std::string k,unit;uint64_t kb=0;
+      while(f>>k>>kb>>unit)if(k=="MemTotal:"){host_mem=kb/1024;break;}}
+     auto res=lsm::runtime::choose_install_resources(
+         std::thread::hardware_concurrency(),host_mem,other_cpus,other_mem);
+     cmd="LSM_GG_CPUS="+std::to_string(res.cpus)+
+         " LSM_GG_MEMORY_MIB="+std::to_string(res.memory_mib)+" "+cmd;
+     daemon_log("goldengate assembly resources: "+std::to_string(res.cpus)+
+         " vCPU, "+std::to_string(res.memory_mib)+" MiB (other VMs "+
+         std::to_string(other_cpus)+" vCPU/"+std::to_string(other_mem)+" MiB)");
+   }
    if(cmd.empty()){
      lsm::runtime::erase_fresh_install_payload(root);
      error="Golden Gate installer is not configured. Set "
@@ -2042,6 +2242,9 @@ struct Daemon{
    {
      lsm::runtime::FreshInstallState st;st.origin="fresh";
      st.phase="installing";st.settings=fresh;st.settings.password.clear();
+     st.os_kind="goldengate";st.stage_index=1;st.stage_name="preflight";
+     st.started_at=st.stage_started_at=
+         static_cast<int64_t>(std::time(nullptr));
      std::string e;lsm::runtime::save_fresh_install_state(
          root,check.vm_name,st,e);
    }
@@ -2052,6 +2255,9 @@ struct Daemon{
      import_job.resumable=true;import_job.running=true;
      import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.source_kind="goldengate";
+     import_job.os_kind="goldengate";import_job.resume_hint.clear();
+     import_job.bytes_done=0;import_job.bytes_total=0;
+     import_job.input_locked=true;import_job.qemu_visible=false;
      import_job.vm_name=check.vm_name;
      import_job.dest_dir=disk.parent_path().string();
      import_job.started=import_job.stage_started=
@@ -2060,32 +2266,78 @@ struct Daemon{
      import_job.detail="Running the Golden Gate self-installer for '"+check.vm_name+"'";
      import_job.error.clear();
    }
+   persist_import_job();
+   append_install_log(check.vm_name,"=== Golden Gate install started "+
+       std::to_string(static_cast<int64_t>(std::time(nullptr)))+" ===");
    std::string name=check.vm_name;
    import_thread=std::thread([this,cmd,name,disk,fresh]{
      import_set(5,"macos-install","Installing macOS Golden Gate",
                 "Assembly runs in the background; existing VMs keep running");
      std::string out;
-     // Installer progress contract: "LSM_PROGRESS <pct> <stage> <detail>"
-     int rc=run_argv_stream({"/bin/sh","-c",cmd},&out,[this](const std::string& line){
-       const std::string tag="LSM_PROGRESS ";
-       if(line.rfind(tag,0)!=0)return;
-       std::istringstream ss(line.substr(tag.size()));
-       int pct=-1;std::string stage,detail;
-       if(!(ss>>pct>>stage))return;
-       std::getline(ss,detail);
-       if(!detail.empty()&&detail.front()==' ')detail.erase(0,1);
-       std::lock_guard<std::mutex> lk(import_job.mu);
-       if(pct>=0&&pct<=100)import_job.percent=pct;
-       if(import_job.stage!=stage)
-         import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
-       import_job.stage=stage;
-       if(!detail.empty())import_job.detail=detail;
+     int rc=run_argv_stream({"/bin/sh","-c",cmd},&out,[this,name](const std::string& line){
+       append_install_log(name,line);
+       auto prog=lsm::runtime::parse_install_progress_line(line);
+       if(!prog.valid)return;
+       {
+         std::lock_guard<std::mutex> lk(import_job.mu);
+         if(prog.stage.index>0&&import_job.stage!=prog.stage.name){
+           import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
+           import_job.bytes_done=0;import_job.bytes_total=0;}
+         if(prog.stage.index>0){
+           import_job.stage=prog.stage.name;
+           import_job.stage_index=prog.stage.index;}
+         if(prog.bytes_done)import_job.bytes_done=prog.bytes_done;
+         if(prog.bytes_total)import_job.bytes_total=prog.bytes_total;
+         if(prog.has_input_locked)import_job.input_locked=prog.input_locked;
+         if(prog.has_qemu_visible)import_job.qemu_visible=prog.qemu_visible;
+         if(!prog.current_activity.empty())
+           import_job.detail=prog.current_activity;
+         if(import_job.state=="preparing")import_job.state="installing";
+       }
+       persist_import_job();
      });
      // The offline payload (password) never outlives assembly.
      lsm::runtime::erase_fresh_install_payload(root);
+     append_install_log(name,"=== installer exited rc="+std::to_string(rc)+" ===");
+     auto finish_job=[this,name,fresh](bool ok,const std::string& title,
+                                       const std::string& detail){
+       std::string stage;int stage_index=0;int64_t started=0,stage_started=0;
+       {
+         std::lock_guard<std::mutex> lk(import_job.mu);
+         import_job.running=false;
+         import_job.input_locked=false;import_job.qemu_visible=false;
+         import_job.title=title;import_job.detail=detail;
+         if(ok){
+           import_job.ready=true;import_job.failed=false;
+           import_job.state="ready";import_job.stage="done";
+           import_job.stage_index=10;import_job.percent=100;
+           import_job.error.clear();import_job.resume_hint.clear();
+         }else{
+           import_job.failed=true;import_job.ready=false;
+           import_job.state="failed";import_job.percent=-1;
+           import_job.error=detail;
+           import_job.resume_hint=lsm::runtime::install_resume_hint(
+               "goldengate",import_job.stage);
+         }
+         stage=import_job.stage;stage_index=import_job.stage_index;
+         started=import_job.started;stage_started=import_job.stage_started;
+       }
+       persist_import_job();
+       if(!ok){
+         // Never leave phase="installing" behind a failure.
+         lsm::runtime::FreshInstallState st;st.origin="fresh";
+         st.phase="failed";st.settings=fresh;st.settings.password.clear();
+         st.last_error=detail;st.os_kind="goldengate";
+         st.stage_index=stage_index;st.stage_name=stage;
+         st.current_activity=detail;
+         st.resume_hint=lsm::runtime::install_resume_hint("goldengate",stage);
+         st.started_at=started;st.stage_started_at=stage_started;
+         std::string e;lsm::runtime::save_fresh_install_state(root,name,st,e);
+       }
+       append_install_log(name,std::string("=== job ")+
+           (ok?"ready":"failed")+": "+title+" ===");
+     };
      if(rc==0&&fs::exists(disk)){
-       // First boot: auto-login desktop + guest agent verified before
-       // the VM is called ready (same finishing as Tahoe fresh).
        int ssh_port=0;
        try{ssh_port=std::stoi(toml_value(
            read_file(disk.parent_path()/"vm.toml"),"ssh_port"));}catch(...){}
@@ -2093,44 +2345,40 @@ struct Daemon{
        std::string finish_error,grant_status;
        bool finished=provisioner.finish_goldengate_first_boot(
            name,disk.parent_path().string(),ssh_port,fresh,
-           [this](int pct,const std::string& stage,
+           [this](int,const std::string& stage,
                   const std::string& detail){
-             std::lock_guard<std::mutex> lk(import_job.mu);
-             import_job.percent=pct;import_job.stage=stage;
-             import_job.stage_index=stage=="done"?10:
-                 stage=="guest-sync"?9:stage=="desktop-check"?8:7;
-             import_job.title="Finishing macOS Golden Gate";
-             import_job.detail=detail;
+             auto norm=lsm::runtime::normalize_install_stage(stage);
+             {
+               std::lock_guard<std::mutex> lk(import_job.mu);
+               if(norm.index>0){
+                 if(import_job.stage!=norm.name)
+                   import_job.stage_started=
+                       static_cast<int64_t>(std::time(nullptr));
+                 import_job.stage=norm.name;import_job.stage_index=norm.index;}
+               import_job.title="Finishing macOS Golden Gate";
+               import_job.detail=detail;
+               import_job.input_locked=true;import_job.qemu_visible=true;
+             }
+             persist_import_job();
            },finish_error,grant_status);
-       std::lock_guard<std::mutex> lk(import_job.mu);
-       import_job.running=false;
        if(finished){
-         import_job.ready=true;import_job.state="ready";
-         import_job.stage_index=10;import_job.stage="done";
-         import_job.percent=100;
-         import_job.title="macOS Golden Gate is ready";
-         import_job.detail="VM '"+name+"' installed with account '"+
-             fresh.username+"'; auto-login desktop and guest agent "
-             "verified (Screen Recording: "+
-             (grant_status.empty()?"unknown":grant_status)+
-             "). Select it in VM Settings to use it.";
+         finish_job(true,"macOS Golden Gate is ready",
+             "VM '"+name+"' installed with account '"+fresh.username+
+             "'; auto-login desktop and guest agent verified (Screen "
+             "Recording: "+(grant_status.empty()?"unknown":grant_status)+
+             "). Select it in VM Settings to use it.");
        }else{
-         import_job.failed=true;import_job.state="failed";
-         import_job.title="Golden Gate first-boot verification failed";
-         import_job.detail=finish_error+
-             " Existing VMs were not modified; the new VM folder was kept.";
-         import_job.error=import_job.detail;
+         finish_job(false,"Golden Gate first-boot verification failed",
+             finish_error+" Existing VMs were not modified; the new VM "
+             "folder was kept.");
        }
      }else{
-       std::lock_guard<std::mutex> lk(import_job.mu);
-       import_job.running=false;
-       import_job.failed=true;import_job.state="failed";
-       import_job.title="Golden Gate install failed";
        std::string tail=out.size()>2000?out.substr(out.size()-2000):out;
-       import_job.detail="Installer exited with code "+std::to_string(rc)+
+       finish_job(false,"Golden Gate install failed",
+           "Installer exited with code "+std::to_string(rc)+
            (tail.empty()?"":": "+tail)+
-           " Existing VMs were not modified; the partial VM folder was kept for diagnosis.";
-       import_job.error=import_job.detail;
+           " Existing VMs were not modified; the partial VM folder was "
+           "kept for diagnosis.");
      }
    });
    return true;
@@ -2184,6 +2432,8 @@ struct Daemon{
      import_job.resumable=false;import_job.stage_index=1;import_job.percent=-1;import_job.state="preparing";
      import_job.stage="preflight";import_job.title.clear();import_job.detail.clear();
      import_job.error.clear();import_job.running=true;import_job.state="preparing";import_job.source_kind="disk";
+     import_job.os_kind="import";import_job.resume_hint.clear();import_job.bytes_done=0;import_job.bytes_total=0;
+     import_job.input_locked=false;import_job.qemu_visible=false;
      import_job.vm_name=name;
      import_job.dest_dir=(vm_dir/"imported").string();
      import_job.started=import_job.stage_started=static_cast<int64_t>(std::time(nullptr));
@@ -2191,10 +2441,16 @@ struct Daemon{
    }
    import_thread=std::thread([this,path,name,cpus,memory,display,agent_iso,csr,info]{
      auto fail=[this](const std::string& why){
-       std::lock_guard<std::mutex> lk(import_job.mu);
-       import_job.running=false;import_job.failed=true;import_job.state="failed";
-       import_job.title="Import failed";import_job.detail=why;import_job.error=why;
-       import_job.resumable=true;
+       {
+         std::lock_guard<std::mutex> lk(import_job.mu);
+         import_job.running=false;import_job.failed=true;import_job.state="failed";
+         import_job.title="Import failed";import_job.detail=why;import_job.error=why;
+         import_job.resumable=true;import_job.input_locked=false;
+         import_job.qemu_visible=false;
+         import_job.resume_hint="Fix the cause and retry the import; "
+             "the source is never modified.";
+       }
+       persist_import_job();
      };
      fs::path vm_dir=vm_dir_for(name);
      fs::path dest=vm_dir/"imported";
@@ -2289,7 +2545,9 @@ struct Daemon{
      {
        std::lock_guard<std::mutex> lk(import_job.mu);
        import_job.running=false;import_job.ready=true;import_job.state="ready";
-       import_job.stage_index=10;import_job.stage="done";
+       import_job.stage_index=10;import_job.stage="done";import_job.percent=100;
+       import_job.input_locked=false;import_job.qemu_visible=false;
+       import_job.error.clear();import_job.resume_hint.clear();
        import_job.title="Imported macOS is ready";
        import_job.detail=std::string("Boot it from Mac Apps or VM Settings. "
          "macOS does not auto-run the agent ISO: after login, double-click "
@@ -2297,6 +2555,7 @@ struct Daemon{
          (csr.temporary?"Temporary csr/boot-args are restored automatically after the first boot ends. ":"")+
          iso_note;
      }
+     persist_import_job();
    });
    return true;
  }
@@ -2435,9 +2694,19 @@ struct Daemon{
      return ok_json(true,std::string(",\"restored\":")+(restored?"true":"false"));
    }
    if(path=="/api/setup/progress"||path=="/api/provision/status"){
-     bool import_active=false;
-     {std::lock_guard<std::mutex> lk(import_job.mu);import_active=import_job.active;}
-     if(import_active&&!provisioner.busy())return import_progress_json();
+     if(provisioner.busy())return provisioner.to_json();
+     bool import_active=false;int64_t import_started=0;
+     {std::lock_guard<std::mutex> lk(import_job.mu);
+      import_active=import_job.active;import_started=import_job.started;}
+     // A finished job stays visible until the next job starts; the
+     // newer of the import/GG record and the provisioner record wins
+     // so a stale Golden Gate failure never masks a Tahoe result.
+     auto snap=provisioner.snapshot();
+     bool prov_job=snap.started_epoch>0&&
+         (snap.state==lsm::runtime::ProvState::Ready||
+          snap.state==lsm::runtime::ProvState::Failed);
+     if(import_active&&(!prov_job||import_started>=snap.started_epoch))
+       return import_progress_json();
      return provisioner.to_json();
    }
    if(method=="POST"&&(path=="/api/setup/begin"||path=="/api/provision/start")){
@@ -3768,8 +4037,9 @@ struct Daemon{
      apply_cpu_pinning(); // pin new QEMU/reims threads as they appear
      // Periodic re-assert is hide-only: in Desktop mode it must
      // never unminimize or activate over the user's work.
+     if(tick%2==0)ensure_install_input_lock(install_job_running());
      if(tick%2==0&&settings.display_mode=="window"&&
-        vm_qemu_pid(cfg.name)>0)
+        !install_job_running()&&vm_qemu_pid(cfg.name)>0)
        desktop_window_set_visible(false);
      if(g_stop)break;
      if(!compositor.list_windows().empty())last_window_seen=std::chrono::steady_clock::now();

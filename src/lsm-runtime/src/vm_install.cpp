@@ -447,12 +447,13 @@ uint64_t goldengate_required_bytes(const std::string& root,
         return 2 * kGiB;
     // Work-disk placement must match goldengate-install.sh: explicit
     // LSM_GG_WORK_DIR always wins; otherwise the script offloads to
-    // /mnt/ntfs-sda1 when the VM folder filesystem has <200 GiB free
+    // /mnt/ntfs-sda1 when the VM folder filesystem has <175 GiB free
+    // (SSD-first: peak work+target is ~160 GiB)
     // and that mount has >200 GiB free.
     bool offload = false;
     if (const char* env = std::getenv("LSM_GG_WORK_DIR"); env && *env)
         offload = true;
-    else if (root_free_bytes < 200 * kGiB)
+    else if (root_free_bytes < 175 * kGiB)
         offload = goldengate_secondary_available();
     if (!offload) return vm_install_required_bytes(VmOsKind::GoldenGate);
     // Only the assembled target (~45 GiB) + opencore lands on root.

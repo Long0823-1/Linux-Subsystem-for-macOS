@@ -42,6 +42,14 @@ struct ProvSnapshot {
     int stage_count = 10;
     double stage_percent = -1;  // -1 = indeterminate within the stage
     uint64_t bytes_done = 0;    // measured bytes (download/disk), 0 = n/a
+    uint64_t bytes_total = 0;   // measured total for the stage, 0 = unknown
+    std::string os_kind = "tahoe";
+    std::string resume_hint;    // set on failure, kept until next job
+    // Install-time QEMU window: shown on the desktop with physical
+    // input locked out (automation drives QMP); both clear on
+    // ready/failed so normal display_mode resumes.
+    bool input_locked = false;
+    bool qemu_visible = false;
     int64_t started_epoch = 0;
     int64_t stage_started_epoch = 0;
     bool resumable = false;
@@ -173,6 +181,10 @@ private:
 
     // helpers
     bool vm_running() const;
+    // Start the install VM with its QEMU window visible (physical
+    // input locked by lsmd's KWin guard + no host input path in the
+    // Golden Gate driver); headless only as a no-display fallback.
+    int start_visible_vm();  // 0 = started (visible or fallback)
     uint64_t runtime_free_bytes() const;
     bool out_of_space(uint64_t reserve_bytes);
     bool recover_paused_setup_vm();

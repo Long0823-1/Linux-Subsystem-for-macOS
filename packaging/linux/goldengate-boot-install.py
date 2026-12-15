@@ -9,7 +9,9 @@ until recovery-install.sh reports RESULT rc=0 and FIXUP_DONE.
 
 This is the driver goldengate-install.sh runs by default; no
 LSM_GG_BOOT_CMD / external boot-install.sh is required. Progress is
-reported as "LSM_PROGRESS <percent> <stage> <detail>" lines.
+reported as "LSM_PROGRESS2 stage=<stage> bytes_done=<n>
+bytes_total=<n> input_locked=<0|1> qemu_visible=<0|1>
+activity=<text>" lines (measured bytes only, no guessed percent).
 
 Exit codes: 0 assembled, 3 inputs missing, 4 assembly failed/timeout.
 Existing VMs are never touched: only the --disk/--work files given by
@@ -27,8 +29,35 @@ import time
 from pathlib import Path
 
 
-def progress(pct, stage, detail):
-    print(f"LSM_PROGRESS {pct} {stage} {detail}", flush=True)
+def progress(stage, detail, bytes_done=0, bytes_total=0,
+             input_locked=1, qemu_visible=1):
+    print(f"LSM_PROGRESS2 stage={stage} bytes_done={bytes_done} "
+          f"bytes_total={bytes_total} input_locked={input_locked} "
+          f"qemu_visible={qemu_visible} activity={detail}", flush=True)
+
+
+def allocated_bytes(path):
+    try:
+        return os.stat(path).st_blocks * 512
+    except OSError:
+        return 0
+
+
+def default_resources():
+    """Assembly sizing when lsmd did not pass LSM_GG_CPUS/MEMORY:
+    host minus a reserve, capped (see choose_install_resources)."""
+    threads = os.cpu_count() or 4
+    cpus = max(2, min(16, threads - max(2, threads // 4)))
+    mem_mib = 16384
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                total = int(line.split()[1]) // 1024
+                mem_mib = max(4096, min(24576, (total - 8192) // 1024 * 1024))
+                break
+    except OSError:
+        pass
+    return cpus, mem_mib
 
 
 def log(*args):
@@ -212,6 +241,30 @@ class Driver:
             shutil.copyfile(vars_src, vars_)
         return code, vars_
 
+    def physical_input_allowed(self):
+        return os.environ.get("LSM_GG_PHYSICAL_INPUT") == "1"
+
+    def prepare_overlay(self):
+        """Writable overlay for the installer image on the VM folder
+        filesystem (SSD), instead of snapshot=on whose temporary
+        overlay lands in /tmp (often tmpfs/RAM). The packed image
+        itself is never written. Returns the drive spec."""
+        overlay = self.state / "installer-overlay.qcow2"
+        qemu_img = shutil.which("qemu-img")
+        if qemu_img:
+            overlay.unlink(missing_ok=True)
+            rc = subprocess.run(
+                [qemu_img, "create", "-f", "qcow2", "-b",
+                 str(self.installer), "-F", "raw", str(overlay)],
+                capture_output=True, text=True)
+            if rc.returncode == 0:
+                return (f"file={overlay},format=qcow2,if=none,id=inst,"
+                        "cache=writeback,discard=unmap,detect-zeroes=unmap")
+            log("installer overlay failed, snapshot fallback:",
+                rc.stderr.strip())
+        return (f"file={self.installer},format=raw,snapshot=on,"
+                "if=none,id=inst,cache=writeback")
+
     def qemu_args(self, code, vars_):
         # Show the assembly on the user's desktop when a graphical
         # session is reachable (lsmd recovers DISPLAY/WAYLAND_DISPLAY
@@ -219,37 +272,54 @@ class Driver:
         display = os.environ.get("LSM_GG_DISPLAY") or (
             "gtk" if (os.environ.get("DISPLAY")
                       or os.environ.get("WAYLAND_DISPLAY")) else "none")
+        self.qemu_visible = display != "none"
+        locked = not self.physical_input_allowed()
+        if display == "gtk" and locked:
+            # Visible but not grabbable/closable by accident; lsmd's
+            # KWin guard also bounces keyboard focus away. Pointer
+            # input cannot reach the guest at all: no tablet/mouse
+            # device is attached (automation is keyboard-only via
+            # QMP, which bypasses the host window).
+            display = "gtk,grab-on-hover=off,window-close=off,show-menubar=off"
+        def drive_opts(path):
+            opts = ",cache=writeback"
+            if "/mnt/ntfs-" in str(path):
+                # fuseblk: fcntl locking fails; discard unsupported.
+                opts += ",file.locking=off"
+            else:
+                opts += ",discard=unmap,detect-zeroes=unmap"
+            return opts
+        cpus_env = os.environ.get("LSM_GG_CPUS")
+        mem_env = os.environ.get("LSM_GG_MEMORY_MIB")
+        def_cpus, def_mem = default_resources()
         return [
             str(self.qemu), "-name", f"{self.args.vm} (Golden Gate assembly)",
             "-machine", "q35,accel=kvm,sata=off",
             "-cpu", "Skylake-Client-noTSX-IBRS,+ssse3,+sse4.2,+popcnt,"
                     "+avx,+aes,+xsave,+xsaveopt",
-            "-m", os.environ.get("LSM_GG_MEMORY_MIB", "16384"),
-            "-smp", os.environ.get("LSM_GG_CPUS", "8"),
+            "-m", mem_env or str(def_mem),
+            "-smp", cpus_env or str(def_cpus),
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={vars_}",
-            # snapshot=on: the packed installer image is a shared,
-            # reusable input; Recovery must never write into it.
-            "-drive", f"file={self.installer},format=raw,snapshot=on,"
-                      "if=none,id=inst",
+            "-drive", self.prepare_overlay(),
             "-device", "nvme,drive=inst,serial=GGINST,bootindex=1",
-            # Target on an NTFS secondary mount needs locking off
-            # for the same fuseblk reason as the work disk below.
             "-drive", f"file={self.disk},format=qcow2,if=none,id=tgt"
-                      + (",file.locking=off"
-                         if "/mnt/ntfs-" in str(self.disk) else ""),
+                      + drive_opts(self.disk),
             "-device", "nvme,drive=tgt,serial=GGTARGET",
-            # file.locking=off: the work disk usually lives on an
-            # NTFS (fuseblk) secondary mount where qcow2 fcntl
-            # locking fails; it is exclusively this driver's disk.
-            "-drive", f"file={self.work},format=qcow2,if=none,id=wrk,"
-                      "file.locking=off",
+            # file.locking=off on NTFS: the work disk may live on a
+            # fuseblk secondary mount where qcow2 fcntl locking
+            # fails; it is exclusively this driver's disk.
+            "-drive", f"file={self.work},format=qcow2,if=none,id=wrk"
+                      + (",file.locking=off,cache=writeback"
+                         if "/mnt/ntfs-" in str(self.work)
+                         else drive_opts(self.work)),
             "-device", "nvme,drive=wrk,serial=GGWORKDISK",
             "-device", "isa-applesmc,osk=ourhardworkbythesewordsguarded"
                        "pleasedontsteal(c)AppleComputerInc",
             "-device", "VGA", "-display", display,
-            "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd",
-            "-device", "usb-tablet",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-kbd,id=lsm-auto-kbd",
+            *(["-device", "usb-tablet"] if not locked else []),
             "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
             # Account payload as a read-only vvfat USB disk (the same
             # transport Tahoe fresh install uses): Recovery mounts it
@@ -267,31 +337,83 @@ class Driver:
             "-serial", f"file:{self.state}/serial.log",
         ]
 
+    # Persistent monitor/QMP connections: the old code opened a new
+    # connection (plus 0.3s+0.5s sleeps) for every single keystroke,
+    # which made typing the account command take ~158s.
+    def _mon_conn(self):
+        if getattr(self, "_mon", None) is None:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.settimeout(10)
+            sock.connect(str(self.mon_sock))
+            self._mon = sock
+            self._mon_buf = b""
+            self._mon_read_prompt()
+        return self._mon
+
+    def _mon_read_prompt(self):
+        while b"(qemu)" not in self._mon_buf:
+            chunk = self._mon.recv(65536)
+            if not chunk:
+                raise OSError("monitor closed")
+            self._mon_buf += chunk
+        _, _, self._mon_buf = self._mon_buf.partition(b"(qemu)")
+
     def mon(self, cmd):
-        try:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(5)
-                s.connect(str(self.mon_sock))
-                time.sleep(0.3)
-                try:
-                    s.recv(65536)
-                except OSError:
-                    pass
-                s.sendall((cmd + "\n").encode())
-                time.sleep(0.5)
-        except OSError as e:
-            log("monitor error", cmd, repr(e))
+        for attempt in (0, 1):
+            try:
+                sock = self._mon_conn()
+                sock.sendall((cmd + "\n").encode())
+                self._mon_read_prompt()
+                return
+            except OSError as e:
+                self._mon = None
+                if attempt:
+                    log("monitor error", cmd, repr(e))
+
+    def _qmp_conn(self):
+        if getattr(self, "_qmp", None) is None:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.settimeout(10)
+            sock.connect(str(self.qmp_sock))
+            self._qmp = sock
+            self._qmp_file = sock.makefile("rw")
+            self._qmp_file.readline()  # greeting
+            self._qmp_send({"execute": "qmp_capabilities"})
+        return self._qmp_file
+
+    def _qmp_send(self, obj):
+        f = self._qmp_file
+        f.write(json.dumps(obj) + "\n")
+        f.flush()
+        while True:
+            line = f.readline()
+            if not line:
+                raise OSError("qmp closed")
+            msg = json.loads(line)
+            if "return" in msg or "error" in msg:
+                return msg
+            # async event; keep reading for the response
 
     def qmp(self, obj):
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(5)
-            s.connect(str(self.qmp_sock))
-            f = s.makefile("rw")
-            f.readline()
-            f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n")
-            f.flush(); f.readline()
-            f.write(json.dumps(obj) + "\n")
-            f.flush(); f.readline()
+        for attempt in (0, 1):
+            try:
+                self._qmp_conn()
+                return self._qmp_send(obj)
+            except (OSError, ValueError) as e:
+                self._qmp = None
+                if attempt:
+                    log("qmp error", obj.get("execute"), repr(e))
+        return {}
+
+    def close_conns(self):
+        for attr in ("_mon", "_qmp"):
+            sock = getattr(self, attr, None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                setattr(self, attr, None)
 
     def shot(self, name):
         path = self.state / f"screen-{name}.ppm"
@@ -323,11 +445,27 @@ class Driver:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
+    def _key_events(self, keys, down):
+        return [{"type": "key", "data": {"down": down,
+                                         "key": {"type": "qcode",
+                                                 "data": k}}}
+                for k in keys]
+
+    def key_combo(self, keys, hold_ms=120):
+        self.qmp({"execute": "input-send-event", "arguments": {
+            "events": self._key_events(keys, True)}})
+        time.sleep(hold_ms / 1000)
+        self.qmp({"execute": "input-send-event", "arguments": {
+            "events": self._key_events(list(reversed(keys)), False)}})
+
     def key(self, k, hold=150):
-        self.mon(f"sendkey {k} {hold}")
+        # k is a monitor-style name ("ret", "shift-minus", ...).
+        self.key_combo(k.split("-") if k.startswith("shift-") else [k],
+                       hold)
 
     def click(self, x, y):
-        # Recovery VGA framebuffer is 1280x800 in the verified route.
+        # Only used when physical input is allowed (tablet attached);
+        # the locked route opens Terminal by keyboard instead.
         self.qmp({"execute": "input-send-event", "arguments": {"events": [
             {"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / 1280)}},
             {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / 800)}}]}})
@@ -338,9 +476,57 @@ class Driver:
             time.sleep(0.4)
 
     def type_text(self, text):
+        # One QMP round-trip per character (down+up in one event
+        # batch) with a short inter-key gap for USB HID polling:
+        # ~12ms/char instead of ~880ms/char with per-key connections.
         for ch in text:
-            self.key(key_name(ch), 50)
-            time.sleep(0.08)
+            name = key_name(ch)
+            keys = name.split("-") if name.startswith("shift-") else [name]
+            self.qmp({"execute": "input-send-event", "arguments": {
+                "events": self._key_events(keys, True)
+                + self._key_events(list(reversed(keys)), False)}})
+            time.sleep(0.012)
+
+    def screen_signature(self, path):
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return None
+        if len(data) < 1000:
+            return None
+        # Sampled hash: stable screen => same signature; a mostly
+        # black picker/boot screen reports lit=False.
+        import hashlib
+        sample = data[::97]
+        lit = sum(1 for b in sample if b > 60)
+        return hashlib.sha256(sample).hexdigest(), lit > len(sample) // 20
+
+    def wait_screen(self, name, min_wait, timeout, ocr_markers=(),
+                    allow_dark=False):
+        """Condition wait replacing fixed sleeps: return when the
+        screen is lit and stable across two polls (or an OCR marker
+        appears), at the latest after timeout (the old fixed wait).
+        Returns the OCR text of the final screen (may be '')."""
+        scale = float(os.environ.get("LSM_GG_TIME_SCALE", "1"))
+        deadline = time.time() + timeout * scale
+        earliest = time.time() + min_wait * scale
+        prev_sig = None
+        text = ""
+        while True:
+            self.wait(3)
+            shot = self.shot(name)
+            sig = self.screen_signature(shot)
+            now = time.time()
+            if sig and (sig[1] or allow_dark) and now >= earliest:
+                if ocr_markers:
+                    text = self.ocr(shot)
+                    if any(m.lower() in text.lower() for m in ocr_markers):
+                        return text
+                if prev_sig == sig[0]:
+                    return text
+                prev_sig = sig[0]
+            if now >= deadline:
+                return text
 
     def wait(self, seconds):
         end = time.time() + seconds
@@ -357,7 +543,7 @@ class Driver:
         account + display name + password, Setup Assistant skip,
         auto-login, SSH key, guest agent. Completion is the
         ACCOUNT_RC line appended to install.log (OCR-read)."""
-        progress(93, "offline-provisioning",
+        progress("offline-provisioning",
                  "Creating your macOS account (auto-login, guest agent)")
         if getattr(self.args, "account_only", False):
             # Resume: if a previous attempt already completed account
@@ -372,7 +558,7 @@ class Driver:
             text = self.ocr(shot)
             (self.state / "screen-acct-prev.txt").write_text(text)
             if classify_account(text) == "success":
-                progress(95, "offline-provisioning",
+                progress("offline-provisioning",
                          "Account already created in a previous attempt")
                 return 0
         self.type_text(
@@ -384,17 +570,17 @@ class Driver:
         deadline = time.time() + 1800
         i = 0
         while time.time() < deadline:
-            self.wait(30)
+            self.wait(6)
             self.type_text(
                 "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
                 "tail -3 /Volumes/GGWORK/account.log\n")
-            self.wait(4)
+            self.wait(2)
             shot = self.shot(f"acct{i:02d}")
             text = self.ocr(shot)
             (self.state / f"screen-acct{i:02d}.txt").write_text(text)
             verdict = classify_account(text)
             if verdict == "success":
-                progress(95, "offline-provisioning",
+                progress("offline-provisioning",
                          "Account created; auto-login and guest agent set")
                 return 0
             if verdict == "failure":
@@ -406,18 +592,55 @@ class Driver:
               file=sys.stderr)
         return 4
 
-    def run(self):
-        missing = self.check_inputs()
-        if missing:
-            for m in missing:
-                print(f"missing: {m}", file=sys.stderr)
-            return 3
-        if self.args.check:
-            print("Golden Gate boot driver inputs present.")
-            return 0
+    def boot_to_terminal(self):
+        """Drive Recovery to a Terminal with condition waits.
+
+        Old route slept a fixed 35+210+120s regardless of boot
+        speed. Each step now waits for a lit, stable screen (or an
+        OCR marker) with the old fixed wait as the deadline, so a
+        fast boot proceeds immediately and a slow one is unchanged.
+        Terminal opens by keyboard (Shift+Cmd+T, the route Tahoe
+        fresh install verifies) because the locked route attaches
+        no mouse/tablet device."""
+        scale = float(os.environ.get("LSM_GG_TIME_SCALE", "1"))
+        visible = 1 if getattr(self, "qemu_visible", True) else 0
+        locked = 0 if self.physical_input_allowed() else 1
+        progress("recovery", "Booting Tahoe Recovery from installer image",
+                 input_locked=locked, qemu_visible=visible)
+        # OpenCore picker: mostly black with a gray selection box.
+        # Wait for the dark screen to stabilize (old fixed wait was
+        # 35s; that stays the deadline), then Return as before.
+        self.wait_screen("a-picker", min_wait=8, timeout=35,
+                         allow_dark=True)
+        self.key("ret", 300)
+        # Language picker / Recovery UI.
+        self.wait_screen("b-lang", min_wait=20, timeout=210,
+                         ocr_markers=("English", "Utilities",
+                                      "macOS Recovery"))
+        self.key("ret", 200)
+        self.wait_screen("c-util", min_wait=10, timeout=120,
+                         ocr_markers=("Utilities", "macOS Recovery"))
+        progress("recovery", "Opening Recovery Terminal",
+                 input_locked=locked, qemu_visible=visible)
+        if self.physical_input_allowed():
+            self.click(245, 12)
+            time.sleep(3 * scale)
+            self.shot("d-menu")
+            self.click(270, 95)
+        else:
+            self.key("esc", 150)
+            time.sleep(1 * scale)
+            self.key_combo(["shift", "meta_l", "t"], 150)
+        self.wait_screen("e-term", min_wait=3, timeout=30)
+        self.type_text("diskutil list\n")
+        self.wait(3 * scale)
+        self.shot("f-diskutil")
+
+    def run_once(self, account_only):
         code, vars_ = self.prepare_firmware()
         for sock in (self.mon_sock, self.qmp_sock):
             sock.unlink(missing_ok=True)
+        self.close_conns()
         env = dict(os.environ)
         deps = self.root / "deps/usr/lib"
         if deps.is_dir():
@@ -429,66 +652,72 @@ class Driver:
             self.proc = subprocess.Popen(args, env=env, stdout=qlog, stderr=qlog)
         (self.state / "qemu.pid").write_text(str(self.proc.pid) + "\n")
         scale = float(os.environ.get("LSM_GG_TIME_SCALE", "1"))
+        visible = 1 if getattr(self, "qemu_visible", True) else 0
+        locked = 0 if self.physical_input_allowed() else 1
         try:
-            progress(12, "recovery", "Booting Tahoe Recovery from installer image")
-            self.wait(35 * scale)
-            self.shot("a-picker"); self.key("ret", 300)
-            self.wait(210 * scale)
-            self.shot("b-lang"); self.key("ret", 200)
-            self.wait(120 * scale)
-            progress(18, "recovery", "Opening Recovery Terminal")
-            self.shot("c-util"); self.click(245, 12)
-            time.sleep(3 * scale); self.shot("d-menu"); self.click(270, 95)
-            self.wait(10 * scale)
-            self.shot("e-term")
-            self.type_text("diskutil list\n")
-            self.wait(6 * scale)
-            self.shot("f-diskutil")
-            if getattr(self.args, "account_only", False):
+            self.boot_to_terminal()
+            if account_only:
                 # Resume after assembly succeeded but account setup
                 # failed: the target disk is already assembled, so go
                 # straight to offline account creation in Recovery.
                 return self.run_account_setup()
-            progress(22, "assembly", "Running gg-run.sh in Recovery")
+            progress("assembly", "Running gg-run.sh in Recovery",
+                     input_locked=locked, qemu_visible=visible)
+            self.type_text(
+                "cat /Volumes/GGKIT/lsm-kit-protocol 2>/dev/null; "
+                "echo LSM_KIT_PROTOCOL_END\n")
+            self.wait(2 * scale)
+            kit_text = self.ocr(self.shot("g-kit"))
+            (self.state / "screen-g-kit.txt").write_text(kit_text)
+            log("kit protocol screen:", kit_text.replace("\n", " | ")[:200])
             self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
-            self.wait(30 * scale)
+            self.wait(15 * scale)
             self.shot("g-run")
             deadline = time.time() + self.args.timeout
             started = time.time()
             i = 0
             while time.time() < deadline:
-                self.wait(min(120 * scale, max(1, deadline - time.time())))
-                shot = self.shot(f"i{i:02d}")
-                # No clear(1) in Tahoe Recovery; the grep output
-                # itself is the success signal OCR looks for.
+                # 25s poll (was 120s): completion is noticed ~50s
+                # sooner on average; OCR cost is seconds.
+                self.wait(min(25 * scale, max(1, deadline - time.time())))
                 self.type_text(
                     "grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
                     "/Volumes/GGWORK/install.log; "
                     "tail -5 /Volumes/GGWORK/install.log\n")
-                self.wait(4 * scale)
+                self.wait(2 * scale)
                 shot = self.shot(f"j{i:02d}")
                 text = self.ocr(shot)
                 (self.state / f"screen-j{i:02d}.txt").write_text(text)
                 verdict = classify_screen(text)
                 elapsed = time.time() - started
-                pct = min(90, 25 + int(elapsed / max(1, self.args.timeout) * 65))
-                progress(pct, "assembly",
-                         f"Assembling Golden Gate ({int(elapsed // 60)} min)")
+                progress("assembly",
+                         f"Assembling Golden Gate ({int(elapsed // 60)} min)",
+                         bytes_done=allocated_bytes(self.work)
+                         + allocated_bytes(self.disk),
+                         input_locked=locked, qemu_visible=visible)
                 if verdict == "success":
-                    progress(92, "assembly", "Assembly reported RESULT rc=0")
+                    progress("assembly", "Assembly reported RESULT rc=0",
+                             bytes_done=allocated_bytes(self.work)
+                             + allocated_bytes(self.disk),
+                             input_locked=locked, qemu_visible=visible)
                     if self.account_payload is None:
                         return 0
-                    # Newer kits run account setup inside
-                    # recovery-install.sh and log ACCOUNT_RC there.
+                    # Kit protocol >=2 runs account setup inside
+                    # recovery-install.sh, before Data unmount, and
+                    # logs ACCOUNT_RC there.
                     if classify_account(text) == "success":
-                        progress(95, "offline-provisioning",
-                                 "Account created during assembly")
+                        progress("offline-provisioning",
+                                 "Account created during assembly",
+                                 input_locked=locked, qemu_visible=visible)
                         return 0
                     if classify_account(text) == "failure":
-                        print("account setup reported ACCOUNT_RC!=0; "
-                              f"see {self.state}", file=sys.stderr)
-                        return 4
-                    return self.run_account_setup()
+                        # Signal run() to reboot into Recovery and
+                        # resume account-only automatically.
+                        print("account setup reported ACCOUNT_RC!=0 "
+                              "during assembly", file=sys.stderr)
+                        return 5
+                    rc = self.run_account_setup()
+                    return 5 if rc == 4 else rc
                 if verdict == "failure":
                     print("assembly reported RESULT rc!=0; see "
                           f"{self.state}", file=sys.stderr)
@@ -504,7 +733,39 @@ class Driver:
                     self.proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+            self.close_conns()
+            # Unlock + hide: the job is over either way; lsmd also
+            # releases its KWin guard and restores display_mode.
+            print("LSM_PROGRESS2 input_locked=0 qemu_visible=0 "
+                  "activity=Golden Gate QEMU stopped", flush=True)
 
+    def run(self):
+        missing = self.check_inputs()
+        if missing:
+            for m in missing:
+                print(f"missing: {m}", file=sys.stderr)
+            return 3
+        if self.args.check:
+            print("Golden Gate boot driver inputs present.")
+            return 0
+        account_only = bool(getattr(self.args, "account_only", False))
+        rc = self.run_once(account_only)
+        if rc == 5 and not account_only and self.account_payload is not None \
+                and os.environ.get("LSM_GG_ACCOUNT_RESUME", "1") != "0":
+            # Account creation failed in the assembly Recovery
+            # session (old kit: Data was unmounted first and could
+            # not be rediscovered, ACCOUNT_RC:2). A fresh Recovery
+            # boot rediscovers Data (the route that succeeded for
+            # AcctTest), so resume account-only automatically
+            # instead of failing the whole install.
+            progress("offline-provisioning",
+                     "Account setup failed in the assembly session; "
+                     "restarting Recovery to resume account creation")
+            log("account resume: rebooting Recovery for account-only retry")
+            rc = self.run_once(True)
+            if rc == 5:
+                rc = 4
+        return 4 if rc == 5 else rc
 
 ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 

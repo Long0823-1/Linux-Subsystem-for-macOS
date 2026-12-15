@@ -7,65 +7,106 @@
 set -eu
 P=${1:?payload dir}
 log() { echo "lsm-setup: $*"; }
+# Diagnostics that must survive the Recovery session: GGWORK when it
+# is mounted (Golden Gate), else /tmp. Never the payload (read-only,
+# and it holds the password).
+DIAG_LOG=""
+for d in /Volumes/GGWORK "${LSM_OFFLINE_VOLUMES_DIR:-/Volumes}/GGWORK"; do
+    if [ -d "$d" ] && [ -w "$d" ]; then DIAG_LOG="$d/account-error.log"; break; fi
+done
+[ -n "$DIAG_LOG" ] || DIAG_LOG=/tmp/lsm-offline-error.log
+diag() { log "$*"; echo "lsm-setup: $*" >> "$DIAG_LOG" 2>/dev/null || true; }
 
 # The Data volume: the APFS volume with the Data role on the internal disk.
-# LSM_OFFLINE_DATA_VOLUME is a test-only override (mocked fixture volume).
+# LSM_OFFLINE_DATA_VOLUME is a test-only override (mocked fixture volume);
+# LSM_OFFLINE_VOLUMES_DIR likewise overrides the /Volumes scan root.
 D=${LSM_OFFLINE_DATA_VOLUME:-}
+VOLUMES=${LSM_OFFLINE_VOLUMES_DIR:-/Volumes}
 if [ -z "$D" ]; then
 # Score Data-role candidates instead of taking the last one seen:
 # Golden Gate assembly leaves GGKIT/GGWORK/LSMPAYLOAD mounted beside
 # the target, and the installer Recovery may expose its own volumes.
 # The target Data volume has a sibling System volume (same APFS
 # volume group, "<name> - Data" next to "<name>") and a dslocal node.
+# Already-mounted volumes are adopted as-is; one nested level is
+# scanned too (a volume mounted under another volume's folder, or a
+# nobrowse mount point created by an earlier attempt).
+score_candidate() {
+    v=$1
+    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK|\
+*"macOS Base System"|*"Base System") return 0 ;; esac
+    [ -d "$v/private/var" ] || return 0
+    score=0
+    if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
+    [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
+    # Golden Gate assembly installs the wphelper LaunchAgent on the
+    # target Data volume before this script runs: a unique marker
+    # that no installer/Recovery Data volume carries.
+    [ -f "$v/Library/LaunchAgents/local.wphelper.plist" ] && score=$((score+8))
+    case "$v" in *" - Data")
+        [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
+    esac
+    diag "data candidate: $v score=$score"
+    if [ "$score" -gt "$best" ]; then best=$score; D=$v; fi
+}
 scan_data_volume() {
     D=""; best=-1
-    for v in /Volumes/*; do
-        # Never the Recovery/installer system itself: after Golden Gate
-        # assembly the target Data volume is unmounted while Recovery's
-        # "macOS Base System" (with its own private/var) stays mounted,
-        # and picking it makes dscl fail against the sealed volume.
-        case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD|*/GGKIT|*/GGWORK|\
-*"macOS Base System"|*"Base System") continue ;; esac
-        [ -d "$v/private/var" ] || continue
-        score=0
-        if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then score=$((score+2)); fi
-        [ -d "$v/private/var/db/dslocal/nodes/Default" ] && score=$((score+2))
-        # Golden Gate assembly installs the wphelper LaunchAgent on the
-        # target Data volume before this script runs: a unique marker
-        # that no installer/Recovery Data volume carries.
-        [ -f "$v/Library/LaunchAgents/local.wphelper.plist" ] && score=$((score+8))
-        case "$v" in *" - Data")
-            [ -f "${v% - Data}/System/Library/CoreServices/SystemVersion.plist" ] && score=$((score+4)) ;;
-        esac
-        if [ "$score" -gt "$best" ]; then best=$score; D=$v; fi
+    for v in "$VOLUMES"/*; do
+        [ -d "$v" ] || continue
+        score_candidate "$v"
+        for nested in "$v"/*; do
+            [ -d "$nested/private/var" ] || continue
+            score_candidate "$nested"
+        done
     done
     # Accept only a convincing Data volume (Data role + dslocal, or a
     # sibling System volume). Anything weaker is probably Recovery.
     [ "$best" -ge 4 ] || D=""
 }
 scan_data_volume
-if [ -z "$D" ]; then
+attempt=0
+while [ -z "$D" ] && [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt+1))
     # The target Data volume is likely unmounted (assembly fixup
-    # unmounts it). Mount every APFS Data/System volume and rescan.
-    # diskutil mount alone does not mount these volumes in Recovery
-    # (verified 2026-12-12: ACCOUNT_RC:2, volumes stayed Not Mounted);
-    # the nobrowse APFS mount recovery-install.sh itself uses works.
-    for dev in $(diskutil apfs list | awk '/APFS Volume Disk \(Role\):/ && /\((Data|System)\)/ {print $5}'); do
-        diskutil mount "$dev" >/dev/null 2>&1 || true
+    # unmounts it). Mount every APFS Data/System volume and rescan,
+    # with retries: APFS containers can still be settling right
+    # after assembly. diskutil mount alone does not mount these
+    # volumes in Recovery (verified 2026-12-12: ACCOUNT_RC:2,
+    # volumes stayed Not Mounted); the nobrowse APFS mount
+    # recovery-install.sh itself uses works.
+    diag "no mounted Data volume; mount attempt $attempt/3"
+    for dev in $(diskutil apfs list 2>/dev/null | awk '/APFS Volume Disk \(Role\):/ && /\((Data|System)\)/ {print $5}'); do
+        if diskutil mount "$dev" >>"$DIAG_LOG" 2>&1; then
+            diag "diskutil mount $dev: ok"
+        else
+            diag "diskutil mount $dev: failed (rc=$?)"
+        fi
         mp=$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point/ {print $2}')
         case "$mp" in ""|"Not Mounted")
-            mkdir -p "/Volumes/lsm-$dev" 2>/dev/null || true
-            mount -o nobrowse -t apfs "/dev/$dev" "/Volumes/lsm-$dev" >/dev/null 2>&1 || true
+            mkdir -p "$VOLUMES/lsm-$dev" 2>/dev/null || true
+            if mount -o nobrowse -t apfs "/dev/$dev" "$VOLUMES/lsm-$dev" >>"$DIAG_LOG" 2>&1; then
+                diag "nobrowse mount /dev/$dev -> $VOLUMES/lsm-$dev: ok"
+            else
+                diag "nobrowse mount /dev/$dev: failed (rc=$?)"
+                # Last resort: explicit mount point via diskutil.
+                diskutil mount -mountPoint "$VOLUMES/lsm-$dev" "$dev" >>"$DIAG_LOG" 2>&1 \
+                    && diag "diskutil mount -mountPoint $dev: ok" \
+                    || diag "diskutil mount -mountPoint $dev: failed (rc=$?)"
+            fi
             ;;
+        *) diag "$dev already mounted at $mp" ;;
         esac
     done
     scan_data_volume
-fi
+    [ -n "$D" ] || sleep 2
+done
 fi
 [ -n "$D" ] && [ -d "$D/private/var" ] || {
-    log "no Data volume; mounted volumes and APFS layout follow"
-    ls -1 /Volumes 2>/dev/null || true
+    diag "no Data volume after mount retries; mounted volumes and APFS layout follow"
+    ls -1 "$VOLUMES" 2>/dev/null || true
+    ls -1 "$VOLUMES" 2>/dev/null >> "$DIAG_LOG" || true
     diskutil apfs list 2>/dev/null | grep -E 'APFS Container|APFS Volume Disk|Name:|Mount Point:' || true
+    diskutil apfs list >> "$DIAG_LOG" 2>&1 || true
     exit 2
 }
 log "data volume: $D"

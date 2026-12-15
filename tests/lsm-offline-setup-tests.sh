@@ -342,6 +342,33 @@ unset MOCK_PLISTBUDDY_FAIL MOCK_MCX_ALL_FAIL
 echo "$out" | grep -q 'btm_mcx=notificationsettings=failed,servicemanagement=failed,plist_computer=failed,plist_user=failed' \
   || fail "btm_mcx not logged failed on both routes: $out"
 
+# Nested already-mounted Data volume is adopted (no mount needed),
+# and candidate diagnostics land in GGWORK/account-error.log.
+VOL="$TMP/volumes"; NESTED="$VOL/Outer/Inner - Data"
+mkdir -p "$NESTED/private/var/db/dslocal/nodes/Default" \
+  "$NESTED/private/etc" "$NESTED/Library/LaunchAgents" \
+  "$NESTED/Library/Preferences" "$NESTED/Users" "$VOL/GGWORK" \
+  "$VOL/Outer/System/Library/CoreServices"
+: > "$NESTED/Library/LaunchAgents/local.wphelper.plist"
+: > "$VOL/Outer/System/Library/CoreServices/SystemVersion.plist"
+out=$(PATH="$BIN:$PATH" LSM_OFFLINE_VOLUMES_DIR="$VOL" \
+  sh "$SCRIPT" "$PAYLOAD") || fail "nested Data volume not adopted: $out"
+echo "$out" | grep -q "data volume: $NESTED" \
+  || fail "nested Data volume not selected: $out"
+grep -q 'data candidate:' "$VOL/GGWORK/account-error.log" \
+  || fail "candidate diagnostics not recorded"
+# No Data volume at all: mount retries are attempted and recorded,
+# then exit 2 (never a silent wrong-volume pick).
+EMPTY="$TMP/empty-volumes"; mkdir -p "$EMPTY/GGWORK"
+if PATH="$BIN:$PATH" LSM_OFFLINE_VOLUMES_DIR="$EMPTY" \
+   sh "$SCRIPT" "$PAYLOAD" >"$TMP/nodata.log" 2>&1; then
+  fail "missing Data volume accepted"
+fi
+grep -q 'mount attempt 3/3' "$EMPTY/GGWORK/account-error.log" \
+  || fail "mount retries not recorded"
+grep -q 'no Data volume after mount retries' "$TMP/nodata.log" \
+  || fail "no-Data error not reported"
+
 # Invalid username is rejected.
 printf 'username=Root\n' >"$PAYLOAD/settings"
 if run_setup 2>/dev/null; then fail "invalid username accepted"; fi

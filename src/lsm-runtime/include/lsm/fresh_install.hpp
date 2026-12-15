@@ -1,5 +1,6 @@
 #pragma once
 #include "lsm/app_registry.hpp"
+#include <cstdint>
 #include <string>
 
 namespace lsm::runtime {
@@ -32,6 +33,16 @@ struct FreshInstallState {
     std::string phase;   // prepared|installing|offline|first-boot|ready|failed|needs-password
     FreshInstallSettings settings;  // password always empty when loaded
     std::string last_error;
+    // Last install-job progress, persisted so a failed job keeps its
+    // stage/error/resume guidance across an lsmd restart (phase must
+    // never be left at "installing" after a failure). Epoch seconds.
+    std::string os_kind;           // "tahoe" | "goldengate" | ""
+    int stage_index = 0;           // 1..10 normalized, 0 = unknown
+    std::string stage_name;
+    std::string current_activity;
+    std::string resume_hint;
+    int64_t started_at = 0;
+    int64_t stage_started_at = 0;
     // Screen Recording provisioning outcome: "granted" (auto-grant
     // verified), "needs_user" (Manager manual-toggle fallback), or empty.
     std::string screen_recording;

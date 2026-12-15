@@ -37,7 +37,8 @@ if(NOT WIN32)
         add_test(NAME lsm_goldengate_install_tests COMMAND "${LSM_TEST_BASH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/lsm-goldengate-install-tests.sh"
             "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-install.sh"
-            "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-boot-install.py")
+            "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-boot-install.py"
+            "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-kit-check.py")
     endif()
     find_program(LSM_TEST_NODE NAMES node nodejs)
     if(LSM_TEST_NODE)
