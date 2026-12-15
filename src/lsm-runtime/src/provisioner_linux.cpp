@@ -980,15 +980,18 @@ void Provisioner::run(){
      if(!vm_running()&&start_visible_vm()!=0){finish_fail("The macOS installer didn't start.","needs-password");return;}
      // Wait for Recovery UI, then Terminal.
      bool terminal=false;
-     for(int t=0;t<600&&!terminal;t+=5){
+     for(int t=0;t<600&&!terminal;t+=2){
        std::vector<uint8_t> px;int w=0,h=0;
        if(screen_dump(px,w,h)){
          if(recognize_setup_assistant(px.data(),w,h).step!=SetupAssistantStep::Unknown){setup_screen=true;break;}
          size_t lit=0,n=0;
          for(size_t i=0;i+2<px.size();i+=3*97){++n;if(px[i]+px[i+1]+px[i+2]>60)++lit;}
-         if(n&&lit*20>n){sleep_s(15);terminal=open_recovery_terminal();break;}
+         // Dark Recovery UI is only a few % lit; require >0.5%
+         // (was 5%, which could wait out the full 600s) and poll
+         // every 2s, then give the UI 6s to settle before Terminal.
+         if(n&&lit*200>n){sleep_s(6);terminal=open_recovery_terminal();break;}
        }
-       sleep_s(5);
+       sleep_s(2);
      }
      if(!setup_screen&&!terminal){finish_fail("LSM couldn't take control of the macOS installer.","needs-password");return;}
      if(terminal){

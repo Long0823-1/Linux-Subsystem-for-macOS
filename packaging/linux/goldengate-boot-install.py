@@ -451,7 +451,7 @@ class Driver:
                                                  "data": k}}}
                 for k in keys]
 
-    def key_combo(self, keys, hold_ms=120):
+    def key_combo(self, keys, hold_ms=80):
         self.qmp({"execute": "input-send-event", "arguments": {
             "events": self._key_events(keys, True)}})
         time.sleep(hold_ms / 1000)
@@ -478,14 +478,14 @@ class Driver:
     def type_text(self, text):
         # One QMP round-trip per character (down+up in one event
         # batch) with a short inter-key gap for USB HID polling:
-        # ~12ms/char instead of ~880ms/char with per-key connections.
+        # ~6ms/char instead of ~880ms/char with per-key connections.
         for ch in text:
             name = key_name(ch)
             keys = name.split("-") if name.startswith("shift-") else [name]
             self.qmp({"execute": "input-send-event", "arguments": {
                 "events": self._key_events(keys, True)
                 + self._key_events(list(reversed(keys)), False)}})
-            time.sleep(0.012)
+            time.sleep(0.006)
 
     def screen_signature(self, path):
         try:
@@ -499,7 +499,10 @@ class Driver:
         import hashlib
         sample = data[::97]
         lit = sum(1 for b in sample if b > 60)
-        return hashlib.sha256(sample).hexdigest(), lit > len(sample) // 20
+        # Dark Recovery UI is ~1.8% lit; 5% never fired and every
+        # wait ran to its deadline (measured 2026-12-15: language
+        # 212s + utilities 122s). 0.5% still excludes a black screen.
+        return hashlib.sha256(sample).hexdigest(), lit > len(sample) // 200
 
     def wait_screen(self, name, min_wait, timeout, ocr_markers=(),
                     allow_dark=False):
@@ -513,7 +516,7 @@ class Driver:
         prev_sig = None
         text = ""
         while True:
-            self.wait(3)
+            self.wait(1)
             shot = self.shot(name)
             sig = self.screen_signature(shot)
             now = time.time()
@@ -553,7 +556,7 @@ class Driver:
             # account password offline and would desync kcpassword.
             self.type_text(
                 "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1\n")
-            self.wait(4)
+            self.wait(2)
             shot = self.shot("acct-prev")
             text = self.ocr(shot)
             (self.state / "screen-acct-prev.txt").write_text(text)
@@ -570,11 +573,11 @@ class Driver:
         deadline = time.time() + 1800
         i = 0
         while time.time() < deadline:
-            self.wait(6)
+            self.wait(3)
             self.type_text(
                 "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
                 "tail -3 /Volumes/GGWORK/account.log\n")
-            self.wait(2)
+            self.wait(1)
             shot = self.shot(f"acct{i:02d}")
             text = self.ocr(shot)
             (self.state / f"screen-acct{i:02d}.txt").write_text(text)
@@ -610,15 +613,15 @@ class Driver:
         # OpenCore picker: mostly black with a gray selection box.
         # Wait for the dark screen to stabilize (old fixed wait was
         # 35s; that stays the deadline), then Return as before.
-        self.wait_screen("a-picker", min_wait=8, timeout=35,
+        self.wait_screen("a-picker", min_wait=4, timeout=35,
                          allow_dark=True)
         self.key("ret", 300)
         # Language picker / Recovery UI.
-        self.wait_screen("b-lang", min_wait=20, timeout=210,
+        self.wait_screen("b-lang", min_wait=8, timeout=210,
                          ocr_markers=("English", "Utilities",
                                       "macOS Recovery"))
         self.key("ret", 200)
-        self.wait_screen("c-util", min_wait=10, timeout=120,
+        self.wait_screen("c-util", min_wait=5, timeout=120,
                          ocr_markers=("Utilities", "macOS Recovery"))
         progress("recovery", "Opening Recovery Terminal",
                  input_locked=locked, qemu_visible=visible)
@@ -629,11 +632,11 @@ class Driver:
             self.click(270, 95)
         else:
             self.key("esc", 150)
-            time.sleep(1 * scale)
+            time.sleep(0.5 * scale)
             self.key_combo(["shift", "meta_l", "t"], 150)
-        self.wait_screen("e-term", min_wait=3, timeout=30)
+        self.wait_screen("e-term", min_wait=2, timeout=30)
         self.type_text("diskutil list\n")
-        self.wait(3 * scale)
+        self.wait(1.5 * scale)
         self.shot("f-diskutil")
 
     def run_once(self, account_only):
@@ -666,25 +669,25 @@ class Driver:
             self.type_text(
                 "cat /Volumes/GGKIT/lsm-kit-protocol 2>/dev/null; "
                 "echo LSM_KIT_PROTOCOL_END\n")
-            self.wait(2 * scale)
+            self.wait(1 * scale)
             kit_text = self.ocr(self.shot("g-kit"))
             (self.state / "screen-g-kit.txt").write_text(kit_text)
             log("kit protocol screen:", kit_text.replace("\n", " | ")[:200])
             self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
-            self.wait(15 * scale)
+            self.wait(5 * scale)
             self.shot("g-run")
             deadline = time.time() + self.args.timeout
             started = time.time()
             i = 0
             while time.time() < deadline:
-                # 25s poll (was 120s): completion is noticed ~50s
-                # sooner on average; OCR cost is seconds.
-                self.wait(min(25 * scale, max(1, deadline - time.time())))
+                # 10s poll (was 120s, then 25s): OCR is <1s, so
+                # completion is noticed ~5s after it happens.
+                self.wait(min(10 * scale, max(1, deadline - time.time())))
                 self.type_text(
                     "grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
                     "/Volumes/GGWORK/install.log; "
                     "tail -5 /Volumes/GGWORK/install.log\n")
-                self.wait(2 * scale)
+                self.wait(1 * scale)
                 shot = self.shot(f"j{i:02d}")
                 text = self.ocr(shot)
                 (self.state / f"screen-j{i:02d}.txt").write_text(text)
