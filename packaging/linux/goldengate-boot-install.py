@@ -636,8 +636,12 @@ class Driver:
                          ocr_markers=("English", "Utilities",
                                       "macOS Recovery"))
         self.key("ret", 200)
+        # OCR reads the menu as "Utiities"; the window body text
+        # is the reliable marker (measured 2026-12-15).
         self.wait_screen("c-util", min_wait=5, timeout=120,
-                         ocr_markers=("Utilities", "macOS Recovery"))
+                         ocr_markers=("Restore from Time Machine",
+                                      "Reinstall macOS", "Disk Utility",
+                                      "Utilities", "macOS Recovery"))
         progress("recovery", "Opening Recovery Terminal",
                  input_locked=locked, qemu_visible=visible)
         if self.physical_input_allowed():
