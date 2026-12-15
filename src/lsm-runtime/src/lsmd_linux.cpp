@@ -2128,6 +2128,11 @@ struct Daemon{
  // self-installer command as a background job with the same progress
  // shape. Existing VMs are never modified.
  bool start_vm_install(const std::string& body,std::string& error,std::string& vm_name_out){
+   // Installs show the QEMU window (physical input locked); the
+   // installer child inherits lsmd's environment, so recover the
+   // graphical session first or the boot driver falls back to
+   // -display none when lsmd was started detached.
+   recover_graphical_env();
    build_cfg();
    std::string os_text=json_string(body,"os");
    lsm::runtime::VmOsKind kind;
