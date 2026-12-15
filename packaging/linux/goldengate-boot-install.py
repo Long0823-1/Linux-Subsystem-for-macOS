@@ -476,16 +476,23 @@ class Driver:
             time.sleep(0.4)
 
     def type_text(self, text):
-        # One QMP round-trip per character (down+up in one event
-        # batch) with a short inter-key gap for USB HID polling:
-        # ~6ms/char instead of ~880ms/char with per-key connections.
+        # Down and up MUST be separate QMP calls with a real hold:
+        # down+up in one event batch garbles in the guest (measured
+        # 2026-12-15: "cat ... 2>/dev/null" typed as
+        # "cat ... 22OOPPPRRR>>>...", gg-run.sh never executed).
+        # The USB HID device needs the key held across a poll and
+        # released before the next, or it autorepeats/drops.
+        # ~50ms/char, still far under the old ~880ms/char
+        # per-key-connection route.
         for ch in text:
             name = key_name(ch)
             keys = name.split("-") if name.startswith("shift-") else [name]
             self.qmp({"execute": "input-send-event", "arguments": {
-                "events": self._key_events(keys, True)
-                + self._key_events(list(reversed(keys)), False)}})
-            time.sleep(0.006)
+                "events": self._key_events(keys, True)}})
+            time.sleep(0.03)
+            self.qmp({"execute": "input-send-event", "arguments": {
+                "events": self._key_events(list(reversed(keys)), False)}})
+            time.sleep(0.02)
 
     def screen_signature(self, path):
         try:
@@ -565,6 +572,10 @@ class Driver:
                          "Account already created in a previous attempt")
                 return 0
         self.type_text(
+            "a(){ grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
+            "tail -3 /Volumes/GGWORK/account.log; }\n")
+        self.wait(1)
+        self.type_text(
             "ls /Volumes/LSMPAYLOAD; "
             "sh /Volumes/LSMPAYLOAD/lsm-offline-setup.sh "
             "/Volumes/LSMPAYLOAD > /Volumes/GGWORK/account.log 2>&1; "
@@ -574,9 +585,7 @@ class Driver:
         i = 0
         while time.time() < deadline:
             self.wait(3)
-            self.type_text(
-                "grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
-                "tail -3 /Volumes/GGWORK/account.log\n")
+            self.type_text("a\n")
             self.wait(1)
             shot = self.shot(f"acct{i:02d}")
             text = self.ocr(shot)
@@ -673,9 +682,23 @@ class Driver:
             kit_text = self.ocr(self.shot("g-kit"))
             (self.state / "screen-g-kit.txt").write_text(kit_text)
             log("kit protocol screen:", kit_text.replace("\n", " | ")[:200])
-            self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
-            self.wait(5 * scale)
-            self.shot("g-run")
+            # Poll helper defined once so each assembly poll types
+            # just "p" instead of a ~90-char grep (typing is the
+            # fragile part; keep it minimal).
+            self.type_text(
+                "p(){ grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
+                "/Volumes/GGWORK/install.log; "
+                "tail -5 /Volumes/GGWORK/install.log; }\n")
+            self.wait(1 * scale)
+            for attempt in (0, 1):
+                self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
+                self.wait(5 * scale)
+                run_text = self.ocr(self.shot("g-run"))
+                if "install started" in run_text or attempt:
+                    break
+                log("gg-run.sh did not start; retrying once")
+                self.key_combo(["ctrl", "c"], 100)
+                self.wait(1 * scale)
             deadline = time.time() + self.args.timeout
             started = time.time()
             i = 0
@@ -683,10 +706,7 @@ class Driver:
                 # 10s poll (was 120s, then 25s): OCR is <1s, so
                 # completion is noticed ~5s after it happens.
                 self.wait(min(10 * scale, max(1, deadline - time.time())))
-                self.type_text(
-                    "grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
-                    "/Volumes/GGWORK/install.log; "
-                    "tail -5 /Volumes/GGWORK/install.log\n")
+                self.type_text("p\n")
                 self.wait(1 * scale)
                 shot = self.shot(f"j{i:02d}")
                 text = self.ocr(shot)
