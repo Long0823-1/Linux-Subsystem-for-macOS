@@ -2304,8 +2304,21 @@ struct Daemon{
      // The offline payload (password) never outlives assembly.
      lsm::runtime::erase_fresh_install_payload(root);
      append_install_log(name,"=== installer exited rc="+std::to_string(rc)+" ===");
-     auto finish_job=[this,name,fresh](bool ok,const std::string& title,
-                                       const std::string& detail){
+     auto finish_job=[this,name,fresh](bool ok,std::string title,
+                                       std::string detail){
+       if(!ok){
+         // A verified-ready install stays ready: a late failure
+         // (e.g. stopping the VM after verification) must not
+         // overwrite phase="ready" with a failed install.
+         lsm::runtime::FreshInstallState cur;
+         if(lsm::runtime::load_fresh_install_state(root,name,cur)&&
+            cur.phase=="ready"){
+           ok=true;
+           title="macOS Golden Gate is ready";
+           detail="VM '"+name+"' installed and verified ready. "
+                  "Warning: "+detail;
+         }
+       }
        std::string stage;int stage_index=0;int64_t started=0,stage_started=0;
        {
          std::lock_guard<std::mutex> lk(import_job.mu);

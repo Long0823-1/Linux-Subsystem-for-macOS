@@ -1372,16 +1372,31 @@ bool Provisioner::finish_goldengate_first_boot(
  }
  has_fresh_settings_=false;
  report(100,"done","Golden Gate desktop, auto-login and guest agent verified");
- // Clean shutdown so the added VM is left stopped like a finished
- // install; failure to stop is reported, never force-killed silently.
- std::string shutdown_out;
- ssh_run(root_,fresh_settings_.username,ssh_port_,
-         "sudo -n shutdown -h now",shutdown_out);
- for(int t=0;t<180&&vm_running();++t)sleep_s(1);
- if(vm_running()){
-   error="Golden Gate was verified ready but did not shut down cleanly; "
-         "it was left running.";
-   return false;
+ // Stop the added VM so it is left stopped like a finished install.
+ // Use the ACPI power-button path (reims stop), not guest
+ // `shutdown -h now`: on Golden Gate the SSH shutdown reproducibly
+ // hangs with every vCPU spinning and SSH dead (2026-12-15, twice),
+ // while ACPI powerdown stops in ~13 s. The install is already
+ // verified ready above, so a stop failure must never turn the
+ // result into a failed install or overwrite the ready state;
+ // fall back to a forced stop and only warn if even that fails.
+ {
+   std::string sync_out;
+   ssh_run(root_,fresh_settings_.username,ssh_port_,"sync",sync_out);
+   std::string stop_out;
+   reims("stop "+vm_,&stop_out);
+   for(int t=0;t<120&&vm_running();++t)sleep_s(1);
+   if(vm_running()){
+     log("goldengate ACPI stop timed out; forcing stop");
+     reims("stop "+vm_+" --force",&stop_out);
+     for(int t=0;t<30&&vm_running();++t)sleep_s(1);
+   }
+   if(vm_running()){
+     log("goldengate VM still running after forced stop; "
+         "install remains ready");
+     report(100,"done","Golden Gate is ready; the VM could not be "
+            "stopped and was left running");
+   }
  }
  set(ProvState::Ready,100,"macOS Golden Gate is ready");
  return true;
