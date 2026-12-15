@@ -529,10 +529,16 @@ class Driver:
             now = time.time()
             if sig and (sig[1] or allow_dark) and now >= earliest:
                 if ocr_markers:
+                    # Markers are the condition: a stable dark boot
+                    # screen (Apple logo) must NOT count as the
+                    # language/utilities UI. Returning on stability
+                    # alone sent Return/Shift+Cmd+T into the language
+                    # list, whose type-ahead selected Portugues
+                    # (measured 2026-12-15).
                     text = self.ocr(shot)
                     if any(m.lower() in text.lower() for m in ocr_markers):
                         return text
-                if prev_sig == sig[0]:
+                elif prev_sig == sig[0]:
                     return text
                 prev_sig = sig[0]
             if now >= deadline:
@@ -626,7 +632,7 @@ class Driver:
                          allow_dark=True)
         self.key("ret", 300)
         # Language picker / Recovery UI.
-        self.wait_screen("b-lang", min_wait=8, timeout=210,
+        self.wait_screen("b-lang", min_wait=15, timeout=210,
                          ocr_markers=("English", "Utilities",
                                       "macOS Recovery"))
         self.key("ret", 200)
@@ -643,7 +649,8 @@ class Driver:
             self.key("esc", 150)
             time.sleep(0.5 * scale)
             self.key_combo(["shift", "meta_l", "t"], 150)
-        self.wait_screen("e-term", min_wait=2, timeout=30)
+        self.wait_screen("e-term", min_wait=2, timeout=30,
+                         ocr_markers=("Terminal", "bash-3.2"))
         self.type_text("diskutil list\n")
         self.wait(1.5 * scale)
         self.shot("f-diskutil")
