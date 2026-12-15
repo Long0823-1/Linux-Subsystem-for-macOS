@@ -470,6 +470,8 @@ body.dropping .drop-card .arrow { animation: nudge 1.2s var(--ease) infinite; }
 .phases li.done { color: var(--ink-2); }
 .phases li.done .pi { background: linear-gradient(135deg, var(--brand-1), var(--brand-2)); border-color: transparent; }
 .phases li.done .pi svg { opacity: 1; animation: draw .45s var(--ease-out) forwards; }
+.phases li.failed { color: var(--bad); font-weight: 600; }
+.phases li.failed .pi { border-color: var(--bad); }
 .progress-wrap { margin-top: 26px; }
 .progress-bar { display: flex; gap: 4px; }
 .progress-bar .seg { flex: 1; height: 8px; border-radius: 4px; background: var(--hover); }
@@ -587,9 +589,16 @@ body.dropping .drop-card .arrow { animation: nudge 1.2s var(--ease) infinite; }
 /* The card clips its rounded corners; let an open locale listbox
    overflow it instead of being cut off at the card edge. */
 .group-card:has(.combo-list:not([hidden])) { overflow: visible; }
-.vm-add-bar { height: 8px; border-radius: 4px; background: var(--hover); margin-top: 8px; overflow: hidden; max-width: 42ch; }
-.vm-add-bar-fill { height: 100%; width: 0; border-radius: 4px; background: linear-gradient(135deg, var(--brand-1), var(--brand-2)); transition: width .4s ease; }
-.vm-add-bar.indeterminate .vm-add-bar-fill { width: 40%; animation: breathe 1.6s ease-in-out infinite; }
+/* Stage segments (measured stage count only; no time-derived %). */
+.vm-add-bar { display: flex; gap: 4px; margin-top: 8px; max-width: 42ch; }
+.vm-add-bar .seg { flex: 1; height: 8px; border-radius: 4px; background: var(--hover); }
+.vm-add-bar .seg.done { background: linear-gradient(135deg, var(--brand-1), var(--brand-2)); }
+.vm-add-bar .seg.now { background: var(--accent); animation: breathe 1.6s ease-in-out infinite; }
+.vm-add-bar .seg.failed { background: #d33; }
+.vm-add-detail { margin-top: 8px; color: var(--ink-2); font-size: var(--t-sm); line-height: 1.55; font-variant-numeric: tabular-nums; max-width: 52ch; }
+.vm-add-detail > div:empty { display: none; }
+.vm-add-notice { margin-top: 6px; padding: 8px 10px; border-radius: var(--r-md, 10px); background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); color: var(--ink); }
+.vm-add-error { margin-top: 6px; padding: 8px 10px; border-radius: var(--r-md, 10px); background: color-mix(in srgb, var(--bad) 12%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 30%, transparent); color: var(--bad); }
 .vm-settings button[disabled],
 .vm-settings input[disabled] { opacity: .5; }
 @media (max-width: 640px) {

@@ -87,7 +87,12 @@ const RUNTIME_COPY = {
 
 function renderStatus() {
   let s = RUNTIME_COPY[state.runtime] || { tone: "idle", text: "Checking the runtime…" };
-  if (state.setup && state.setup.running) s = { tone: "busy", text: state.setup.state === "downloading" ? "Downloading macOS…" : `Installing the runtime · ${Math.round(state.setup.percent || 0)}%` };
+  if (state.setup && state.setup.running) {
+    const idx = state.setup.stage_index || 1;
+    const total = state.setup.stage_total || state.setup.stage_count || 10;
+    const stage = state.setup.stage_name || state.setup.title || "Installing";
+    s = { tone: "busy", text: `Installing · stage ${idx}/${total} · ${stage}` };
+  }
   if (state.runtime === "ready" && state.running.size) s = { tone: "ready", text: `Ready · ${state.running.size} open` };
   if (state.selectedVm) s = { ...s, text: `${state.selectedVm} · ${s.text}` };
   const pill = $("status");
@@ -626,6 +631,7 @@ function setVmSettings(open) {
     setSettings(false);
     $("close-vm-settings").focus();
     refreshVmSettings();
+    resumeVmAddProgress();  // re-check a running/failed VM-add job
   }
 }
 
@@ -994,7 +1000,8 @@ function renderVmAddOs() {
   if (!vmAddNameEdited) $("vm-add-name").value = os.suggested_name || "";
   $("vm-add-account").hidden = !(os.id === "tahoe" || os.id === "goldengate");
   const licenseOk = $("vm-add-license").checked;
-  $("vm-add-install").disabled = !os.installable || !enough || !licenseOk;
+  const jobRunning = vmAddNormalize(vmAddProgress)?.running;
+  $("vm-add-install").disabled = jobRunning || !os.installable || !enough || !licenseOk;
   $("vm-add-install").textContent = !os.installable ? "Not installable yet"
     : !enough ? "Not enough free space"
     : !licenseOk ? "Accept the license to install" : "Install VM";
@@ -1024,17 +1031,254 @@ async function loadVmAddCatalog(keepOs) {
     $("vm-add-os-note").textContent = e.message || "Couldn't load the macOS catalog.";
   }
 }
-function setVmAddBar(percent) {
-  const bar = $("vm-add-bar");
+// ---------- VM-add install progress ----------
+// Progress contract (backend): stage_index, stage_total (=10), stage_name,
+// current_activity, bytes_done, bytes_total, started_at / stage_started_at
+// (epoch seconds), error, resume_hint, input_locked, qemu_visible,
+// phase/state, vm name, os kind. Older responses (stage, stage_count,
+// detail, title, elapsed_sec, stage_elapsed_sec, started_epoch, resumable,
+// percent) are still understood; missing fields fall back gracefully.
+// Percentages are shown only from measured bytes (bytes_done/bytes_total),
+// never derived from elapsed time.
+const VM_ADD_STAGE_NAMES = {
+  "preflight": "Checking this computer", "download": "Downloading macOS",
+  "vm-create": "Creating the VM", "installer-prep": "Preparing the installer",
+  "macos-install": "Installing macOS", "offline-provisioning": "Setting up your account",
+  "first-boot": "First start (auto-login)", "desktop-check": "Checking your desktop",
+  "guest-sync": "Guest integration & apps", "done": "Done",
+  "inspect": "Inspecting source", "convert": "Converting disk", "copy": "Copying VM",
+  "opencore": "Applying OpenCore options", "agent-iso": "Mounting agent ISO",
+  "vm-check": "Checking VM",
+};
+const VM_ADD_OS_LABELS = { tahoe: "Tahoe", goldengate: "Golden Gate", "golden-gate": "Golden Gate" };
+let vmAddProgress = null;        // last /api/setup/progress payload we render
+let vmAddProgressAt = 0;         // Date.now() when it arrived (for 1s tick)
+let vmAddJobLocal = null;        // { vmName, osLabel } started in this page
+let vmAddTick = null;
+let vmAddPollBusy = false;
+let vmAddCompletionHandled = "";
+
+function vmAddStored(key, value) {
+  try {
+    if (value === undefined) return JSON.parse(localStorage.getItem(key) || "null");
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+  return null;
+}
+const vmAddNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`
+           : `${m}m ${String(s).padStart(2, "0")}s`;
+}
+function fmtBytes(bytes) {
+  if (!(bytes > 0)) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+// Normalise new + legacy field names into one shape.
+function vmAddNormalize(p) {
+  if (!p || typeof p !== "object") return null;
+  const total = vmAddNum(p.stage_total) ?? vmAddNum(p.stage_count) ?? 10;
+  const idx = Math.max(1, Math.min(total, vmAddNum(p.stage_index) ?? 1));
+  const state = p.state || p.phase || "";
+  const running = p.running === true || p.busy === true ||
+    (!!state && !["idle", "ready", "failed"].includes(state));
+  const osKind = String(p.os_kind || p.os || p.os_id || "").toLowerCase();
+  return {
+    raw: p, state, running, failed: state === "failed", ready: state === "ready",
+    idx, total,
+    stageName: p.stage_name || VM_ADD_STAGE_NAMES[p.stage] || p.stage || "",
+    activity: p.current_activity || p.detail || p.title || "",
+    title: p.title || "",
+    bytesDone: vmAddNum(p.bytes_done), bytesTotal: vmAddNum(p.bytes_total),
+    startedAt: vmAddNum(p.started_at) ?? vmAddNum(p.started_epoch),
+    stageStartedAt: vmAddNum(p.stage_started_at) ?? vmAddNum(p.stage_started_epoch),
+    elapsedSec: vmAddNum(p.elapsed_sec), stageElapsedSec: vmAddNum(p.stage_elapsed_sec),
+    error: p.error || "", resumeHint: p.resume_hint || "", resumable: p.resumable === true,
+    inputLocked: typeof p.input_locked === "boolean" ? p.input_locked : null,
+    qemuVisible: typeof p.qemu_visible === "boolean" ? p.qemu_visible : null,
+    vmName: p.vm_name || p.job_vm_name || "",
+    osLabel: VM_ADD_OS_LABELS[osKind] || p.os_label || "",
+    mode: p.mode || "",
+  };
+}
+function vmAddElapsed(n, nowMs) {
+  const nowSec = nowMs / 1000;
+  const drift = Math.max(0, (nowMs - vmAddProgressAt) / 1000);
+  const total = n.startedAt ? nowSec - n.startedAt
+    : n.elapsedSec != null ? n.elapsedSec + (n.running ? drift : 0) : null;
+  const stage = n.stageStartedAt ? nowSec - n.stageStartedAt
+    : n.stageElapsedSec != null ? n.stageElapsedSec + (n.running ? drift : 0) : null;
+  return { total, stage };
+}
+function renderVmAddProgress() {
+  const n = vmAddNormalize(vmAddProgress);
+  const bar = $("vm-add-bar"), detail = $("vm-add-detail");
+  if (!n || (!n.running && !n.failed && !n.ready)) return;
+  const osLabel = n.osLabel || vmAddJobLocal?.osLabel || vmAddStored("lsm-vm-add-job")?.osLabel || "";
+  const vmName = n.vmName || vmAddJobLocal?.vmName || "";
+  const who = [osLabel, vmName ? `VM “${vmName}”` : ""].filter(Boolean).join(" · ");
+  $("vm-add-progress").textContent = n.ready
+    ? `Stage ${n.total}/${n.total} · Done${who ? ` — ${who}` : ""}`
+    : `Stage ${n.idx}/${n.total} · ${n.stageName || n.title || "Installing"}${who ? ` — ${who}` : ""}` +
+      (n.failed ? " — failed" : "");
+  // Segmented bar: completed stages only, no fabricated percentage.
   bar.hidden = false;
-  bar.classList.toggle("indeterminate", !(percent >= 0));
-  $("vm-add-bar-fill").style.width = percent >= 0 ? `${Math.min(100, percent)}%` : "";
+  bar.setAttribute("aria-valuemin", "0");
+  bar.setAttribute("aria-valuemax", String(n.total));
+  bar.setAttribute("aria-valuenow", String(n.ready ? n.total : n.idx - 1));
+  bar.setAttribute("aria-valuetext", `Stage ${n.idx} of ${n.total}: ${n.stageName}`);
+  if (bar.childElementCount !== n.total) {
+    bar.replaceChildren(...Array.from({ length: n.total }, () => {
+      const seg = document.createElement("span"); seg.className = "seg"; return seg;
+    }));
+  }
+  [...bar.children].forEach((seg, i) => {
+    seg.className = "seg" + (i < n.idx - 1 || n.ready ? " done"
+      : i === n.idx - 1 ? (n.failed ? " failed" : " now") : "");
+  });
+  detail.hidden = false;
+  $("vm-add-activity").textContent = n.activity && n.activity !== n.stageName
+    ? `Now: ${n.activity}` : "";
+  // Bytes: percentage only from measured bytes_done / bytes_total.
+  let bytesText = "";
+  if (n.bytesDone != null && n.bytesDone > 0) {
+    bytesText = fmtBytes(n.bytesDone) + " written/downloaded (measured)";
+    if (n.bytesTotal > 0) {
+      const pct = Math.min(100, (n.bytesDone / n.bytesTotal) * 100);
+      bytesText = `${fmtBytes(n.bytesDone)} of ${fmtBytes(n.bytesTotal)} · ${pct < 10 ? pct.toFixed(1) : Math.round(pct)}% (measured bytes)`;
+    }
+  } else if (n.bytesTotal > 0) {
+    bytesText = `0 B of ${fmtBytes(n.bytesTotal)} (measured bytes)`;
+  }
+  $("vm-add-bytes").textContent = bytesText;
+  const { total, stage } = vmAddElapsed(n, Date.now());
+  $("vm-add-elapsed").textContent = [
+    total != null ? `Elapsed ${fmtDuration(total)}` : "",
+    stage != null && !n.ready ? `this stage ${fmtDuration(stage)}` : "",
+  ].filter(Boolean).join(" · ");
+  // QEMU window / input lock notice.
+  const note = $("vm-add-input-note");
+  let noteText = "";
+  if (n.running) {
+    if (n.inputLocked && n.qemuVisible)
+      noteText = "The macOS screen is shown for display only while installing — keyboard and mouse input is disabled. Installation continues automatically; please wait.";
+    else if (n.inputLocked)
+      noteText = "Keyboard and mouse input to the installing VM is disabled until setup finishes. Installation continues automatically; please wait.";
+    else if (n.qemuVisible)
+      noteText = "The macOS screen is shown while installing. Installation continues automatically — no input is needed; please wait.";
+    else if (n.inputLocked === null && n.qemuVisible === null)
+      noteText = "Installation continues automatically in the background — the macOS screen may be shown for display only, and no input is needed. Please wait.";
+  }
+  note.hidden = !noteText;
+  note.textContent = noteText;
+  // Failure stays in the panel (also after close/reopen and reload).
+  const errBox = $("vm-add-error");
+  if (n.failed) {
+    const hint = n.resumeHint || (n.resumable
+      ? "To resume: press Install VM again with the same VM name and re-enter the account password — the existing disk is preserved and setup continues from account setup."
+      : "To retry: check the reason above, then press Install VM again. Existing VMs are untouched.");
+    errBox.hidden = false;
+    errBox.textContent = `Install failed at stage ${n.idx}/${n.total} (${n.stageName || "unknown stage"}): ` +
+      `${n.error || n.activity || "Setup stopped."} ${hint}`;
+  } else {
+    errBox.hidden = true;
+    errBox.textContent = "";
+  }
+  // Discoverability while the panel is closed.
+  const toggle = $("vm-add-toggle");
+  if (toggle) toggle.textContent = n.running ? `Installing… stage ${n.idx}/${n.total}`
+    : n.failed ? "Add VM… (install failed)" : "Add VM…";
+  if (n.running) $("vm-add-install").disabled = true;
+}
+function vmAddStartTick() {
+  if (vmAddTick) return;
+  vmAddTick = setInterval(() => {
+    const n = vmAddNormalize(vmAddProgress);
+    if (n && n.running) renderVmAddProgress();  // 1s elapsed/activity refresh
+    else { clearInterval(vmAddTick); vmAddTick = null; }
+  }, 1000);
+}
+async function pollVmAddProgress() {
+  if (vmAddPollBusy) return;
+  vmAddPollBusy = true;
+  try {
+    const p = await api("/api/setup/progress").catch(() => null);
+    if (!p) return;
+    const n = vmAddNormalize(p);
+    if (!n) return;
+    const pending = vmAddStored("lsm-vm-add-job");
+    // Idle/ready with no job we started or tracked: nothing to show (a ready
+    // state is also just "an existing VM is installed").
+    if (!n.running && !n.failed && !(n.ready && (vmAddJobLocal || pending))) {
+      if (n.ready && pending) vmAddStored("lsm-vm-add-job", null);
+      return;
+    }
+    vmAddProgress = p;
+    vmAddProgressAt = Date.now();
+    renderVmAddProgress();
+    if (n.running) {
+      vmAddStartTick();
+      clearTimeout(vmAddPoll);
+      vmAddPoll = setTimeout(pollVmAddProgress, 2000);
+    } else if (n.failed) {
+      // Persist so the reason + resume method survive reload even if the
+      // backend later reports idle.
+      vmAddStored("lsm-vm-add-failure", {
+        ...p, saved_at: Date.now(),
+        osLabel: n.osLabel || pending?.osLabel || vmAddJobLocal?.osLabel || "",
+      });
+      vmAddStored("lsm-vm-add-job", null);
+      renderVmAddOs();
+    } else if (n.ready) {
+      const key = `${n.vmName}|${n.startedAt || ""}`;
+      vmAddStored("lsm-vm-add-job", null);
+      vmAddStored("lsm-vm-add-failure", null);
+      if (vmAddCompletionHandled !== key) {
+        vmAddCompletionHandled = key;
+        const vmName = n.vmName || vmAddJobLocal?.vmName || pending?.vmName || "";
+        toast(`VM “${vmName}” is ready.`, "ok");
+        vmAddNameEdited = false;
+        await loadVmAddCatalog(true).catch(() => {});
+        await loadVmPicker().catch(() => {});
+        // Only yank the selection when the user is looking at this panel
+        // or started the install in this page.
+        if (vmName && (vmAddJobLocal || !$("vm-add-panel").hidden)) {
+          await switchVm(vmName).catch(() => {});
+          await refreshVmSettings(vmName).catch(() => {});
+        }
+      }
+      renderVmAddOs();
+    }
+  } finally {
+    vmAddPollBusy = false;
+  }
+}
+// Resume watching a job after reload / panel reopen / settings open.
+function resumeVmAddProgress() {
+  // Show a persisted failure immediately, then let the backend confirm.
+  const failure = vmAddStored("lsm-vm-add-failure");
+  if (failure && !vmAddProgress) {
+    vmAddProgress = failure;
+    vmAddProgressAt = Date.now();
+    renderVmAddProgress();
+  } else if (vmAddProgress) {
+    renderVmAddProgress();
+  }
+  pollVmAddProgress();
 }
 $("vm-add-toggle").onclick = async () => {
   const panel = $("vm-add-panel");
   panel.hidden = !panel.hidden;
   if (!panel.hidden) {
+    resumeVmAddProgress();
     await loadVmAddCatalog(true);
+    renderVmAddProgress();
     await ensureVmAddLocaleCombos().catch(() =>
       toast("Couldn't load the language/region list.", "bad"));
   }
@@ -1081,8 +1325,17 @@ $("vm-add-install").onclick = async () => {
     }
   }
   $("vm-add-install").disabled = true;
-  $("vm-add-progress").textContent = `Starting ${os.label} install…`;
-  setVmAddBar(-1);
+  vmAddStored("lsm-vm-add-failure", null);
+  vmAddProgress = {
+    state: "preparing", running: true, stage_index: 1, stage_total: 10,
+    stage_name: VM_ADD_STAGE_NAMES.preflight,
+    current_activity: `Starting ${os.label} install…`,
+    started_at: Math.floor(Date.now() / 1000),
+    stage_started_at: Math.floor(Date.now() / 1000),
+    vm_name: body.vm_name, os_kind: os.id,
+  };
+  vmAddProgressAt = Date.now();
+  renderVmAddProgress();
   const r = await api("/api/vm/install", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1090,41 +1343,24 @@ $("vm-add-install").onclick = async () => {
   }).catch(() => ({ ok: false }));
   $("vm-add-password").value = "";
   if (!r.ok) {
-    $("vm-add-progress").textContent = r.error || "Install could not start.";
-    $("vm-add-bar").hidden = true;
+    vmAddProgress = {
+      state: "failed", stage_index: 1, stage_total: 10,
+      stage_name: VM_ADD_STAGE_NAMES.preflight,
+      error: r.error || "Install could not start.",
+      resume_hint: r.resume_hint || "Fix the reason above, then press Install VM again.",
+      vm_name: body.vm_name, os_kind: os.id,
+    };
+    vmAddProgressAt = Date.now();
+    vmAddStored("lsm-vm-add-failure", { ...vmAddProgress, saved_at: Date.now() });
+    renderVmAddProgress();
     toast(r.error || "Install could not start.", "bad");
     renderVmAddOs();
     return;
   }
+  vmAddJobLocal = { vmName: r.vm_name || body.vm_name, osLabel: os.label };
+  vmAddStored("lsm-vm-add-job", { ...vmAddJobLocal, startedAt: Date.now() });
   toast(`Installing ${os.label} as VM “${r.vm_name}”. Existing VMs are untouched.`, "ok");
-  clearInterval(vmAddPoll);
-  vmAddPoll = setInterval(async () => {
-    const p = await api("/api/setup/progress").catch(() => null);
-    if (!p) return;
-    const elapsed = p.elapsed_sec ? ` · ${Math.floor(p.elapsed_sec / 60)} min` : "";
-    const pct = typeof p.percent === "number" && p.percent >= 0 ? ` · ${p.percent}%` : "";
-    $("vm-add-progress").textContent =
-      `${p.title || p.state || "Installing"}${p.detail ? ` — ${p.detail}` : ""}${pct}${elapsed}`;
-    setVmAddBar(p.percent);
-    if (p.state === "ready" || p.state === "failed") {
-      clearInterval(vmAddPoll);
-      if (p.state === "ready") {
-        setVmAddBar(100);
-        toast(`VM “${r.vm_name}” is ready and selected below.`, "ok");
-        // Refresh catalog (free space + suggested names) and clear the
-        // created name so Install cannot be pressed again by accident.
-        vmAddNameEdited = false;
-        await loadVmAddCatalog(true);
-        await loadVmPicker();
-        await switchVm(r.vm_name);
-        await refreshVmSettings(r.vm_name);
-      } else {
-        $("vm-add-bar").hidden = true;
-        toast(p.error || "Install failed.", "bad");
-        renderVmAddOs();
-      }
-    }
-  }, 3000);
+  pollVmAddProgress();
 };
 
 $("open-vm-settings").onclick = () => setVmSettings(true);
@@ -1958,6 +2194,7 @@ $("free-space").onclick = async () => {
 };
 
 loadVmPicker().then(() => { refreshApps(); refreshRuntime(); });
+resumeVmAddProgress();  // pick up a running/failed VM-add job after reload
 pollInstall();
 checkStorage();
 setInterval(() => { if (!document.hidden) refreshRuntime(); }, 5000);
