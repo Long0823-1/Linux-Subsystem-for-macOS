@@ -20,6 +20,7 @@ goldengate-install.sh are attached writable.
 import argparse
 import json
 import os
+import plistlib
 import re
 import shutil
 import socket
@@ -866,6 +867,60 @@ def _write_gpt(f, total_sectors, first, last):
     f.write(mbr)
 
 
+def strip_amfi_force_policy(esp, vm_dir):
+    """Drop amfi_force_policy=* from the installed ESP's boot-args.
+
+    The installer ESP carries amfi_force_policy=8 for the Recovery
+    assembly environment, and the assembled target ESP inherits it.
+    On the installed system it makes AMFI count CS_RESTRICT programs
+    as restricted, so dyld refuses @executable_path expansion:
+    Chrome's renderer helper dies at launch with "Library not
+    loaded: @executable_path/.../libaperitif.dylib (security policy
+    does not allow @ path expansion)" (measured 2026-12-15; removing
+    the token fixed Chrome, renderer crashes 25 -> 0 new).
+    amfi_get_out_of_my_way=1 stays: hao still needs AMFI relaxed.
+    Returns True when the config was rewritten."""
+    cfg_tmp = vm_dir / ".oc-config.plist"
+    try:
+        try:
+            subprocess.run(["mcopy", "-n", "-i", str(esp),
+                            "::/EFI/OC/config.plist", str(cfg_tmp)],
+                           check=True, capture_output=True, text=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            # Never fail an otherwise finished install over this;
+            # mtools is a documented LSM dependency, so this is a
+            # broken-ESP warning, not an expected path.
+            log(f"warning: could not read ESP config.plist to strip "
+                f"amfi_force_policy: {e}")
+            return False
+        with open(cfg_tmp, "rb") as fh:
+            cfg = plistlib.load(fh)
+        changed = False
+        for vals in cfg.get("NVRAM", {}).get("Add", {}).values():
+            if not isinstance(vals, dict):
+                continue
+            args = vals.get("boot-args")
+            if not isinstance(args, str):
+                continue
+            kept = [t for t in args.split()
+                    if not t.startswith("amfi_force_policy=")]
+            if kept != args.split():
+                vals["boot-args"] = " ".join(kept)
+                changed = True
+        if not changed:
+            return False
+        with open(cfg_tmp, "wb") as fh:
+            plistlib.dump(cfg, fh)
+        subprocess.run(["mcopy", "-o", "-i", str(esp), str(cfg_tmp),
+                        "::/EFI/OC/config.plist"],
+                       check=True, capture_output=True, text=True)
+        log("removed amfi_force_policy from installed boot-args "
+            "(dyld @executable_path / Chrome renderer)")
+        return True
+    finally:
+        cfg_tmp.unlink(missing_ok=True)
+
+
 def finalize_opencore(disk, vm_dir):
     """Build opencore.qcow2 from the target disk's ESP.
 
@@ -893,6 +948,7 @@ def finalize_opencore(disk, vm_dir):
                         "--force-share", "bs=512", f"skip={first}",
                         f"count={count}", f"if={disk}", f"of={esp}"],
                        check=True, capture_output=True, text=True)
+        strip_amfi_force_policy(esp, vm_dir)
         total = 2048 + count + 2048
         with open(raw, "wb") as f:
             f.truncate(total * 512)

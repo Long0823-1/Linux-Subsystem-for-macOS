@@ -318,15 +318,22 @@ static void lsm_apply_guest_performance(int mode) {
                  perf ? (__bridge CFTypeRef)@0.1 : NULL);
     lsm_pref_set(CFSTR("com.apple.finder"), CFSTR("DisableAllAnimations"),
                  balanced ? kCFBooleanTrue : NULL);
-    // Performance: reduced transparency/motion. The
-    // com.apple.universalaccess domain is TCC-protected for
-    // `defaults`; com.apple.Accessibility is writable and is the
-    // domain System Settings mirrors these into.
+    // Performance: reduced transparency/motion. Write both the
+    // com.apple.Accessibility mirror and com.apple.universalaccess
+    // itself: older provisioning hardcoded universalaccess=true, and
+    // clearing only the mirror left the Dock/menu bar solid in
+    // balanced/off mode (Golden Gate, measured 2026-12-15).
     lsm_pref_set(CFSTR("com.apple.Accessibility"),
                  CFSTR("ReduceTransparencyEnabled"),
                  perf ? kCFBooleanTrue : kCFBooleanFalse);
     lsm_pref_set(CFSTR("com.apple.Accessibility"),
                  CFSTR("ReduceMotionEnabled"),
+                 perf ? kCFBooleanTrue : kCFBooleanFalse);
+    lsm_pref_set(CFSTR("com.apple.universalaccess"),
+                 CFSTR("reduceTransparency"),
+                 perf ? kCFBooleanTrue : kCFBooleanFalse);
+    lsm_pref_set(CFSTR("com.apple.universalaccess"),
+                 CFSTR("reduceMotion"),
                  perf ? kCFBooleanTrue : kCFBooleanFalse);
     NSLog(@"[lsm-guest-agent] guest performance mode -> %d", mode);
     // Dock/Finder read these at launch; restart them so the change

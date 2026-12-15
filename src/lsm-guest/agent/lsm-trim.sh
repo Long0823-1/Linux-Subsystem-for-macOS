@@ -146,8 +146,9 @@ sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisk
 # Interface work nobody sees: no animations, no transparency, no sleep of the display.
 defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
 defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
-defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null
-defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null
+# Transparency/motion are owned by the per-VM guest-performance mode
+# (guest agent); trim must not force them on, or full-Metal glass
+# never comes back in balanced/off mode.
 defaults write com.apple.dock autohide -bool true
 defaults write com.apple.dock autohide-delay -float 86400
 defaults write com.apple.dock autohide-time-modifier -float 0

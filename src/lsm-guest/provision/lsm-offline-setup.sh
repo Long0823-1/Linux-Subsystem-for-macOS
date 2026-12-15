@@ -674,8 +674,12 @@ defaults write "$D/Library/Preferences/com.apple.PowerManagement" "AC Power" -di
 defaults write "$H/Library/Preferences/com.apple.dock" autohide -bool false
 defaults write "$H/Library/Preferences/com.apple.dock" no-bouncing -bool true
 defaults write "$H/Library/Preferences/com.apple.dock" launchanim -bool false
-defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool true
-defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
+# Full visual effects by default (Liquid Glass / Metal): the guest
+# agent applies the per-VM guest-performance mode at runtime, so
+# fresh installs must not hardcode reduced transparency/motion
+# (measured 2026-12-15: Golden Gate looked non-Metal, solid Dock).
+defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool false
+defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool false
 defaults write "$H/Library/Preferences/NSGlobalDomain" NSAutomaticWindowAnimationsEnabled -bool false
 defaults write "$H/Library/Preferences/com.apple.loginwindow" TALLogoutSavesState -bool false
 # Record the current macOS build/version for UserAccountUpdater so loginwindow launches Dock and

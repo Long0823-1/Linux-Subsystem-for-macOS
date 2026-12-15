@@ -113,6 +113,38 @@ with tempfile.TemporaryDirectory() as td:
                 os.environ[k] = v
             else:
                 os.environ.pop(k, None)
+# amfi_force_policy must be stripped from the installed ESP config:
+# it breaks dyld @executable_path (Chrome renderer libaperitif).
+import plistlib, shutil
+if shutil.which("mkfs.vfat") and shutil.which("mcopy"):
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        esp = td / "esp.raw"
+        with open(esp, "wb") as f: f.truncate(64 * 1024 * 1024)
+        subprocess.run(["mkfs.vfat", "-F", "32", "-n", "ESP", str(esp)],
+                       check=True, capture_output=True)
+        cfg = {"NVRAM": {"Add": {"7C436110-AB2A-4BBB-A880-FE41995C9F82": {
+            "boot-args": "keepsyms=1 amfi_get_out_of_my_way=1 "
+                         "amfi_force_policy=8 auxKCAtBoot=false"}}}}
+        (td / "EFI" / "OC").mkdir(parents=True)
+        with open(td / "EFI" / "OC" / "config.plist", "wb") as fh:
+            plistlib.dump(cfg, fh)
+        subprocess.run(["mmd", "-i", str(esp), "::/EFI", "::/EFI/OC"],
+                       check=True, capture_output=True)
+        subprocess.run(["mcopy", "-i", str(esp),
+                        str(td / "EFI" / "OC" / "config.plist"),
+                        "::/EFI/OC/config.plist"],
+                       check=True, capture_output=True)
+        assert gg.strip_amfi_force_policy(esp, td) is True
+        out = td / "out.plist"
+        subprocess.run(["mcopy", "-n", "-i", str(esp),
+                        "::/EFI/OC/config.plist", str(out)],
+                       check=True, capture_output=True)
+        got = plistlib.load(open(out, "rb"))["NVRAM"]["Add"][
+            "7C436110-AB2A-4BBB-A880-FE41995C9F82"]["boot-args"]
+        assert "amfi_force_policy" not in got, got
+        assert "amfi_get_out_of_my_way=1" in got, got
+        assert gg.strip_amfi_force_policy(esp, td) is False
 print("driver unit checks OK")
 PY
 

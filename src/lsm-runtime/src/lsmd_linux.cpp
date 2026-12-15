@@ -1145,6 +1145,7 @@ struct Daemon{
    std::string saved=read_file(vm_dir_for(name)/"lsm-settings.conf");
    if(saved.find("display_mode=desktop")!=std::string::npos)settings.display_mode="desktop";
    else if(saved.find("display_mode=window")!=std::string::npos)settings.display_mode="window";
+   settings.guest_performance=vm_guest_performance(name);
    save_settings();build_cfg();
    update_env_file("LSM_VM_NAME",name);
    // Rootless windows belong to the bridge VM; never show them as
@@ -1178,12 +1179,39 @@ struct Daemon{
    }
    return headless?"window":"desktop";
  }
- bool save_vm_display_mode(const std::string& name,const std::string& mode){
+ // Per-VM keys in lsm-settings.conf (display_mode, guest_performance).
+ // Saving one key must preserve the others.
+ std::string vm_setting(const std::string& name,const std::string& key)const{
+   std::istringstream is(read_file(vm_dir_for(name)/"lsm-settings.conf"));
+   std::string line,prefix=key+"=";
+   while(std::getline(is,line))
+     if(line.rfind(prefix,0)==0)return line.substr(prefix.size());
+   return "";
+ }
+ bool save_vm_setting(const std::string& name,const std::string& key,
+                      const std::string& value){
    std::error_code ec;fs::create_directories(vm_dir_for(name),ec);
+   std::string kept,prefix=key+"=";
+   std::istringstream is(read_file(vm_dir_for(name)/"lsm-settings.conf"));
+   std::string line;
+   while(std::getline(is,line))
+     if(!line.empty()&&line.rfind(prefix,0)!=0)kept+=line+"\n";
    std::ofstream f(vm_dir_for(name)/"lsm-settings.conf",std::ios::trunc);
    if(!f)return false;
-   f<<"display_mode="<<mode<<"\n";
+   f<<kept<<key<<"="<<value<<"\n";
    return static_cast<bool>(f);
+ }
+ bool save_vm_display_mode(const std::string& name,const std::string& mode){
+   return save_vm_setting(name,"display_mode",mode);
+ }
+ // Guest performance is per VM: Tahoe rootless may want "performance"
+ // (reduced transparency) while a Golden Gate desktop wants "off"
+ // for full Liquid Glass/Metal effects. Fall back to the legacy
+ // global setting for VMs that never set their own.
+ std::string vm_guest_performance(const std::string& name)const{
+   std::string v=vm_setting(name,"guest_performance");
+   if(v=="off"||v=="balanced"||v=="performance")return v;
+   return settings.guest_performance;
  }
  // Seamless Desktop/Window switching: the VM always starts with
  // its desktop window (never headless outside fresh install), and
@@ -1594,7 +1622,7 @@ struct Daemon{
     <<",\"rootless_backend_active\":\""<<compositor.active_backend()<<"\""
     <<",\"rootless_backend_note\":\""<<esc(compositor.backend_note())<<"\""
     <<",\"rootless_scale\":\""<<settings.rootless_scale<<"\""
-    <<",\"guest_performance\":\""<<settings.guest_performance<<"\""
+    <<",\"guest_performance\":\""<<vm_guest_performance(name)<<"\""
     <<",\"cpu_pinning\":"<<(settings.cpu_pinning?"true":"false")
     <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
     <<",\"guest_refresh_rate\":\""<<esc(toml_value(toml,"refresh_rate"))<<"\""
@@ -2845,8 +2873,10 @@ struct Daemon{
       if(mode!="off"&&mode!="balanced"&&mode!="performance"){
         code=400;return err_json("guest performance must be off, balanced or performance");
       }
-      settings.guest_performance=mode;save_settings();
-      send_guest_performance();
+      if(!save_vm_setting(name,"guest_performance",mode)){
+        code=500;return err_json("could not save guest performance");}
+      if(name==cfg.name){settings.guest_performance=mode;save_settings();}
+      if(name==bridge_vm_name)send_guest_performance();
     }
     if(kv.count("cpu_pinning")){
       std::string v=kv["cpu_pinning"];
@@ -3922,8 +3952,8 @@ struct Daemon{
  void send_guest_performance(){
    if(!bridge.is_connected())return;
    lsm::proto::GuestPerformanceEvent ev{};
-   ev.mode=settings.guest_performance=="performance"?2u:
-           settings.guest_performance=="off"?0u:1u;
+   std::string mode=vm_guest_performance(bridge_vm_name);
+   ev.mode=mode=="performance"?2u:mode=="off"?0u:1u;
    bridge.send_frame(lsm::proto::Channel::Window,
      lsm::proto::MsgType::SetGuestPerformance,&ev,sizeof(ev));
  }

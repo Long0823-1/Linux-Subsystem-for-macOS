@@ -194,6 +194,12 @@ echo "Golden Gate work disk: $WORK (VM folder free $(free_gb "$VM_DIR")G)"
 qemu-img create -f qcow2 -o cluster_size=1M,lazy_refcounts=on "$DISK" 80G >/dev/null || exit 1
 qemu-img create -f qcow2 -o cluster_size=1M,lazy_refcounts=on "$WORK" 160G >/dev/null || exit 1
 fi
+# Full visual effects for a new Golden Gate desktop (Liquid Glass /
+# Metal); guest performance is per-VM and can be raised in Manager.
+if [ ! -f "$VM_DIR/lsm-settings.conf" ]; then
+  mkdir -p "$VM_DIR"
+  printf 'display_mode=desktop\nguest_performance=off\n' > "$VM_DIR/lsm-settings.conf"
+fi
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222
   while grep -qs "ssh_port = $SSH_PORT" \
