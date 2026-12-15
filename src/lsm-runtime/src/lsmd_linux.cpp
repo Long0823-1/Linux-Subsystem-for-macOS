@@ -1909,7 +1909,7 @@ struct Daemon{
     <<",\"vm_exists\":"<<(any_vm_installed()?"true":"false")
     <<",\"job_vm_exists\":"<<(fs::exists(vm_dir_for(import_job.vm_name)/"disk.qcow2")?"true":"false")
     <<",\"platform\":\"linux\",\"mode\":\"import\",\"vm_name\":\""<<esc(import_job.vm_name)
-    <<",\"job_vm_name\":\""<<esc(import_job.vm_name)
+    <<"\",\"job_vm_name\":\""<<esc(import_job.vm_name)
     <<"\",\"runtime_vm_name\":\""<<esc(cfg.name)
     <<"\",\"csr_pending_restore\":"<<(pending?"true":"false")<<"}";
    return o.str();
