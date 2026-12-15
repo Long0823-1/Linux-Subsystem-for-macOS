@@ -963,7 +963,7 @@ const VIEWS = {
       <div class="install">
         <div class="big-ring">
           <svg viewBox="0 0 184 184"><circle class="track" cx="92" cy="92" r="85"/><circle class="fill" id="ring" cx="92" cy="92" r="85"/></svg>
-          <div class="num"><div><b id="pct">0%</b><small id="eta">Starting</small></div></div>
+          <div class="num"><div><b id="pct">–/10</b><small id="eta">Starting</small></div></div>
         </div>
         <ol class="phases" id="phases">
           ${phases.map((p) => `<li data-stage="${p.id}"><span class="pi">${CHECK}</span>${p.name}</li>`).join("")}
@@ -976,6 +976,8 @@ const VIEWS = {
         <div class="progress-meta"><span id="stage-label"></span><span id="elapsed"></span></div>
       </div>
       <div class="detail" id="detail"></div>
+      <div class="detail" id="bytes-line"></div>
+      <div class="notice" id="input-note" hidden></div>
       <div class="notice" id="csr-restore" hidden></div>
       <div id="err"></div>`;
     S.shown = 0;
@@ -1107,61 +1109,128 @@ async function startImport() {
   go("install");
 }
 
-// Counts the number up smoothly instead of jumping.
-function animatePercent(to) {
-  const el = document.getElementById("pct"); if (!el) return;
-  const from = S.shown;
-  const t0 = performance.now(), dur = reduceMotion ? 0 : 900;
-  const step = (t) => {
-    if (document.getElementById("ring")?.classList.contains("indeterminate")) return;
-    const k = dur ? Math.min(1, (t - t0) / dur) : 1;
-    const v = Math.round(from + (to - from) * (1 - Math.pow(1 - k, 3)));
-    el.textContent = v + "%";
-    if (k < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-  S.shown = to;
+// Progress contract (backend): stage_index, stage_total (=10), stage_name,
+// current_activity, bytes_done, bytes_total, started_at / stage_started_at
+// (epoch seconds), error, resume_hint, input_locked, qemu_visible,
+// phase/state, vm name, os kind. Legacy names (stage, stage_count, detail,
+// title, elapsed_sec, stage_elapsed_sec, started_epoch, resumable) still
+// work. Percentages come only from measured bytes, never from elapsed time.
+const numOrNull = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`
+           : `${m}m ${String(s).padStart(2, "0")}s`;
+}
+function fmtBytes(bytes) {
+  if (!(bytes > 0)) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+const OS_LABELS = { tahoe: "Tahoe", goldengate: "Golden Gate", "golden-gate": "Golden Gate" };
+let lastProgress = null, lastProgressAt = 0, elapsedTick = null;
+
+function renderElapsed(s) {
+  const el = document.getElementById("elapsed");
+  if (!el || !s) return;
+  const nowSec = Date.now() / 1000;
+  const drift = Math.max(0, (Date.now() - lastProgressAt) / 1000);
+  const running = s.state !== "ready" && s.state !== "failed";
+  const startedAt = numOrNull(s.started_at) ?? numOrNull(s.started_epoch);
+  const stageStartedAt = numOrNull(s.stage_started_at) ?? numOrNull(s.stage_started_epoch);
+  const total = startedAt ? nowSec - startedAt
+    : numOrNull(s.elapsed_sec) != null ? s.elapsed_sec + (running ? drift : 0) : null;
+  const stage = stageStartedAt ? nowSec - stageStartedAt
+    : numOrNull(s.stage_elapsed_sec) != null ? s.stage_elapsed_sec + (running ? drift : 0) : null;
+  el.textContent = [
+    total != null ? `Elapsed ${fmtDuration(total)}` : "",
+    stage != null && s.state !== "ready" ? `this stage ${fmtDuration(stage)}` : "",
+  ].filter(Boolean).join(" · ");
 }
 
 async function poll() {
   clearTimeout(S.timer);
   const s = await api("/api/setup/progress");
   const ring = document.getElementById("ring"); if (!ring) return;
+  lastProgress = s; lastProgressAt = Date.now();
   // The backend's mode is authoritative once setup is running (e.g. after a
   // window reopen): swap the checklist/title to match it.
   if ((s.mode === "import" || s.mode === "fresh") && s.mode !== S.installMode) {
     S.mode = s.mode; S.installMode = s.mode;
     const phases = phasesFor(s.mode, s.source_kind);
-    document.getElementById("install-title").textContent =
-      s.mode === "import" ? "Importing your macOS" : "Installing the macOS runtime";
     document.getElementById("phases").innerHTML =
       phases.map((p) => `<li data-stage="${p.id}"><span class="pi">${CHECK}</span>${p.name}</li>`).join("");
     document.getElementById("bar").innerHTML = phases.map(() => `<span class="seg"></span>`).join("");
     syncRail("install");
   }
   const phases = phasesFor(S.installMode || S.mode, s.source_kind);
-  const idx = Math.max(1, Math.min(10, s.stage_index || 1));
-  const indeterminate = s.indeterminate !== false && s.state !== "ready";
+  const total = numOrNull(s.stage_total) ?? numOrNull(s.stage_count) ?? phases.length;
+  const idx = Math.max(1, Math.min(total, s.stage_index || 1));
+  const stageName = s.stage_name || (phases[idx - 1] || {}).name || s.stage || "";
+  const osLabel = OS_LABELS[String(s.os_kind || s.os || s.os_id || "").toLowerCase()] || s.os_label || "";
+  const vmName = s.vm_name || s.job_vm_name || "";
+  document.getElementById("install-title").textContent =
+    (S.installMode || S.mode) === "import" ? "Importing your macOS"
+    : osLabel ? `Installing ${osLabel}${vmName ? ` as VM “${vmName}”` : ""}`
+    : "Installing the macOS runtime";
+  const indeterminate = s.indeterminate !== false && s.state !== "ready" &&
+    !(numOrNull(s.bytes_total) > 0 && numOrNull(s.bytes_done) != null);
   ring.classList.toggle("indeterminate", indeterminate);
   // Ring shows completed stages only (measured), never a fabricated time %.
-  ring.style.strokeDashoffset = indeterminate ? "390" : String(534 * (1 - idx / 10));
-  document.getElementById("pct").textContent = s.state === "ready" ? "100%" : `${idx}/10`;
-  document.getElementById("eta").textContent = s.title || "Working";
-  const bytes = s.bytes_done ? ` · ${(s.bytes_done / 1e9).toFixed(1)} GB measured` : "";
-  document.getElementById("detail").textContent = (s.detail || "") + bytes +
-    (indeterminate && s.state !== "failed" ? " (this stage's progress is indeterminate)" : "");
+  ring.style.strokeDashoffset = indeterminate ? "390" : String(534 * (1 - idx / total));
+  document.getElementById("pct").textContent = s.state === "ready" ? `${total}/${total}` : `${idx}/${total}`;
+  document.getElementById("eta").textContent = stageName || s.title || "Working";
+  const activity = s.current_activity || s.detail || "";
+  document.getElementById("detail").textContent =
+    (activity ? `Now: ${activity}` : "") +
+    (indeterminate && s.state !== "failed" && s.state !== "ready"
+      ? " (this stage's progress is indeterminate)" : "");
+  // Bytes: percentage only from measured bytes_done / bytes_total.
+  const bytesEl = document.getElementById("bytes-line");
+  if (bytesEl) {
+    const done = numOrNull(s.bytes_done), bytesTotal = numOrNull(s.bytes_total);
+    bytesEl.textContent = done != null && done > 0 && bytesTotal > 0
+      ? `${fmtBytes(done)} of ${fmtBytes(bytesTotal)} · ${Math.min(100, (done / bytesTotal) * 100).toFixed(1).replace(/\.0$/, "")}% (measured bytes)`
+      : done != null && done > 0 ? `${fmtBytes(done)} written/downloaded (measured)`
+      : bytesTotal > 0 ? `0 B of ${fmtBytes(bytesTotal)} (measured bytes)` : "";
+  }
+  // QEMU window / input lock notice.
+  const note = document.getElementById("input-note");
+  if (note) {
+    const running = s.state !== "ready" && s.state !== "failed" && s.state !== "idle";
+    let text = "";
+    if (running) {
+      if (s.input_locked && s.qemu_visible)
+        text = "The macOS screen is shown for display only while installing — keyboard and mouse input is disabled. Installation continues automatically; please wait.";
+      else if (s.input_locked)
+        text = "Keyboard and mouse input to the installing VM is disabled until setup finishes. Installation continues automatically; please wait.";
+      else if (s.qemu_visible)
+        text = "The macOS screen is shown while installing. Installation continues automatically — no input is needed; please wait.";
+      else if (s.input_locked === undefined && s.qemu_visible === undefined)
+        text = "Installation continues automatically in the background — the macOS screen may be shown for display only, and no input is needed. Please wait.";
+    }
+    note.hidden = !text;
+    note.textContent = text;
+  }
   const restore = document.getElementById("csr-restore");
   if (restore) {
     restore.hidden = !s.csr_pending_restore;
     if (s.csr_pending_restore)
       restore.textContent = "Temporary SIP relaxation is active: the original csr-active-config will be restored after installation / first boot.";
   }
-  const elapsed = s.elapsed_sec || 0;
-  document.getElementById("elapsed").textContent =
-    `Elapsed ${Math.floor(elapsed / 60)}m ${String(elapsed % 60).padStart(2, "0")}s` +
-    (s.stage_elapsed_sec ? ` · stage ${Math.floor(s.stage_elapsed_sec / 60)}m ${String(s.stage_elapsed_sec % 60).padStart(2, "0")}s` : "");
+  renderElapsed(s);
+  if (!elapsedTick) {
+    elapsedTick = setInterval(() => {
+      if (!document.getElementById("elapsed")) {
+        clearInterval(elapsedTick); elapsedTick = null; return;
+      }
+      renderElapsed(lastProgress);  // 1s elapsed refresh between polls
+    }, 1000);
+  }
   document.getElementById("stage-label").textContent =
-    `Stage ${idx} of 10: ${(phases[idx - 1] || {}).name || s.stage || ""}`;
+    `Stage ${idx} of ${total}: ${stageName}`;
   document.querySelectorAll("#bar .seg").forEach((seg, i) => {
     seg.className = "seg" + (i < idx - 1 || s.state === "ready" ? " done"
       : i === idx - 1 ? (s.state === "failed" ? " failed" : " now") : "");
@@ -1169,15 +1238,18 @@ async function poll() {
   document.querySelectorAll("#phases li").forEach((li, i) => {
     li.classList.toggle("done", i < idx - 1 || s.state === "ready");
     li.classList.toggle("now", i === idx - 1 && s.state !== "ready");
+    li.classList.toggle("failed", i === idx - 1 && s.state === "failed");
   });
   const err = document.getElementById("err");
   if (s.state === "failed") {
     err.innerHTML = "";
     const box = document.createElement("div"); box.className = "err";
-    box.textContent = `Failed at stage ${idx} (${(phases[idx - 1] || {}).name || s.stage}): ` +
-      (s.error || "Setup stopped.") +
-      (s.resumable ? " You can resume by re-entering your settings; the disk is preserved."
-                   : " This cannot be resumed automatically.");
+    box.setAttribute("role", "alert");
+    box.textContent = `Failed at stage ${idx}/${total} (${stageName}): ` +
+      (s.error || "Setup stopped.") + " " +
+      (s.resume_hint || (s.resumable
+        ? "You can resume by re-entering your settings; the disk is preserved."
+        : "This cannot be resumed automatically."));
     err.appendChild(box);
     const retryStep = (S.installMode || S.mode) === "import" ? "import" : "account";
     const f = foot(["Re-enter settings and retry", async () => { f.remove(); go(retryStep); }, true],
@@ -1197,6 +1269,6 @@ async function poll() {
   if (hashStep) { go(hashStep); return; }
   const s = await api("/api/setup/progress");
   if (s.mode === "import" || s.mode === "fresh") S.mode = s.mode;
-  if (s.state && s.state !== "idle" && s.state !== "failed" && s.state !== "ready") { S.accepted = true; go("install"); }
+  if (s.state && s.state !== "idle" && s.state !== "ready") { S.accepted = true; go("install"); }
   else go("welcome");
 })();
