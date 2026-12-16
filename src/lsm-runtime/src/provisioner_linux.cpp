@@ -1543,6 +1543,8 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     {{"guest-agent/lsm_guest_agent.m","lsm-guest-agent/lsm_guest_agent.m"},"lsm_guest_agent.m",false},
     {{"guest/lsm-session-policy.sh","lsm-guest/agent/lsm-session-policy.sh"},"lsm-session-policy.sh",false},
     {{"guest/lsm-tcc-grant.sh","lsm-guest/agent/lsm-tcc-grant.sh"},"lsm-tcc-grant.sh",false},
+    {{"guest/lsm-arm64-fixer.sh","lsm-guest/arm64/lsm-arm64-fixer.sh"},"lsm-arm64-fixer.sh",false},
+    {{"guest-agent/lsm-arm64-launcher","lsm-guest/arm64/prebuilt/lsm-arm64-launcher"},"lsm-arm64-launcher",false},
     {{"guest-agent/lsm.png","manager/lsm.png"},"lsm.png",false},
   };
   for(auto&a:assets){

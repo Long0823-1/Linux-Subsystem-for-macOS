@@ -440,6 +440,10 @@ bool prepare_fresh_install_payload(const std::string& root,
         {"lsm-guest-agent/prebuilt/lsm-guest-agent", "lsm-guest-agent", false},
         {"guest-agent/lsm-guest-agent-legacy", "lsm-guest-agent-legacy", false},
         {"lsm-guest-agent/prebuilt/lsm-guest-agent-legacy", "lsm-guest-agent-legacy", false},
+        {"guest/lsm-arm64-fixer.sh", "lsm-arm64-fixer.sh", false},
+        {"lsm-guest/arm64/lsm-arm64-fixer.sh", "lsm-arm64-fixer.sh", false},
+        {"guest-agent/lsm-arm64-launcher", "lsm-arm64-launcher", false},
+        {"lsm-guest/arm64/prebuilt/lsm-arm64-launcher", "lsm-arm64-launcher", false},
     };
     bool have_offline = false;
     for (auto& a : assets) {
@@ -485,7 +489,8 @@ void erase_fresh_install_payload(const std::string& root) {
                              "lsm-offline-setup.sh", "lsm-session-policy.sh",
                              "lsm_guest_agent.m", "com.lsm.guestagent.plist",
                              "install-in-guest-linux.sh", "lsm-guest-agent",
-                             "lsm-guest-agent-legacy",
+                             "lsm-guest-agent-legacy", "lsm-arm64-fixer.sh",
+                             "lsm-arm64-launcher",
                              "lsm-tcc-grant.sh", "Info.plist", "lsm.png"})
         secure_erase_file(dir / name);
     std::error_code ec;

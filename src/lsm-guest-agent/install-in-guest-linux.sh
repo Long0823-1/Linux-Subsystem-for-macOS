@@ -612,6 +612,47 @@ if [ -f "$HOME/.local/share/lsm/lsm-tcc-grant.sh" ]; then
 fi
 echo "screen_recording_grant=$GRANT"
 
+# arm64-only app fixer (GoldenGate): wrap arm64-only bundles so Finder /
+# LaunchServices can open them (HaoExec runs them; LaunchServices
+# refuses the bundle). No-op without /usr/libexec/hao (Tahoe).
+if [ -x /usr/libexec/hao ] && [ -f "$SCRIPT_DIR/lsm-arm64-fixer.sh" ] && \
+   [ -f "$SCRIPT_DIR/lsm-arm64-launcher" ]; then
+  echo "==> Installing arm64-only app fixer (Finder/open support)..."
+  mkdir -p "$STATE_DIR" "$HOME/Library/LaunchAgents" "$HOME/Applications"
+  cp "$SCRIPT_DIR/lsm-arm64-fixer.sh" "$STATE_DIR/lsm-arm64-fixer.sh"
+  cp "$SCRIPT_DIR/lsm-arm64-launcher" "$STATE_DIR/lsm-arm64-launcher"
+  chmod 755 "$STATE_DIR/lsm-arm64-fixer.sh" "$STATE_DIR/lsm-arm64-launcher"
+  cat > "$STAGE/com.lsm.arm64-fixer.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.arm64-fixer</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>$STATE_DIR/lsm-arm64-fixer.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>WatchPaths</key><array>
+    <string>/Applications</string>
+    <string>$HOME/Applications</string>
+  </array>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>
+EOF
+  FIXER_PLIST="$HOME/Library/LaunchAgents/com.lsm.arm64-fixer.plist"
+  if [ -f "$FIXER_PLIST" ] && cmp -s "$STAGE/com.lsm.arm64-fixer.plist" "$FIXER_PLIST"; then
+    "$LAUNCHCTL" kickstart -k "gui/$(id -u)/com.lsm.arm64-fixer" >/dev/null 2>&1 || \
+      "$LAUNCHCTL" bootstrap "gui/$(id -u)" "$FIXER_PLIST" 2>/dev/null || true
+  else
+    cp "$STAGE/com.lsm.arm64-fixer.plist" "$FIXER_PLIST"
+    "$LAUNCHCTL" bootout "gui/$(id -u)/com.lsm.arm64-fixer" >/dev/null 2>&1 || true
+    "$LAUNCHCTL" bootstrap "gui/$(id -u)" "$FIXER_PLIST" 2>/dev/null || \
+      "$LAUNCHCTL" load -w "$FIXER_PLIST" 2>/dev/null || true
+  fi
+  sh "$STATE_DIR/lsm-arm64-fixer.sh" || true
+  echo "arm64_fixer=installed"
+fi
 echo "==> Guest agent installed. It listens on TCP 4445 for the Linux host."
 if [ "$GRANT" != granted ]; then
   echo "    Screen Recording is not granted yet. LSM grants it automatically"

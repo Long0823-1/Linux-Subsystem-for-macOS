@@ -762,7 +762,7 @@ cat > "$H/Library/LaunchAgents/com.lsm.keepawake.plist" <<'EOF'
 </dict></plist>
 EOF
 mkdir -p "$H/.local/share/lsm/guest-agent"
-for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png; do
+for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png lsm-arm64-fixer.sh lsm-arm64-launcher; do
     [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f"
 done
 [ -f "$P/lsm-session-policy.sh" ] && cp "$P/lsm-session-policy.sh" "$H/.local/share/lsm/lsm-session-policy.sh"
@@ -822,6 +822,36 @@ PLIST
     # temporary csr-active-config=0x02 boot, lsm-tcc-grant.sh writes the
     # row with the correct csreq, csr restored. See lsm-tcc-grant.sh.
     log "screen recording grant deferred to host TCC auto-grant after first boot"
+fi
+# arm64-only app fixer (GoldenGate): LaunchServices refuses arm64-only
+# bundles on this x86_64 guest even though HaoExec runs them. The fixer
+# wraps such apps with an x86_64 launcher stub; the watcher re-runs it
+# when /Applications changes and periodically (app updates). The fixer
+# itself is a no-op without /usr/libexec/hao, so this is safe on Tahoe.
+if [ -f "$P/lsm-arm64-fixer.sh" ] && [ -f "$P/lsm-arm64-launcher" ]; then
+    cp "$P/lsm-arm64-fixer.sh" "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh"
+    cp "$P/lsm-arm64-launcher" "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher"
+    chmod 755 "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" \
+              "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher"
+    cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.arm64-fixer</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>/Users/$U/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>WatchPaths</key><array>
+    <string>/Applications</string>
+    <string>/Users/$U/Applications</string>
+  </array>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>
+EOF
+    log "arm64-only app fixer + watcher installed"
 fi
 # Power policy daemon: PowerManagement defaults alone left powernap=1 on
 # the measured guest; only pmset -a powernap 0 persisted. This daemon

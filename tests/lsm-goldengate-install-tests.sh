@@ -166,10 +166,12 @@ if PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
 fi
 grep -qi 'stale' "$TMP/stale.log" || fail "stale kit reason missing"
 python3 "$SHARE/goldengate-kit-check.py" --installer \
-  "$ROOT/goldengate/installer.img" --write-manifest >/dev/null \
-  || fail "kit manifest write"
-python3 "$SHARE/goldengate-kit-check.py" --installer \
-  "$ROOT/goldengate/installer.img" >/dev/null || fail "fresh kit rejected"
+  "$ROOT/goldengate/installer.img" --write-manifest \
+  --hao-runtime-commit d25585f7d4ad1215953fc0ee2fe9876c339e5944 \
+  >/dev/null || fail "kit manifest write"
+LSM_GG_HAO_CHECK=0 python3 "$SHARE/goldengate-kit-check.py" \
+  --installer "$ROOT/goldengate/installer.img" >/dev/null \
+  || fail "fresh kit rejected"
 printf 'name = "Existing"\n[network]\nssh_port = 2222\n' \
   > "$ROOT/runtime/reims-ctl/vms/Existing/vm.toml"
 printf '[[vm]]\nname = "Existing"\ndir = "%s"\n' \

@@ -17,6 +17,16 @@ Freshness is recorded in a sidecar "<image>.kit.json" written at
 pack time and checked against image size+mtime -- never by
 hashing the ~82 GiB image.
 
+The manifest also records the hao-runtime commit the kit's payload
+was built from. Every check compares it with the upstream
+lythka/hao-runtime HEAD (git ls-remote): a newer upstream makes
+the kit stale, so a Golden Gate install never silently keeps
+using an old pinned hao-runtime. Rebuilding (payload regeneration
+in a Tahoe guest + kit repack) is the update path; LSM runs
+LSM_GG_KIT_UPDATE_CMD automatically when configured. Offline
+checks warn and proceed. LSM_GG_HAO_CHECK=0 disables the upstream
+comparison; LSM_GG_HAO_RUNTIME_REPO overrides the upstream URL.
+
   goldengate-kit-check.py --installer IMG [--check]
       exit 0 fresh, 3 stale/missing (reason + rebuild steps)
   goldengate-kit-check.py --installer IMG --write-manifest
@@ -29,22 +39,46 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 KIT_PROTOCOL = 3
+HAO_RUNTIME_REPO = os.environ.get(
+    "LSM_GG_HAO_RUNTIME_REPO", "https://github.com/lythka/hao-runtime")
 REBUILD = (
     "Rebuild the Golden Gate installer image with the current kit "
-    "(ARM-Support repo: fetch-inputs.py, stage the hao-kit in a Tahoe "
-    "guest, build-installer-kit.py --recovery-only, then "
+    "and the latest hao-runtime (ARM-Support repo: "
+    "scripts/check-hao-runtime.sh, regenerate the hao payload from "
+    "the new hao-runtime in a Tahoe guest, fetch-inputs.py, stage "
+    "the hao-kit, build-installer-kit.py --recovery-only, then "
     "pack-installer-image.py --split-oversize), write its manifest "
-    "with goldengate-kit-check.py --write-manifest, then retry. "
+    "with goldengate-kit-check.py --write-manifest "
+    "--hao-runtime-commit <upstream HEAD>, then retry. "
     "Set LSM_GG_ALLOW_STALE_KIT=1 to proceed with the old kit anyway "
     "(account creation then runs after a Recovery restart), or set "
     "LSM_GG_KIT_UPDATE_CMD to a command that rebuilds the image and "
     "LSM will run it automatically before installing."
 )
+
+
+def upstream_hao_head():
+    """Latest hao-runtime commit upstream, or None when unreachable."""
+    if os.environ.get("LSM_GG_HAO_CHECK") == "0":
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "ls-remote", HAO_RUNTIME_REPO, "HEAD"],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    parts = out.stdout.split()
+    if parts and len(parts[0]) == 40:
+        return parts[0]
+    return None
 
 
 def manifest_path(installer):
@@ -82,7 +116,25 @@ def evaluate(installer):
     if mtime is not None and abs(mtime - int(st.st_mtime)) > 2:
         return False, ("kit manifest image_mtime does not match the "
                        "installer image (image replaced after packing?)")
-    return True, "current"
+    hao = manifest.get("hao_runtime_commit")
+    if not isinstance(hao, str) or len(hao) != 40:
+        return False, ("kit manifest does not record the hao-runtime "
+                       "commit it was built from; rebuild the kit (or, "
+                       "if the commit is known, re-record it with "
+                       "goldengate-kit-check.py --write-manifest "
+                       "--hao-runtime-commit <sha>) so hao-runtime "
+                       "freshness can be checked")
+    head = upstream_hao_head()
+    if head is None:
+        return True, (f"current (hao-runtime {hao[:12]}; upstream "
+                      "check skipped/unreachable)")
+    if head != hao:
+        return False, (f"hao-runtime {hao[:12]} in the kit is older "
+                       f"than upstream {head[:12]} "
+                       f"({HAO_RUNTIME_REPO}); rebuild the kit with "
+                       "the new hao-runtime instead of installing "
+                       "with the old pinned one")
+    return True, f"current (hao-runtime {hao[:12]} = upstream HEAD)"
 
 
 def sha256_of(path):
@@ -93,7 +145,7 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def write_manifest(installer, repo):
+def write_manifest(installer, repo, hao_commit=""):
     installer = Path(installer)
     if not installer.is_file():
         print(f"installer image not found: {installer}", file=sys.stderr)
@@ -106,6 +158,11 @@ def write_manifest(installer, repo):
         "image_mtime": int(st.st_mtime),
         "built_at": int(time.time()),
     }
+    hao_commit = (hao_commit
+                  or os.environ.get("LSM_GG_HAO_RUNTIME_COMMIT", ""))
+    if hao_commit:
+        manifest["hao_runtime_commit"] = hao_commit
+        manifest["hao_runtime_upstream"] = HAO_RUNTIME_REPO
     if repo:
         for name in ("recovery-install.sh", "gg-run.sh"):
             for cand in (Path(repo) / "scripts" / name, Path(repo) / name):
@@ -117,7 +174,9 @@ def write_manifest(installer, repo):
     tmp = Path(str(mp) + ".tmp")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n")
     tmp.replace(mp)
-    print(f"kit manifest written: {mp} (protocol {KIT_PROTOCOL})")
+    print(f"kit manifest written: {mp} (protocol {KIT_PROTOCOL}"
+          + (f", hao-runtime {hao_commit[:12]}" if hao_commit else
+             ", WARNING: no hao-runtime commit recorded") + ")")
     return 0
 
 
@@ -129,12 +188,16 @@ def main(argv=None):
     p.add_argument("--write-manifest", action="store_true")
     p.add_argument("--repo", default=os.environ.get("LSM_GG_REPO", ""),
                    help="ARM-Support repo, for script hashes")
+    p.add_argument("--hao-runtime-commit", default="",
+                   help="hao-runtime commit the kit payload was built "
+                        "from (recorded in the manifest)")
     args = p.parse_args(argv)
     if args.write_manifest:
-        return write_manifest(args.installer, args.repo)
+        return write_manifest(args.installer, args.repo,
+                              args.hao_runtime_commit)
     fresh, reason = evaluate(args.installer)
     if fresh:
-        print(f"Golden Gate installer kit: current ({args.installer})")
+        print(f"Golden Gate installer kit: {reason} ({args.installer})")
         return 0
     print(f"Golden Gate installer kit is stale: {reason}",
           file=sys.stderr)

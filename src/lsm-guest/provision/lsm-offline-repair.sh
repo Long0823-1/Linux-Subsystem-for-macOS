@@ -153,7 +153,8 @@ mkdir -p "$BACKUP" 2>/dev/null || BACKUP=""
 mkdir -p "$H/.local/share/lsm/guest-agent" "$H/Library/LaunchAgents" "$H/.ssh"
 for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m \
          com.lsm.guestagent.plist install-in-guest-linux.sh \
-         lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png VERSION.txt; do
+         lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png VERSION.txt \
+         lsm-arm64-fixer.sh lsm-arm64-launcher; do
   [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f" 2>/dev/null || true
 done
 [ -f "$H/.local/share/lsm/guest-agent/lsm-session-policy.sh" ] && \
@@ -797,6 +798,31 @@ else
   RESULT_TCC=grant-failed
 fi
 
+# arm64-only app fixer watcher (GoldenGate; fixer no-ops without hao).
+if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ] && \
+   [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" ]; then
+  chmod 755 "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" \
+            "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" 2>/dev/null || true
+  cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.arm64-fixer</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>/Users/$U/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>WatchPaths</key><array>
+    <string>/Applications</string>
+    <string>/Users/$U/Applications</string>
+  </array>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>
+EOF
+  log "arm64-only app fixer + watcher installed"
+fi
 chown -R "$UID_:20" "$H/.local/share/lsm" 2>/dev/null || true
 write_result
 log "repair done: user=$RESULT_USER agent_updated=$RESULT_AGENT_UPDATED tcc=$RESULT_TCC ssh=$RESULT_SSH btm_mcx=$RESULT_BTM_MCX"

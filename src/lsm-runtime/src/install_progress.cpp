@@ -209,6 +209,18 @@ KitFreshness evaluate_kit_manifest(const std::string& manifest_text,
                      "image (image replaced after packing?)";
         return out;
     }
+    // The manifest must record which hao-runtime the payload was
+    // built from; goldengate-kit-check.py compares it with the
+    // upstream HEAD on every install so an old pinned hao-runtime
+    // is never used silently. Presence is mirrored here (the
+    // network comparison lives in the checker script).
+    out.hao_runtime_commit =
+        manifest_value(manifest_text, "hao_runtime_commit");
+    if (out.hao_runtime_commit.size() != 40) {
+        out.reason = "kit manifest does not record the hao-runtime "
+                     "commit it was built from";
+        return out;
+    }
     out.fresh = true;
     out.reason = "current";
     out.resume_hint.clear();

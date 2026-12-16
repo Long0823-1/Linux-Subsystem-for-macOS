@@ -1571,8 +1571,15 @@ int main(){
    CHECK(!stale.fresh&&stale.protocol==0&&!stale.resume_hint.empty());
    std::string manifest="{\"kit_protocol\":3,"
        "\"account_before_unmount\":true,\"image_size\":100,"
-       "\"image_mtime\":1000}";
+       "\"image_mtime\":1000,\"hao_runtime_commit\":"
+       "\"d25585f7d4ad1215953fc0ee2fe9876c339e5944\"}";
    CHECK(evaluate_kit_manifest(manifest,100,1000).fresh);
+   CHECK(evaluate_kit_manifest(manifest,100,1000).hao_runtime_commit==
+       "d25585f7d4ad1215953fc0ee2fe9876c339e5944");
+   // No recorded hao-runtime commit: stale (freshness unverifiable).
+   CHECK(!evaluate_kit_manifest(
+       "{\"kit_protocol\":3,\"account_before_unmount\":true}",
+       100,1000).fresh);
    CHECK(!evaluate_kit_manifest(manifest,101,1000).fresh);
    CHECK(!evaluate_kit_manifest(
        "{\"kit_protocol\":2,\"account_before_unmount\":true}",100,1000).fresh);

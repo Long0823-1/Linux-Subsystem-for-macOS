@@ -79,6 +79,7 @@ InstallResources choose_install_resources(unsigned host_threads,
 struct KitFreshness {
     bool fresh = false;
     int protocol = 0;
+    std::string hao_runtime_commit;  // recorded in the manifest
     std::string reason;       // why stale, or "current" when fresh
     std::string resume_hint;  // operator action that unblocks it
 };
