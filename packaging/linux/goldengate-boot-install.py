@@ -123,6 +123,21 @@ def classify_account(text):
     return None
 
 
+def recovery_screen(text):
+    """Identify the Recovery pane before sending keyboard input."""
+    t = (text or "").lower()
+    if any(s in t for s in ("disk utility", "reinstall macos",
+                             "restore from time machine",
+                             "ディスクユーティリティ", "再インストール",
+                             "time machine から復元")):
+        return "utilities"
+    if any(s in t for s in ("choose a language", "select a language",
+                             "select your language", "english",
+                             "言語を選択", "主に日本語")):
+        return "language"
+    return None
+
+
 _OCR_LANG = None
 
 
@@ -144,8 +159,12 @@ def ocr_language(exe):
             langs = [ln.strip() for ln in out.splitlines()[1:] if ln.strip()]
         except (OSError, subprocess.TimeoutExpired):
             langs = []
-        if "eng" in langs:
+        if "eng" in langs and "jpn" in langs:
+            _OCR_LANG = "eng+jpn"
+        elif "eng" in langs:
             _OCR_LANG = "eng"
+        elif "jpn" in langs:
+            _OCR_LANG = "jpn"
         else:
             _OCR_LANG = next((l for l in langs if l != "osd"), "")
     return _OCR_LANG
@@ -633,16 +652,23 @@ class Driver:
                          allow_dark=True)
         self.key("ret", 300)
         # Language picker / Recovery UI.
-        self.wait_screen("b-lang", min_wait=15, timeout=210,
-                         ocr_markers=("English", "Utilities",
-                                      "macOS Recovery"))
-        self.key("ret", 200)
+        markers = ("English", "Choose a language", "Disk Utility",
+                   "Reinstall macOS", "Restore from Time Machine",
+                   "ディスクユーティリティ", "再インストール",
+                   "言語を選択", "主に日本語")
+        pane = self.wait_screen("b-lang", min_wait=15, timeout=210,
+                                ocr_markers=markers)
+        screen = recovery_screen(pane)
+        if screen == "language":
+            self.key("ret", 200)
+        elif screen != "utilities":
+            raise RuntimeError("Unrecognized Recovery screen; check OCR language data")
         # OCR reads the menu as "Utiities"; the window body text
         # is the reliable marker (measured 2026-12-15).
-        self.wait_screen("c-util", min_wait=5, timeout=120,
-                         ocr_markers=("Restore from Time Machine",
-                                      "Reinstall macOS", "Disk Utility",
-                                      "Utilities", "macOS Recovery"))
+        pane = self.wait_screen("c-util", min_wait=5, timeout=120,
+                                ocr_markers=markers)
+        if recovery_screen(pane) != "utilities":
+            raise RuntimeError("Recovery utilities not recognized; check OCR language data")
         progress("recovery", "Opening Recovery Terminal",
                  input_locked=locked, qemu_visible=visible)
         if self.physical_input_allowed():
@@ -654,8 +680,11 @@ class Driver:
             self.key("esc", 150)
             time.sleep(0.5 * scale)
             self.key_combo(["shift", "meta_l", "t"], 150)
-        self.wait_screen("e-term", min_wait=2, timeout=30,
-                         ocr_markers=("Terminal", "bash-3.2"))
+        terminal_markers = ("Terminal", "bash-3.2", "ターミナル")
+        pane = self.wait_screen("e-term", min_wait=2, timeout=30,
+                                ocr_markers=terminal_markers)
+        if not any(m.lower() in pane.lower() for m in terminal_markers):
+            raise RuntimeError("Recovery Terminal not recognized; check OCR language data")
         self.type_text("diskutil list\n")
         self.wait(1.5 * scale)
         self.shot("f-diskutil")
