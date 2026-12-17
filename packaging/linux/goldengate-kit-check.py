@@ -124,17 +124,32 @@ def evaluate(installer):
                        "goldengate-kit-check.py --write-manifest "
                        "--hao-runtime-commit <sha>) so hao-runtime "
                        "freshness can be checked")
+    # Guest hao-embed toolchain freshness: stubs must be built by the
+    # same hao-runtime commit that runs them. A recorded toolchain
+    # commit differing from the payload commit is stale; an absent
+    # one means the kit predates the toolchain (preparer will hold
+    # entitlement apps) and is reported, not silently accepted.
+    embed_commit = manifest.get("hao_embed_toolchain_commit")
+    if embed_commit is not None and embed_commit != hao:
+        return False, (f"hao-embed toolchain commit {str(embed_commit)[:12]} "
+                       f"differs from kit hao-runtime {hao[:12]}; rebuild "
+                       "the toolchain (fetch-hao-embed-toolchain.sh) and "
+                       "repack so stubs match the running hao-runtime")
     head = upstream_hao_head()
+    toolchain_note = ("" if embed_commit else
+                      "; hao-embed toolchain not recorded in kit "
+                      "(arm64 preparer will hold entitlement apps)")
     if head is None:
         return True, (f"current (hao-runtime {hao[:12]}; upstream "
-                      "check skipped/unreachable)")
+                      f"check skipped/unreachable){toolchain_note}")
     if head != hao:
         return False, (f"hao-runtime {hao[:12]} in the kit is older "
                        f"than upstream {head[:12]} "
                        f"({HAO_RUNTIME_REPO}); rebuild the kit with "
                        "the new hao-runtime instead of installing "
                        "with the old pinned one")
-    return True, f"current (hao-runtime {hao[:12]} = upstream HEAD)"
+    return True, (f"current (hao-runtime {hao[:12]} = upstream HEAD)"
+                  f"{toolchain_note}")
 
 
 def sha256_of(path):
@@ -145,7 +160,7 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def write_manifest(installer, repo, hao_commit=""):
+def write_manifest(installer, repo, hao_commit="", embed_commit=""):
     installer = Path(installer)
     if not installer.is_file():
         print(f"installer image not found: {installer}", file=sys.stderr)
@@ -163,6 +178,10 @@ def write_manifest(installer, repo, hao_commit=""):
     if hao_commit:
         manifest["hao_runtime_commit"] = hao_commit
         manifest["hao_runtime_upstream"] = HAO_RUNTIME_REPO
+    embed_commit = (embed_commit
+                    or os.environ.get("LSM_GG_HAO_EMBED_TOOLCHAIN_COMMIT", ""))
+    if embed_commit:
+        manifest["hao_embed_toolchain_commit"] = embed_commit
     if repo:
         for name in ("recovery-install.sh", "gg-run.sh"):
             for cand in (Path(repo) / "scripts" / name, Path(repo) / name):
@@ -191,10 +210,15 @@ def main(argv=None):
     p.add_argument("--hao-runtime-commit", default="",
                    help="hao-runtime commit the kit payload was built "
                         "from (recorded in the manifest)")
+    p.add_argument("--hao-embed-toolchain-commit", default="",
+                   help="hao-runtime commit the guest hao-embed "
+                        "toolchain was built from; must equal "
+                        "--hao-runtime-commit (freshness gate)")
     args = p.parse_args(argv)
     if args.write_manifest:
         return write_manifest(args.installer, args.repo,
-                              args.hao_runtime_commit)
+                              args.hao_runtime_commit,
+                              args.hao_embed_toolchain_commit)
     fresh, reason = evaluate(args.installer)
     if fresh:
         print(f"Golden Gate installer kit: {reason} ({args.installer})")

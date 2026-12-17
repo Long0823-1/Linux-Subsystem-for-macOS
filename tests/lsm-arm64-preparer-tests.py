@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Unit tests for the arm64 preparer/watcher/common logic.
+
+Synthetic Mach-O bundles + a fake codesign/hao-embed runner; no macOS
+required. Covers: nested member discovery, embed order (nested ->
+CodeResources fat-DR update -> main), no post-embed re-sign, arm
+cdhash invariant, registry validation, fallback policy, quarantine
+approval binding, TCC grant migration (existing rows only), revert,
+path policy, and the clang->ld64.lld shim translation.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARM64_DIR = os.path.join(ROOT, "src/lsm-guest/arm64")
+sys.path.insert(0, ARM64_DIR)
+import lsm_arm64_common as C  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="lsm-arm64-test-")
+APPS = os.path.join(TMP, "Applications")
+STATE = os.path.join(TMP, "state")
+TOOLCHAIN = os.path.join(TMP, "toolchain")
+CACHE = os.path.join(TMP, "cache")
+os.makedirs(APPS); os.makedirs(STATE); os.makedirs(CACHE)
+os.environ.update({
+    "LSM_ARM64_STATE_DIR": STATE,
+    "LSM_ARM64_ALLOWED_ROOTS": APPS,
+    "LSM_ARM64_TOOLCHAIN": TOOLCHAIN,
+    "LSM_ARM64_X86_CACHE": CACHE,
+    "LSM_ARM64_TCC_DB": os.path.join(TMP, "TCC.db"),
+    "LSM_ARM64_FORCE": "1",
+})
+
+
+def load_module(name, path):
+    from importlib.machinery import SourceFileLoader
+    spec = importlib.util.spec_from_loader(
+        name, SourceFileLoader(name, path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+P = load_module("lsm_arm64_preparer",
+                os.path.join(ARM64_DIR, "lsm-arm64-preparer.py"))
+W = load_module("lsm_arm64_watcher",
+                os.path.join(ARM64_DIR, "lsm-arm64-watcher.py"))
+
+
+def thin_macho(cputype, tag):
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 0, 2, 1, 24, 0, 0)
+    # magic bytes must be cf fa ed fe (little-endian thin 64)
+    hdr = b"\xcf\xfa\xed\xfe" + hdr[4:]
+    lc_main = struct.pack("<IIQQ", 0x80000028, 24, 0, 0)
+    return hdr + lc_main + tag.encode() + b"\x00" * 64
+
+
+def arm_exe(tag):
+    return thin_macho(0x0100000C, tag)
+
+
+def make_fat(orig_arm):
+    record = b"haoslice\x01\x01\x00\x00" + hashlib.sha1(orig_arm).digest()
+    stub = thin_macho(0x01000007, "stub") + record
+    header_size = 8 + 2 * 20
+    off1 = header_size
+    off2 = off1 + len(stub)
+    fat = struct.pack(">II", 0xCAFEBABE, 2)
+    fat += struct.pack(">IIIII", 0x01000007, 0, off1, len(stub), 0)
+    fat += struct.pack(">IIIII", 0x0100000C, 0, off2, len(orig_arm), 0)
+    return fat + stub + orig_arm
+
+
+def write(path, data, mode=0o755):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, mode)
+
+
+def make_app(name="Test.app", ent_tag="main"):
+    app = os.path.join(APPS, name)
+    if os.path.isdir(app):
+        shutil.rmtree(app)
+    contents = os.path.join(app, "Contents")
+    write(os.path.join(contents, "Info.plist"), plistlib.dumps({
+        "CFBundleExecutable": "Test",
+        "CFBundleIdentifier": "com.example.test"}), 0o644)
+    members = {
+        "Contents/MacOS/Test": arm_exe("main-" + ent_tag),
+        "Contents/Helpers/helper": arm_exe("helper"),
+        "Contents/PlugIns/X.appex/Contents/MacOS/X": arm_exe("appex"),
+        "Contents/XPCServices/Y.xpc/Contents/MacOS/Y": arm_exe("xpc"),
+        "Contents/Library/LoginItems/Login.app/Contents/MacOS/Login":
+            arm_exe("login"),
+    }
+    for rel, data in members.items():
+        write(os.path.join(app, rel), data)
+    for sub, exe in (("PlugIns/X.appex", "X"), ("XPCServices/Y.xpc", "Y"),
+                     ("Library/LoginItems/Login.app", "Login")):
+        write(os.path.join(contents, sub, "Contents/Info.plist"),
+              plistlib.dumps({"CFBundleExecutable": exe,
+                              "CFBundleIdentifier": "com.example." + exe}),
+              0o644)
+    files2 = {}
+    for rel in members:
+        if rel == "Contents/MacOS/Test":
+            continue
+        key = rel[len("Contents/"):]
+        files2[key] = {
+            "hash": hashlib.sha1(b"old").digest(),
+            "hash2": hashlib.sha256(b"old").digest(),
+            "requirement": 'cdhash H"' + "0" * 40 + '"',
+        }
+    write(os.path.join(contents, "_CodeSignature/CodeResources"),
+          plistlib.dumps({"files2": files2, "rules2": {}}), 0o644)
+    return app, members
+
+
+def install_fake_toolchain():
+    for rel in P.TOOLCHAIN_FILES:
+        if rel == "toolchain.json":
+            continue
+        write(os.path.join(TOOLCHAIN, rel), b"fake\n")
+    write(os.path.join(TOOLCHAIN, "toolchain.json"),
+          json.dumps({"hao_runtime_commit": "a" * 40}).encode(), 0o644)
+
+
+class FakeRunner(P.Runner):
+    def __init__(self):
+        self.ent = {"com.apple.security.app-sandbox": True,
+                    "com.apple.security.application-groups":
+                        ["TEAM123.com.example.test"]}
+        self.anchor = "trusted"
+        self.embed_order = []
+        self.force_sign_calls = []
+        self.quarantine = None
+        self.tcc_updates = []
+        self.tcc_rows = [("kTCCServiceCamera", "com.example.test", "0")]
+
+    def run(self, argv, env=None):
+        if argv[:2] == ["codesign", "--force"]:
+            self.force_sign_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if argv[:2] == ["xattr", "-p"] and self.quarantine:
+            return subprocess.CompletedProcess(argv, 0, self.quarantine, b"")
+        if argv[:2] == ["xattr", "-dr"]:
+            self.quarantine = None
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return subprocess.CompletedProcess(argv, 1, b"", b"fake")
+
+    def _slice_cdhash(self, path, arch):
+        with open(path, "rb") as f:
+            data = f.read()
+        for sl in C.macho_slices(data):
+            if sl.arch == arch:
+                return hashlib.sha1(C.slice_bytes(data, sl)).hexdigest()
+        return hashlib.sha1(data).hexdigest()
+
+    def codesign_info(self, path, arch):
+        info = {"identifier": "com.example.test",
+                "cdhash": self._slice_cdhash(path, arch),
+                "authorities": []}
+        if self.anchor == "trusted":
+            info["team"] = "TEAM123"
+            info["authorities"] = ["Developer ID Application: Example"]
+        else:
+            info["team"] = "not set"
+        return info
+
+    def codesign_verify(self, path, arch, requirement=None):
+        if requirement is None:
+            return True  # stub signature itself is well-formed
+        return self.anchor == "trusted"
+
+    def entitlements(self, path, arch):
+        ent = dict(self.ent)
+        if arch == "x86_64":
+            ent["com.apple.security.cs.allow-jit"] = True
+            ent["com.apple.security.cs.disable-library-validation"] = True
+        return ent
+
+    def embed(self, snapshot_path, out_path):
+        with open(snapshot_path, "rb") as f:
+            data = f.read()
+        tag = data[56:80].split(b"\x00")[0].decode()
+        self.embed_order.append(tag)
+        with open(out_path, "wb") as f:
+            f.write(make_fat(data))
+        return True, "embedded"
+
+    def csreq_hex(self, requirement):
+        self.last_requirement = requirement
+        return "deadbeef"
+
+    def sqlite(self, db, sql):
+        if "PRAGMA" in sql:
+            return "0|service|TEXT\n1|client|TEXT\n2|client_type|INT\n" \
+                   "3|csreq|BLOB\n4|auth_value|INT\n" \
+                   "5|indirect_object_identifier|TEXT\n6|last_modified|INT\n"
+        if sql.startswith("SELECT"):
+            return "".join("|".join(r) + "\n" for r in self.tcc_rows)
+        self.tcc_updates.append(sql)
+        return ""
+
+
+class PreparerTest(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(STATE, ignore_errors=True)
+        os.makedirs(STATE)
+        os.chmod(STATE, 0o755)
+        install_fake_toolchain()
+        self.fake = FakeRunner()
+        P.RUNNER = self.fake
+        os.environ.pop("LSM_ARM64_RENAME_FALLBACK", None)
+        # TCC.db presence toggles migration; default present.
+        write(os.path.join(TMP, "TCC.db"), b"fake", 0o644)
+
+    def test_discover_and_prepare_order_and_registry(self):
+        app, members = make_app()
+        kinds = {m.kind for m in C.discover_members(app)}
+        self.assertEqual(kinds, {"main", "helper", "appex", "xpc",
+                                 "login-item"})
+        result = P.prepare(app)
+        self.assertEqual(result["status"], "embedded")
+        # Nested embedded before main; no post-embed re-sign anywhere.
+        self.assertEqual(self.fake.embed_order[-1], "main-main")
+        self.assertEqual(set(self.fake.embed_order[:-1]),
+                         {"helper", "appex", "xpc", "login"})
+        self.assertEqual(self.fake.force_sign_calls, [])
+        # CodeResources: fat DR requirement + updated hashes.
+        with open(os.path.join(
+                app, "Contents/_CodeSignature/CodeResources"), "rb") as f:
+            cr = plistlib.load(f)
+        entry = cr["files2"]["Helpers/helper"]
+        self.assertRegex(
+            entry["requirement"],
+            r'^\(cdhash H"[0-9a-f]{40}" or cdhash H"[0-9a-f]{40}"\)$')
+        with open(os.path.join(app, "Contents/Helpers/helper"), "rb") as f:
+            helper_bytes = f.read()
+        self.assertEqual(entry["hash2"],
+                         hashlib.sha256(helper_bytes).digest())
+        # Registry rows for every member, stub != arm, team recorded.
+        with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
+            rows = C.parse_registry(f.read())
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(r["team_id"] == "TEAM123" for r in rows))
+        # TCC: only the pre-existing granted row updated, no INSERT.
+        self.assertEqual(len(self.fake.tcc_updates), 1)
+        self.assertIn("UPDATE access SET csreq=X'deadbeef'",
+                      self.fake.tcc_updates[0])
+        self.assertNotIn("INSERT", self.fake.tcc_updates[0])
+        self.assertRegex(self.fake.last_requirement,
+                         r'^\(cdhash H".+" or cdhash H".+"\)$')
+        # Idempotent second prepare.
+        self.assertEqual(P.prepare(app)["detail"], "already current")
+        # Watcher sees embedded.
+        self.assertEqual(W.classify_app(app)[0], "embedded")
+
+    def test_revert_restores_originals(self):
+        app, members = make_app()
+        P.prepare(app)
+        P.revert(app)
+        for rel, data in members.items():
+            with open(os.path.join(app, rel), "rb") as f:
+                self.assertEqual(f.read(), data, rel)
+        with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
+            self.assertEqual(C.parse_registry(f.read()), [])
+
+    def test_toolchain_missing_holds_entitlement_app(self):
+        app, members = make_app()
+        os.unlink(os.path.join(TOOLCHAIN, "build/hao-stub"))
+        with self.assertRaises(P.Hold):
+            P.prepare(app)
+        with open(os.path.join(app, "Contents/MacOS/Test"), "rb") as f:
+            self.assertEqual(f.read(), members["Contents/MacOS/Test"])
+        st = P.status([app])["bundles"][app]
+        self.assertEqual(st["status"], "held")
+        self.assertIn("refusing to drop entitlements", st["hold_reason"])
+
+    def test_rename_fallback_only_opt_in_entitlement_less(self):
+        app, _ = make_app()
+        self.fake.ent = {}
+        os.unlink(os.path.join(TOOLCHAIN, "build/hao-stub"))
+        with self.assertRaises(P.Hold):  # not opted in
+            P.prepare(app)
+        launcher = os.path.join(TMP, "launcher")
+        write(launcher, thin_macho(0x01000007, "launcher"))
+        os.environ["LSM_ARM64_RENAME_FALLBACK"] = "1"
+        os.environ["LSM_ARM64_LAUNCHER"] = launcher
+        try:
+            self.assertEqual(P.prepare(app)["status"], "rename-fallback")
+        finally:
+            os.environ.pop("LSM_ARM64_RENAME_FALLBACK", None)
+        # Entitlement-claiming app never rename-fallbacks, even opted in.
+        app2, _ = make_app("Other.app")
+        self.fake.ent = {"com.apple.security.app-sandbox": True}
+        os.environ["LSM_ARM64_RENAME_FALLBACK"] = "1"
+        try:
+            with self.assertRaises(P.Hold):
+                P.prepare(app2)
+        finally:
+            os.environ.pop("LSM_ARM64_RENAME_FALLBACK", None)
+
+    def test_quarantine_approval_binding(self):
+        app, _ = make_app()
+        self.fake.quarantine = b"0083;00000000;Safari;"
+        with self.assertRaises(P.Hold):
+            P.prepare(app)
+        self.assertEqual(P.status([app])["bundles"][app]["status"],
+                         "quarantine-pending")
+        P.approve_quarantine(app)
+        self.assertEqual(P.prepare(app)["status"], "embedded")
+        self.assertIsNone(self.fake.quarantine)  # cleared under record
+
+    def test_adhoc_restricted_refused(self):
+        app, _ = make_app()
+        self.fake.anchor = "adhoc"
+        with self.assertRaises(P.Hold):
+            P.prepare(app)
+
+    def test_path_policy(self):
+        app, _ = make_app()
+        link = os.path.join(APPS, "Link.app")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(app, link)
+        with self.assertRaises(P.Hold):
+            P.prepare(link)
+        with self.assertRaises(P.Hold):
+            P.prepare("/etc/passwd.app")
+        with self.assertRaises(P.Hold):
+            P.prepare(APPS + "/../Applications/Test.app")
+
+    def test_update_reembed_bumps_generation(self):
+        app, _ = make_app()
+        P.prepare(app)
+        # Updater replaces main with a fresh arm64-only build.
+        write(os.path.join(app, "Contents/MacOS/Test"), arm_exe("main-v2"))
+        result = P.prepare(app)
+        self.assertEqual(result["generation"], 2)
+        with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
+            rows = C.parse_registry(f.read())
+        self.assertTrue(all(r["generation"] == "2" for r in rows))
+
+    def test_symlinked_contents_not_followed(self):
+        app, members = make_app()
+        outside = os.path.join(TMP, "Outside.app")
+        if os.path.isdir(outside):
+            shutil.rmtree(outside)
+        shutil.copytree(app, outside)
+        shutil.rmtree(os.path.join(app, "Contents"))
+        os.symlink(os.path.join(outside, "Contents"),
+                   os.path.join(app, "Contents"))
+        self.assertEqual(C.discover_members(app), [])
+        with self.assertRaises(P.Hold):
+            P.prepare(app)
+        with open(os.path.join(outside, "Contents/MacOS/Test"), "rb") as f:
+            self.assertEqual(f.read(), members["Contents/MacOS/Test"])
+
+    def test_nested_update_after_embedded_reprepared(self):
+        app, _ = make_app()
+        P.prepare(app)
+        write(os.path.join(app, "Contents/Helpers/helper"),
+              arm_exe("helper-v2"))
+        result = P.prepare(app)
+        self.assertEqual(result["status"], "embedded")
+        self.assertEqual(result["generation"], 2)
+        with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
+            rows = C.parse_registry(f.read())
+        self.assertEqual(len(rows), 5)
+
+    def test_partial_embed_failure_keeps_rows_and_revert(self):
+        app, members = make_app()
+        orig_embed = self.fake.embed
+        calls = [0]
+
+        def flaky(snap, out):
+            calls[0] += 1
+            if calls[0] == 3:
+                return False, "boom"
+            return orig_embed(snap, out)
+        self.fake.embed = flaky
+        with self.assertRaises(P.Hold):
+            P.prepare(app)
+        st = P.status([app])["bundles"][app]
+        self.assertEqual(st["status"], "partial-embedded")
+        with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
+            self.assertEqual(len(C.parse_registry(f.read())), 2)
+        P.revert(app)
+        for rel, data in members.items():
+            with open(os.path.join(app, rel), "rb") as f:
+                self.assertEqual(f.read(), data, rel)
+
+    def test_rename_fallback_blocked_by_helper_entitlements(self):
+        # Main claims nothing, helpers claim restricted entitlements:
+        # rename fallback would re-sign the whole bundle and drop them.
+        app, _ = make_app()
+        os.unlink(os.path.join(TOOLCHAIN, "build/hao-stub"))
+        orig_ent = self.fake.entitlements
+
+        def ent(path, arch):
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"main-" in data:
+                return {}
+            return orig_ent(path, arch)
+        self.fake.entitlements = ent
+        os.environ["LSM_ARM64_RENAME_FALLBACK"] = "1"
+        try:
+            with self.assertRaises(P.Hold):
+                P.prepare(app)
+        finally:
+            os.environ.pop("LSM_ARM64_RENAME_FALLBACK", None)
+
+
+class PureLogicTest(unittest.TestCase):
+    def test_registry_validation(self):
+        row = {"stub_cdhash": "a" * 40, "arm_cdhash": "b" * 40,
+               "arch": "arm64", "executable_path": "/Applications/X.app/Contents/MacOS/X",
+               "bundle_id": "com.example.x", "signing_identifier": "com.example.x",
+               "team_id": "TEAM123", "entitlements_sha256": "-",
+               "profile_sha256": "-", "hao_runtime_commit": "c" * 40,
+               "generation": "1"}
+        C.validate_registry([row])
+        chain = dict(row, stub_cdhash="b" * 40, arm_cdhash="d" * 40,
+                     executable_path="/Applications/Y.app/Contents/MacOS/Y")
+        with self.assertRaises(C.RegistryError):
+            C.validate_registry([row, chain])
+        with self.assertRaises(C.RegistryError):
+            C.validate_registry([row, dict(row)])
+
+    def test_fallback_matrix(self):
+        self.assertEqual(C.fallback_decision("public", False, True)[0], "hold")
+        self.assertEqual(C.fallback_decision("restricted", False, True)[0], "hold")
+        self.assertEqual(C.fallback_decision("none", False, False)[0], "hold")
+        self.assertEqual(C.fallback_decision("none", False, True)[0],
+                         "rename-fallback")
+        self.assertEqual(C.fallback_decision("public", True, False)[0], "embed")
+
+
+    def test_private_entitlement_restricted_and_field_sanitize(self):
+        self.assertEqual(
+            C.classify_entitlements(
+                {"com.apple.private.foo": True}, False), "restricted")
+        self.assertEqual(
+            C.classify_entitlements(
+                {"com.apple.security.temporary-exception.files.home-relative-path.read-only": ["/"]},
+                False), "restricted")
+        self.assertEqual(C.registry_field("not set", 64), "-")
+        self.assertEqual(C.registry_field("TEAM123", 64), "TEAM123")
+        self.assertEqual(C.registry_commit("abc123"), "-")
+
+    def test_reseal_nested_bundle_requirement_only(self):
+        cr = plistlib.dumps({"files2": {
+            "PlugIns/X.appex": {"requirement": 'cdhash H"' + "0" * 40 + '"'},
+            "Helpers/helper": {"hash": b"\x00" * 20,
+                               "requirement": 'cdhash H"' + "0" * 40 + '"'}}})
+        out = C.reseal_coderesources(cr, {
+            "PlugIns/X.appex": (None, "a" * 40, "b" * 40),
+            "Helpers/helper": (b"new", "c" * 40, "d" * 40)})
+        got = plistlib.loads(out)["files2"]
+        self.assertIn("a" * 40, got["PlugIns/X.appex"]["requirement"])
+        self.assertIn("b" * 40, got["PlugIns/X.appex"]["requirement"])
+        self.assertEqual(got["Helpers/helper"]["hash"],
+                         hashlib.sha1(b"new").digest())
+
+    def test_clang_shim_translation(self):
+        shim = load_module("hao_clang_shim",
+                           os.path.join(ARM64_DIR, "toolchain/clang"))
+        args = shim.translate(
+            ["-arch", "x86_64", "-mmacosx-version-min=14.0",
+             "build/front/stub.o", "-Lbuild", "-lhao", "-lhao_identity",
+             "-lSystem", "dep0.tbd", "-Wl,-weak_library,dep1.tbd",
+             "-Wl,-no_adhoc_codesign", "-Wl,-rpath,/usr/lib/hao",
+             "-Wl,-headerpad,0x1000", "-Wl,-pagezero_size,0x100000000",
+             "-Wl,-sectcreate,__TEXT,__info_plist,/tmp/sect0",
+             "-Wl,-segprot,__DATA,rw-", "-o", "out"], "/tc")
+        self.assertEqual(args[:4],
+                         ["-platform_version", "macos", "14.0", "14.0"])
+        self.assertIn("/tc/sdk/libSystem.tbd", args)
+        self.assertIn("-weak_library", args)
+        i = args.index("-sectcreate")
+        self.assertEqual(args[i:i + 4],
+                         ["-sectcreate", "__TEXT", "__info_plist", "/tmp/sect0"])
+        with self.assertRaises(ValueError):
+            shim.translate(["-arch", "arm64"], "/tc")
+
+    def test_bind_special_slots(self):
+        # Synthetic thin Mach-O with LC_CODE_SIGNATURE + one
+        # CodeDirectory (SHA-256, 5 special slots).
+        nspecial, hash_size = 5, 32
+        hash_off = 44 + nspecial * hash_size
+        cd_len = hash_off + hash_size
+        cd = struct.pack(">9I", 0xFADE0C02, cd_len, 0x20400, 0,
+                         hash_off, 44, nspecial, 1, 0)
+        cd += bytes([hash_size, 2, 0, 12]) + b"\x00" * (cd_len - len(cd))
+        superblob = struct.pack(">III", 0xFADE0CC0, 12 + 8 + cd_len, 1)
+        superblob += struct.pack(">II", 0, 20) + cd
+        hdr = b"\xcf\xfa\xed\xfe" + struct.pack(
+            "<IIIIIII", 0x01000007, 0, 2, 1, 16, 0, 0)
+        sig_off = len(hdr) + 16
+        thin = hdr + struct.pack("<IIII", 0x1D, 16, sig_off,
+                                 len(superblob)) + superblob
+        out = C.bind_special_slots(thin, {1: b"info", 3: b"seal"})
+        cd_at = sig_off + 20
+        slot1 = out[cd_at + hash_off - hash_size:
+                    cd_at + hash_off]
+        slot3 = out[cd_at + hash_off - 3 * hash_size:
+                    cd_at + hash_off - 2 * hash_size]
+        self.assertEqual(slot1, hashlib.sha256(b"info").digest())
+        self.assertEqual(slot3, hashlib.sha256(b"seal").digest())
+        self.assertEqual(len(out), len(thin))
+        with self.assertRaises(ValueError):
+            C.bind_special_slots(thin, {9: b"x"})
+        # Unsigned thin passes through (codesign verify refuses it).
+        self.assertEqual(C.bind_special_slots(arm_exe("x"), {1: b"i"}),
+                         arm_exe("x"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

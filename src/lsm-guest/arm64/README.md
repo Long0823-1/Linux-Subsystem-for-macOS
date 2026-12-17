@@ -1,34 +1,84 @@
-# arm64-only .app support on GoldenGate
+# arm64-only .app support on GoldenGate (hao-embed方式)
 
 GoldenGate translates arm64 code (HaoExec), and direct exec of an
 arm64-only app works. LaunchServices, however, inspects the bundle's
 main executable architecture and refuses arm64-only bundles on the
-x86_64 guest: "The application cannot be opened because it has an
-incorrect executable format." Finder double-click and `open` both go
-through LaunchServices, so arm64-only apps appeared broken.
+x86_64 guest. The old fix (rename the real executable to
+`<name>.lsm-arm64`, install an x86_64 launcher stub, re-sign ad hoc
+without entitlements, clear quarantine) launched apps but dropped
+sandbox container, App Groups, Keychain groups and TCC identity.
+It is retired.
 
-Fix, installed from fresh install onward:
+Current design (Phase 1 of
+`arm64-entitlement-identity-design-20261217.md`): **hao-embed
+in-place + identity registry**.
 
-- `lsm-arm64-fixer.sh` scans `/Applications` and `~/Applications`
-  (LaunchAgent `com.lsm.arm64-fixer`: RunAtLoad + WatchPaths +
-  30-minute interval). For each arm64-only bundle it moves the real
-  executable to `Contents/MacOS/<name>.lsm-arm64`, installs the tiny
-  x86_64 `lsm-arm64-launcher` stub under the original name, clears
-  quarantine, and re-signs sibling + bundle ad-hoc. The stub execs
-  the arm64 sibling with the original argv/environment.
-- The fixer is a no-op without `/usr/libexec/hao` (plain x86_64
-  macOS such as Tahoe, where arm64-only apps cannot run anyway).
-- Apps that update to a universal build get the stale sibling
-  removed; apps that update to a new arm64-only build are re-wrapped.
+- `lsm-arm64-watcher.py` (user LaunchAgent `com.lsm.arm64-fixer`,
+  RunAtLoad + WatchPaths + 30-minute interval; `lsm-arm64-fixer.sh`
+  is a compatibility shim) scans `/Applications` and
+  `~/Applications`, detects arm64-only bundles and updates, and
+  drops a JSON request into the sticky request directory. It never
+  modifies a bundle or the registry itself.
+- `lsm-arm64-preparer.py` (root LaunchDaemon
+  `com.lsm.arm64-preparer`) is the security boundary: path
+  normalization under allowed roots with no symlink components,
+  original-signature verification (`anchor trusted` required for
+  identity registration; unsigned/ad-hoc apps claiming restricted
+  entitlements are held), descriptor-read snapshots with TOCTOU
+  checks, set-ID/hardlink refusal.
+- Embed order is fixed and measured: **nested members first**
+  (Helpers, PlugIns/*.appex, XPCServices/*.xpc,
+  Library/LoginItems/*.app), **then CodeResources is edited**
+  (hashes updated, helper requirement rewritten to the fat
+  designated requirement `cdhash H"<stub>" or cdhash H"<arm>"`),
+  **then the main executable** so hao-embed binds slot -3 to the
+  updated CodeResources. No re-signing after embed, ever: it
+  re-signs both fat slices, changes the arm cdhash, and hao refuses
+  the stub on `__hao_slice` mismatch. The preparer verifies the arm
+  cdhash is unchanged after install and rolls back otherwise.
+- Originals are kept content-addressed under
+  `/Library/Application Support/LSM/arm64-originals`;
+  `revert` restores executables and CodeResources byte-for-byte.
+  App updates are re-embedded with a registry generation bump;
+  still-embedded nested members keep their rows.
+- The root-owned registry
+  `/Library/Application Support/LSM/hao-app-identities` maps stub
+  cdhash → arm cdhash, arch, path, bundle ID, signing identifier,
+  team ID, entitlement/profile hashes, hao-runtime commit and
+  generation, for the Security.framework requirement bridge.
+  Duplicate stub cdhashes and identity chains are rejected. (hao's
+  current `installed-identities` reader only accepts
+  Xcode/Library-Developer paths, so third-party rows are not
+  written there; widening that reader is the bridge half of
+  Phase 1.)
+- Existing TCC grants are migrated to the fat DR's csreq following
+  the `lsm-tcc-grant.sh` pattern (csreq generation + TCC.db update
+  of already-granted rows only; no new grants). DR extraction from
+  the embedded app is not used (measured OBS: `codesign -d -r-`
+  fails and `spctl` rejects embedded apps; neither is a gate).
+- Quarantine is never cleared silently: a quarantined bundle is
+  held (`quarantine-pending`) until `approve-quarantine` records a
+  root approval bound to the exact executable bytes and quarantine
+  value.
+- Fallback policy: if hao-embed is unavailable or fails,
+  entitlement-claiming apps are **held with a warning** — never
+  rename-fallback'ed. Entitlement-less apps may use the old rename
+ 方式 only with explicit opt-in (`LSM_ARM64_RENAME_FALLBACK=1`).
+- Guest toolchain (`/usr/local/lib/lsm/hao-embed`): hao-embed +
+  modules, `build/hao-stub`, `build/front/stub.o`, `libhao` pair,
+  `bin/ld64.lld` with a clang-driver shim (`toolchain/clang`),
+  bundled python runtime, `sdk/libSystem.tbd`. Assembly and
+  freshness gate: `packaging/linux/fetch-hao-embed-toolchain.sh`,
+  `toolchain-manifest.json`, `goldengate-kit-check.py`
+  (toolchain commit must equal kit hao-runtime commit).
+- Everything is a no-op without `/usr/libexec/hao` (Tahoe).
 
-Limitations (measured 2026-12-16, OBS Studio 33 arm64 + VS Code
-arm64 + thinned Calculator):
-
-- Re-signing is ad-hoc without entitlements: the renamed sibling's
-  original signature is invalid (Info.plist binding), and HaoExec
-  refuses ad-hoc signatures claiming entitlements it cannot grant.
-  Entitlement-dependent features (sandbox container, app groups,
-  system extensions, team-identity keychain) do not carry over.
-- Electron/JIT apps can still fail inside HaoExec translation
-  (VS Code renderer JIT refusal) — that is a translation limit,
-  not a LaunchServices one; the bundle opens and the process starts.
+Status: preparer/watcher/registry/CodeResources/TCC-migration/
+quarantine logic and all install wiring (fresh-install payload,
+offline-setup, offline-repair, guest-agent install, agent ISO) are
+implemented with unit tests (`tests/lsm-arm64-preparer-tests.py`).
+The toolchain build-product inputs (hao-stub/stub.o/libhao,
+ld64.lld, python runtime, libSystem.tbd) still need to be produced
+and hash-pinned; until then the preparer reports
+`toolchain incomplete` and holds entitlement-claiming apps.
+System extensions are detected and reported unsupported (Phase 2).

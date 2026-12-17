@@ -1270,9 +1270,9 @@ int main(int argc,char** argv){
    auto mkdir=ssh;mkdir.push_back(target);mkdir.push_back("mkdir -p ~/.local/share/lsm/guest-agent");
    int rc=spawn_wait(mkdir);if(rc!=0)return rc;
    // Copy individual files so the session-policy script rides along.
-   for(const char* f:{"lsm_guest_agent.m","com.lsm.guestagent.plist","install-in-guest-linux.sh","lsm-session-policy.sh","lsm-tcc-grant.sh","lsm-guest-agent","lsm-guest-agent-legacy","Info.plist","lsm.png","lsm-arm64-fixer.sh","lsm-arm64-launcher"}){
+   for(const char* f:{"lsm_guest_agent.m","com.lsm.guestagent.plist","install-in-guest-linux.sh","lsm-session-policy.sh","lsm-tcc-grant.sh","lsm-guest-agent","lsm-guest-agent-legacy","Info.plist","lsm.png","lsm-arm64-fixer.sh","lsm-arm64-launcher","lsm-arm64-preparer.py","lsm-arm64-watcher.py","lsm_arm64_common.py","install-arm64-preparer.sh","hao-embed-toolchain.tar.gz"}){
      fs::path src=dir/f;
-     if(!fs::exists(src)&&(std::string(f)=="lsm-session-policy.sh"||std::string(f)=="lsm-tcc-grant.sh"||std::string(f)=="lsm-arm64-fixer.sh"||std::string(f)=="lsm-arm64-launcher")){
+     if(!fs::exists(src)&&(std::string(f)=="lsm-session-policy.sh"||std::string(f)=="lsm-tcc-grant.sh"||std::string(f)=="lsm-arm64-fixer.sh"||std::string(f)=="lsm-arm64-launcher"||std::string(f)=="lsm-arm64-preparer.py"||std::string(f)=="lsm-arm64-watcher.py"||std::string(f)=="lsm_arm64_common.py"||std::string(f)=="install-arm64-preparer.sh"||std::string(f)=="hao-embed-toolchain.tar.gz")){
        // Installed layout: share/lsm/guest/ (+ guest-agent/ launcher);
        // repo layout: src/lsm-guest/agent/ (+ arm64/ fixer, prebuilt/).
        fs::path alt1=dir/".."/"guest"/f;

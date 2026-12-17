@@ -40,6 +40,11 @@ if(NOT WIN32)
             "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-boot-install.py"
             "${PROJECT_SOURCE_DIR}/packaging/linux/goldengate-kit-check.py")
     endif()
+    find_program(LSM_TEST_PYTHON3 NAMES python3)
+    if(LSM_TEST_PYTHON3)
+        add_test(NAME lsm_arm64_preparer_tests COMMAND "${LSM_TEST_PYTHON3}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/lsm-arm64-preparer-tests.py")
+    endif()
     find_program(LSM_TEST_NODE NAMES node nodejs)
     if(LSM_TEST_NODE)
         add_test(NAME lsm_locale_catalog_tests COMMAND "${LSM_TEST_NODE}"

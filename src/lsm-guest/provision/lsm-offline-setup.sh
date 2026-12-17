@@ -762,7 +762,7 @@ cat > "$H/Library/LaunchAgents/com.lsm.keepawake.plist" <<'EOF'
 </dict></plist>
 EOF
 mkdir -p "$H/.local/share/lsm/guest-agent"
-for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png lsm-arm64-fixer.sh lsm-arm64-launcher; do
+for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m com.lsm.guestagent.plist install-in-guest-linux.sh lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py lsm-arm64-watcher.py lsm_arm64_common.py install-arm64-preparer.sh hao-embed-toolchain.tar.gz; do
     [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f"
 done
 [ -f "$P/lsm-session-policy.sh" ] && cp "$P/lsm-session-policy.sh" "$H/.local/share/lsm/lsm-session-policy.sh"
@@ -823,16 +823,83 @@ PLIST
     # row with the correct csreq, csr restored. See lsm-tcc-grant.sh.
     log "screen recording grant deferred to host TCC auto-grant after first boot"
 fi
-# arm64-only app fixer (GoldenGate): LaunchServices refuses arm64-only
-# bundles on this x86_64 guest even though HaoExec runs them. The fixer
-# wraps such apps with an x86_64 launcher stub; the watcher re-runs it
-# when /Applications changes and periodically (app updates). The fixer
-# itself is a no-op without /usr/libexec/hao, so this is safe on Tahoe.
-if [ -f "$P/lsm-arm64-fixer.sh" ] && [ -f "$P/lsm-arm64-launcher" ]; then
-    cp "$P/lsm-arm64-fixer.sh" "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh"
-    cp "$P/lsm-arm64-launcher" "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher"
+# arm64-only app support (GoldenGate): LaunchServices refuses
+# arm64-only bundles on this x86_64 guest even though HaoExec runs
+# them. The user watcher (com.lsm.arm64-fixer) requests in-place
+# hao-embed from the privileged preparer daemon
+# (com.lsm.arm64-preparer), preserving entitlements/identity; the
+# old rename方式 is retired. Both are no-ops without /usr/libexec/hao,
+# so this is safe on Tahoe. Without the hao-embed toolchain tarball
+# the daemon is not installed and entitlement apps are held, never
+# silently rename-fallback'ed.
+if [ -f "$P/lsm-arm64-fixer.sh" ]; then
+    for f in lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py \
+             lsm-arm64-watcher.py lsm_arm64_common.py install-arm64-preparer.sh; do
+        [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f"
+    done
     chmod 755 "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" \
-              "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher"
+              "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" \
+              "$H/.local/share/lsm/guest-agent/lsm-arm64-preparer.py" \
+              "$H/.local/share/lsm/guest-agent/lsm-arm64-watcher.py" 2>/dev/null || true
+    # Privileged preparer + toolchain, root-owned on the Data volume.
+    mkdir -p "$D/usr/local/lib/lsm" "$D/Library/Application Support/LSM/requests" \
+             "$D/Library/Application Support/LSM/results" \
+             "$D/Library/Application Support/LSM/arm64-originals" \
+             "$D/Library/LaunchDaemons"
+    for f in lsm-arm64-preparer.py lsm-arm64-watcher.py lsm_arm64_common.py \
+             lsm-arm64-launcher; do
+        [ -f "$P/$f" ] && cp "$P/$f" "$D/usr/local/lib/lsm/$f"
+    done
+    if [ -f "$P/hao-embed-toolchain.tar.gz" ] && \
+       [ ! -L "$D/usr/local/lib/lsm/hao-embed" ]; then
+        # Replace whole: never merge a new toolchain into a stale one.
+        rm -rf "$D/usr/local/lib/lsm/hao-embed.new"
+        mkdir -p "$D/usr/local/lib/lsm/hao-embed.new"
+        if tar --no-same-owner -xzf "$P/hao-embed-toolchain.tar.gz" \
+            -C "$D/usr/local/lib/lsm/hao-embed.new" 2>/dev/null; then
+            if [ -f "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz" ] && \
+               [ ! -x "$D/usr/local/lib/lsm/hao-embed.new/python/bin/python3" ]; then
+                mkdir -p "$D/usr/local/lib/lsm/hao-embed.new/python"
+                tar --no-same-owner -xzf "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz" \
+                    -C "$D/usr/local/lib/lsm/hao-embed.new/python" --strip-components=1 2>/dev/null || true
+                rm -f "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz"
+            fi
+            rm -rf "$D/usr/local/lib/lsm/hao-embed"
+            mv "$D/usr/local/lib/lsm/hao-embed.new" "$D/usr/local/lib/lsm/hao-embed"
+            chmod -R go-w "$D/usr/local/lib/lsm" 2>/dev/null || true
+            find "$D/usr/local/lib/lsm" -perm -6000 -exec chmod a-s {} + 2>/dev/null || true
+        else
+            log "hao-embed toolchain extract failed; preparer held"
+        fi
+    fi
+    chmod 1777 "$D/Library/Application Support/LSM/requests" 2>/dev/null || true
+    chmod 700 "$D/Library/Application Support/LSM/arm64-originals" 2>/dev/null || true
+    if [ -x "$D/usr/local/lib/lsm/hao-embed/python/bin/python3" ]; then
+        cat > "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.arm64-preparer</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/lib/lsm/hao-embed/python/bin/python3</string>
+    <string>/usr/local/lib/lsm/lsm-arm64-preparer.py</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>WatchPaths</key><array>
+    <string>/Library/Application Support/LSM/requests</string>
+  </array>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/var/log/lsm-arm64-preparer.log</string>
+  <key>StandardErrorPath</key><string>/var/log/lsm-arm64-preparer.log</string>
+</dict></plist>
+PLIST
+        chown 0:0 "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist" 2>/dev/null || true
+        chmod 644 "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist"
+        log "arm64 preparer daemon + hao-embed toolchain installed"
+    else
+        log "hao-embed toolchain absent; arm64 preparer held (no rename fallback)"
+    fi
     cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -851,7 +918,7 @@ if [ -f "$P/lsm-arm64-fixer.sh" ] && [ -f "$P/lsm-arm64-launcher" ]; then
   <key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 EOF
-    log "arm64-only app fixer + watcher installed"
+    log "arm64 watcher installed"
 fi
 # Power policy daemon: PowerManagement defaults alone left powernap=1 on
 # the measured guest; only pmset -a powernap 0 persisted. This daemon

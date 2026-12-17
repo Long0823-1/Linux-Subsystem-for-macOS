@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""clang-driver shim for hao-embed's stub relink, guest side.
+
+hao-embed relinks the stub with:
+  clang -arch x86_64 -mmacosx-version-min=X front/stub.o \
+        -L<build> -lhao -lhao_identity [-lSystem] [dep.tbd ...] \
+        -Wl,-no_adhoc_codesign -Wl,-rpath,<r>... \
+        -Wl,-headerpad,0x.. -Wl,-pagezero_size,0x.. \
+        -Wl,-sectcreate,SEG,NAME,FILE... -Wl,-segprot,SEG,rwx \
+        [-Wl,-weak_library,dep.tbd] -o OUT
+
+The guest has no CLT clang/SDK. This shim (installed as
+<toolchain>/bin/clang, first on PATH for the preparer's hao-embed
+invocation) translates that one known invocation shape to a direct
+ld64.lld call:
+  ld64.lld -arch x86_64 -platform_version macos X X \
+           -o OUT stub.o -L<build> -lhao -lhao_identity \
+           <toolchain>/sdk/libSystem.tbd [dep.tbd ...] <ld flags>
+-lSystem resolves to the bundled libSystem.tbd (extracted from the
+CLT SDK at toolchain build time; see toolchain/README.md) because
+ld64.lld has no SDK to find it in. Anything outside the known shape
+is refused loudly rather than mistranslated.
+
+LSM_HAO_TOOLCHAIN names the toolchain root; ld64.lld is
+<toolchain>/bin/ld64.lld (override: LSM_LD64_LLD).
+"""
+import os
+import sys
+
+
+def translate(argv, toolchain):
+    """clang argv (without argv0) -> ld64.lld argv (without argv0)."""
+    out = []
+    minos = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "-arch":
+            if argv[i + 1] != "x86_64":
+                raise ValueError("only -arch x86_64 is supported")
+            out += ["-arch", "x86_64"]
+            i += 2
+        elif a.startswith("-mmacosx-version-min="):
+            minos = a.split("=", 1)[1]
+            i += 1
+        elif a == "-lSystem":
+            out.append(os.path.join(toolchain, "sdk", "libSystem.tbd"))
+            i += 1
+        elif a.startswith("-Wl,"):
+            out += _wl(a[4:])
+            i += 1
+        elif a == "-o":
+            out += ["-o", argv[i + 1]]
+            i += 2
+        elif a.startswith("-L") or a.startswith("-l") or a.endswith((".o", ".tbd", ".dylib", ".a")):
+            out.append(a)
+            i += 1
+        else:
+            raise ValueError("unsupported clang argument: %r" % a)
+    if minos is None:
+        raise ValueError("missing -mmacosx-version-min")
+    return ["-platform_version", "macos", minos, minos] + out
+
+
+def _wl(spec):
+    """-Wl,a,b,c -> ld64.lld flags. sectcreate/segprot/rpath/weak_library
+    take comma-joined values in clang form but separate argv in ld form;
+    headerpad/pagezero_size likewise. -no_adhoc_codesign is a bare flag
+    ld64.lld also accepts."""
+    parts = spec.split(",")
+    head, rest = parts[0], parts[1:]
+    if head in ("-sectcreate", "-segprot"):
+        if len(rest) != 3 and head == "-sectcreate":
+            raise ValueError("bad -sectcreate: %r" % spec)
+        return [head] + rest
+    if head in ("-rpath", "-headerpad", "-pagezero_size", "-weak_library",
+                "-install_name", "-compatibility_version", "-current_version"):
+        return [head, ",".join(rest)]
+    if not rest:
+        return [head]
+    return [head] + rest
+
+
+def main():
+    toolchain = os.environ.get("LSM_HAO_TOOLCHAIN") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+    try:
+        args = translate(sys.argv[1:], toolchain)
+    except (ValueError, IndexError) as e:
+        print("hao clang shim: %s" % e, file=sys.stderr)
+        return 2
+    lld = os.environ.get("LSM_LD64_LLD") or os.path.join(
+        toolchain, "bin", "ld64.lld")
+    if not os.access(lld, os.X_OK):
+        print("hao clang shim: ld64.lld missing: %s" % lld, file=sys.stderr)
+        return 2
+    os.execv(lld, [lld] + args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

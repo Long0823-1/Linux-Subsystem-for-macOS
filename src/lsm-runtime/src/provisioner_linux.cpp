@@ -1545,6 +1545,11 @@ bool Provisioner::offline_agent_repair(const std::string& vm,int ssh_port,
     {{"guest/lsm-tcc-grant.sh","lsm-guest/agent/lsm-tcc-grant.sh"},"lsm-tcc-grant.sh",false},
     {{"guest/lsm-arm64-fixer.sh","lsm-guest/arm64/lsm-arm64-fixer.sh"},"lsm-arm64-fixer.sh",false},
     {{"guest-agent/lsm-arm64-launcher","lsm-guest/arm64/prebuilt/lsm-arm64-launcher"},"lsm-arm64-launcher",false},
+    {{"guest/lsm-arm64-preparer.py","lsm-guest/arm64/lsm-arm64-preparer.py"},"lsm-arm64-preparer.py",false},
+    {{"guest/lsm-arm64-watcher.py","lsm-guest/arm64/lsm-arm64-watcher.py"},"lsm-arm64-watcher.py",false},
+    {{"guest/lsm_arm64_common.py","lsm-guest/arm64/lsm_arm64_common.py"},"lsm_arm64_common.py",false},
+    {{"guest/install-arm64-preparer.sh","lsm-guest/arm64/install-arm64-preparer.sh"},"install-arm64-preparer.sh",false},
+    {{"guest-agent/hao-embed-toolchain.tar.gz","lsm-guest/arm64/prebuilt/hao-embed-toolchain.tar.gz"},"hao-embed-toolchain.tar.gz",false},
     {{"guest-agent/lsm.png","manager/lsm.png"},"lsm.png",false},
   };
   for(auto&a:assets){

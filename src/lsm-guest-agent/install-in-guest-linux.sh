@@ -612,16 +612,26 @@ if [ -f "$HOME/.local/share/lsm/lsm-tcc-grant.sh" ]; then
 fi
 echo "screen_recording_grant=$GRANT"
 
-# arm64-only app fixer (GoldenGate): wrap arm64-only bundles so Finder /
-# LaunchServices can open them (HaoExec runs them; LaunchServices
-# refuses the bundle). No-op without /usr/libexec/hao (Tahoe).
-if [ -x /usr/libexec/hao ] && [ -f "$SCRIPT_DIR/lsm-arm64-fixer.sh" ] && \
-   [ -f "$SCRIPT_DIR/lsm-arm64-launcher" ]; then
-  echo "==> Installing arm64-only app fixer (Finder/open support)..."
+# arm64-only app support (GoldenGate): LaunchServices refuses
+# arm64-only bundles (HaoExec runs them). The user watcher requests
+# in-place hao-embed from the privileged preparer daemon, preserving
+# entitlements/identity; the old rename方式 is retired. No-op without
+# /usr/libexec/hao (Tahoe).
+if [ -x /usr/libexec/hao ] && [ -f "$SCRIPT_DIR/lsm-arm64-fixer.sh" ]; then
+  echo "==> Installing arm64 watcher + preparer (Finder/open support)..."
   mkdir -p "$STATE_DIR" "$HOME/Library/LaunchAgents" "$HOME/Applications"
-  cp "$SCRIPT_DIR/lsm-arm64-fixer.sh" "$STATE_DIR/lsm-arm64-fixer.sh"
-  cp "$SCRIPT_DIR/lsm-arm64-launcher" "$STATE_DIR/lsm-arm64-launcher"
-  chmod 755 "$STATE_DIR/lsm-arm64-fixer.sh" "$STATE_DIR/lsm-arm64-launcher"
+  for f in lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py \
+           lsm-arm64-watcher.py lsm_arm64_common.py install-arm64-preparer.sh \
+           hao-embed-toolchain.tar.gz; do
+    [ -f "$SCRIPT_DIR/$f" ] && cp "$SCRIPT_DIR/$f" "$STATE_DIR/$f"
+  done
+  chmod 755 "$STATE_DIR/lsm-arm64-fixer.sh" "$STATE_DIR/lsm-arm64-launcher" \
+            "$STATE_DIR/lsm-arm64-preparer.py" "$STATE_DIR/lsm-arm64-watcher.py" \
+            "$STATE_DIR/install-arm64-preparer.sh" 2>/dev/null || true
+  if [ -f "$STATE_DIR/install-arm64-preparer.sh" ]; then
+    sudo sh "$STATE_DIR/install-arm64-preparer.sh" "$STATE_DIR" || \
+      echo "arm64_preparer=install-failed (watcher will hold entitlement apps)"
+  fi
   cat > "$STAGE/com.lsm.arm64-fixer.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -651,7 +661,7 @@ EOF
       "$LAUNCHCTL" load -w "$FIXER_PLIST" 2>/dev/null || true
   fi
   sh "$STATE_DIR/lsm-arm64-fixer.sh" || true
-  echo "arm64_fixer=installed"
+  echo "arm64_watcher=installed"
 fi
 echo "==> Guest agent installed. It listens on TCP 4445 for the Linux host."
 if [ "$GRANT" != granted ]; then

@@ -444,6 +444,16 @@ bool prepare_fresh_install_payload(const std::string& root,
         {"lsm-guest/arm64/lsm-arm64-fixer.sh", "lsm-arm64-fixer.sh", false},
         {"guest-agent/lsm-arm64-launcher", "lsm-arm64-launcher", false},
         {"lsm-guest/arm64/prebuilt/lsm-arm64-launcher", "lsm-arm64-launcher", false},
+        {"guest/lsm-arm64-preparer.py", "lsm-arm64-preparer.py", false},
+        {"lsm-guest/arm64/lsm-arm64-preparer.py", "lsm-arm64-preparer.py", false},
+        {"guest/lsm-arm64-watcher.py", "lsm-arm64-watcher.py", false},
+        {"lsm-guest/arm64/lsm-arm64-watcher.py", "lsm-arm64-watcher.py", false},
+        {"guest/lsm_arm64_common.py", "lsm_arm64_common.py", false},
+        {"lsm-guest/arm64/lsm_arm64_common.py", "lsm_arm64_common.py", false},
+        {"guest/install-arm64-preparer.sh", "install-arm64-preparer.sh", false},
+        {"lsm-guest/arm64/install-arm64-preparer.sh", "install-arm64-preparer.sh", false},
+        {"guest-agent/hao-embed-toolchain.tar.gz", "hao-embed-toolchain.tar.gz", false},
+        {"lsm-guest/arm64/prebuilt/hao-embed-toolchain.tar.gz", "hao-embed-toolchain.tar.gz", false},
     };
     bool have_offline = false;
     for (auto& a : assets) {
@@ -490,7 +500,10 @@ void erase_fresh_install_payload(const std::string& root) {
                              "lsm_guest_agent.m", "com.lsm.guestagent.plist",
                              "install-in-guest-linux.sh", "lsm-guest-agent",
                              "lsm-guest-agent-legacy", "lsm-arm64-fixer.sh",
-                             "lsm-arm64-launcher",
+                             "lsm-arm64-launcher", "lsm-arm64-preparer.py",
+                             "lsm-arm64-watcher.py", "lsm_arm64_common.py",
+                             "install-arm64-preparer.sh",
+                             "hao-embed-toolchain.tar.gz",
                              "lsm-tcc-grant.sh", "Info.plist", "lsm.png"})
         secure_erase_file(dir / name);
     std::error_code ec;

@@ -154,7 +154,9 @@ mkdir -p "$H/.local/share/lsm/guest-agent" "$H/Library/LaunchAgents" "$H/.ssh"
 for f in lsm-session-policy.sh lsm-tcc-grant.sh lsm_guest_agent.m \
          com.lsm.guestagent.plist install-in-guest-linux.sh \
          lsm-guest-agent lsm-guest-agent-legacy Info.plist lsm.png VERSION.txt \
-         lsm-arm64-fixer.sh lsm-arm64-launcher; do
+         lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py \
+         lsm-arm64-watcher.py lsm_arm64_common.py install-arm64-preparer.sh \
+         hao-embed-toolchain.tar.gz; do
   [ -f "$P/$f" ] && cp "$P/$f" "$H/.local/share/lsm/guest-agent/$f" 2>/dev/null || true
 done
 [ -f "$H/.local/share/lsm/guest-agent/lsm-session-policy.sh" ] && \
@@ -798,11 +800,72 @@ else
   RESULT_TCC=grant-failed
 fi
 
-# arm64-only app fixer watcher (GoldenGate; fixer no-ops without hao).
-if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ] && \
-   [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" ]; then
+# arm64 watcher + privileged preparer (GoldenGate; no-op without hao).
+# Same layout as lsm-offline-setup.sh: watcher in the user home,
+# preparer daemon + hao-embed toolchain root-owned on the Data volume.
+if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ]; then
   chmod 755 "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" \
-            "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" 2>/dev/null || true
+            "$H/.local/share/lsm/guest-agent/lsm-arm64-launcher" \
+            "$H/.local/share/lsm/guest-agent/lsm-arm64-preparer.py" \
+            "$H/.local/share/lsm/guest-agent/lsm-arm64-watcher.py" 2>/dev/null || true
+  mkdir -p "$D/usr/local/lib/lsm" "$D/Library/Application Support/LSM/requests" \
+           "$D/Library/Application Support/LSM/results" \
+           "$D/Library/Application Support/LSM/arm64-originals" \
+           "$D/Library/LaunchDaemons"
+  for f in lsm-arm64-preparer.py lsm-arm64-watcher.py lsm_arm64_common.py \
+           lsm-arm64-launcher; do
+    [ -f "$H/.local/share/lsm/guest-agent/$f" ] && \
+      cp "$H/.local/share/lsm/guest-agent/$f" "$D/usr/local/lib/lsm/$f"
+  done
+  if [ -f "$H/.local/share/lsm/guest-agent/hao-embed-toolchain.tar.gz" ] && \
+     [ ! -L "$D/usr/local/lib/lsm/hao-embed" ]; then
+    rm -rf "$D/usr/local/lib/lsm/hao-embed.new"
+    mkdir -p "$D/usr/local/lib/lsm/hao-embed.new"
+    if tar --no-same-owner -xzf "$H/.local/share/lsm/guest-agent/hao-embed-toolchain.tar.gz" \
+        -C "$D/usr/local/lib/lsm/hao-embed.new" 2>/dev/null; then
+      if [ -f "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz" ] && \
+         [ ! -x "$D/usr/local/lib/lsm/hao-embed.new/python/bin/python3" ]; then
+        mkdir -p "$D/usr/local/lib/lsm/hao-embed.new/python"
+        tar --no-same-owner -xzf "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz" \
+            -C "$D/usr/local/lib/lsm/hao-embed.new/python" --strip-components=1 2>/dev/null || true
+        rm -f "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz"
+      fi
+      rm -rf "$D/usr/local/lib/lsm/hao-embed"
+      mv "$D/usr/local/lib/lsm/hao-embed.new" "$D/usr/local/lib/lsm/hao-embed"
+      chmod -R go-w "$D/usr/local/lib/lsm" 2>/dev/null || true
+      find "$D/usr/local/lib/lsm" -perm -6000 -exec chmod a-s {} + 2>/dev/null || true
+    else
+      log "hao-embed toolchain extract failed; preparer held"
+    fi
+  fi
+  chmod 1777 "$D/Library/Application Support/LSM/requests" 2>/dev/null || true
+  chmod 700 "$D/Library/Application Support/LSM/arm64-originals" 2>/dev/null || true
+  if [ -x "$D/usr/local/lib/lsm/hao-embed/python/bin/python3" ]; then
+    cat > "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lsm.arm64-preparer</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/lib/lsm/hao-embed/python/bin/python3</string>
+    <string>/usr/local/lib/lsm/lsm-arm64-preparer.py</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>WatchPaths</key><array>
+    <string>/Library/Application Support/LSM/requests</string>
+  </array>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/var/log/lsm-arm64-preparer.log</string>
+  <key>StandardErrorPath</key><string>/var/log/lsm-arm64-preparer.log</string>
+</dict></plist>
+PLIST
+    chown 0:0 "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist" 2>/dev/null || true
+    chmod 644 "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist"
+    log "arm64 preparer daemon + hao-embed toolchain installed"
+  else
+    log "hao-embed toolchain absent; arm64 preparer held (no rename fallback)"
+  fi
   cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -821,7 +884,7 @@ if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ] && \
   <key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 EOF
-  log "arm64-only app fixer + watcher installed"
+  log "arm64 watcher installed"
 fi
 chown -R "$UID_:20" "$H/.local/share/lsm" 2>/dev/null || true
 write_result

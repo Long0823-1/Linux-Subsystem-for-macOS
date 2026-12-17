@@ -1,0 +1,88 @@
+{
+ "comment": "Guest hao-embed toolchain layout. Built by packaging/linux/fetch-hao-embed-toolchain.sh into share/lsm/guest-agent/hao-embed-toolchain/ and installed in the guest at /usr/local/lib/lsm/hao-embed. hao_runtime_commit must equal the kit manifest's hao_runtime_commit (goldengate-kit-check.py freshness gate); a mismatch means stubs would be built by a different hao-runtime than the one running them.",
+ "files": {
+  "bin/clang": {
+   "sha256": "155031cdbd1728c77fd33a8c213d240cfe38feab2e0720b2194e4df779dfb221",
+   "source": "src/lsm-guest/arm64/toolchain/clang (ld64.lld driver shim)"
+  },
+  "bin/ld64.lld": {
+   "sha256": "bf94b43bb54339b8cd690f0c0cd4db866c7b738bd51d740c65efc5ab82c9dd8b",
+   "source": "LLVM 19.1.7 macOS-X64 release (last x86_64 macOS build; tarball sha256 49405e75fbe7ad6f8139a33f59ec8c5112b75b3027405c7b92d19f4c6f02c78a)"
+  },
+  "bin/lld": {
+   "sha256": "bf94b43bb54339b8cd690f0c0cd4db866c7b738bd51d740c65efc5ab82c9dd8b",
+   "source": "hardlink to bin/ld64.lld in the tarball"
+  },
+  "build/front/stub.o": {
+   "sha256": "5a75a356d3c811fa26fe3f98a8518e03e31af09e84c16a5fdf9143cbcc96e933",
+   "source": "hao-runtime build product"
+  },
+  "build/hao-stub": {
+   "sha256": "6e5f3b37fe08d9930b78b3904f74044a15f69b8010bb3a0464186f3f75c38f82",
+   "source": "hao-runtime build product (make in a Tahoe guest / ARM-Support kit payload)"
+  },
+  "build/libSystem.tbd": {
+   "sha256": "635e7bc691efd12a390cfbc365f0a4a25a8222e9eb3ebf0e8ef026566cb75335",
+   "source": "generated minimal stub (only _hao_self_main) by build-guest-toolchain.py"
+  },
+  "build/libhao.dylib": {
+   "sha256": "3c855f7cae7f17dd3df29bcebcb47456a857c3131878243454008551174ac8b8",
+   "source": "hao-runtime d25585f + sdk26/narrowret patches + hao-runtime-app-identities.patch (bridge). Unpatched build 2213df489f38579478af75c273bbde86b30b810e5b8d6c7f145baefffbd63a92 matches guest /usr/lib/hao/libhao.dylib"
+  },
+  "build/libhao_codeid.a": {
+   "sha256": "d3733ab3272eda5dcb5738f586099bc7904d200c16214872969b75a563a3da14",
+   "source": "hao-runtime build product with hao-runtime-app-identities.patch"
+  },
+  "build/libhao_identity.dylib": {
+   "sha256": "79e220677844ff836caa23d8999e643e2b05ff45c89cad4ccbc2f2a5423d200f",
+   "source": "hao-runtime build product"
+  },
+  "hao-embed": {
+   "sha256": "b0d447d4f63ac81ffb191ae1fc2c1df5b45c1f573d918e4e107a3406c56a1fbc",
+   "source": "hao-runtime tools/hao-embed"
+  },
+  "hao_codesig.py": {
+   "sha256": "9f895f160f9c96cc4ea890fb6b66db879191b037c8e04071c3c57e1d6adc0331",
+   "source": "hao-runtime tools/hao_codesig.py"
+  },
+  "hao_fat.py": {
+   "sha256": "e2cec7bf465549ad8a8e8afa4a23f4b71f0359dfeb2fe18ee4396c0d40299d41",
+   "source": "hao-runtime tools/hao_fat.py"
+  },
+  "hao_macho.py": {
+   "sha256": "b55a8009df9b354358a3e11223a8c5e438261c03db323a5e6454ac64a4ab36e7",
+   "source": "hao-runtime tools/hao_macho.py"
+  },
+  "hao_root.py": {
+   "sha256": "b351dfb86afa38e7a8bb30c52307ff830b075fbd69d60d1564f72818e2762b99",
+   "source": "hao-runtime tools/hao_root.py"
+  },
+  "python.tar.gz": {
+   "sha256": "0d6a4a299908123f00bc844df737603f047ff9eba14fda6cad83f3cf3cb3a2af",
+   "source": "python-build-standalone cpython-3.12.14+20260924-x86_64-apple-darwin-install_only.tar.gz; extracted to python/ at install, tarball then deleted"
+  },
+  "python/bin/python3": {
+   "sha256": null,
+   "source": "extracted from python.tar.gz at install (hash pin is on the tarball)"
+  },
+  "registry.py": {
+   "sha256": "5cc05e53e92bca6be8794f41d0bc5c04a71e460fd377de71d6141805fff27ad8",
+   "source": "ARM-Support scripts/arm64-app-identity registry reader"
+  },
+  "sdk/libSystem.tbd": {
+   "sha256": "635e7bc691efd12a390cfbc365f0a4a25a8222e9eb3ebf0e8ef026566cb75335",
+   "source": "generated minimal stub (only _hao_self_main); SDK original sha256 20cfce043f11a083e2eb6111efe3579919a8082fa4cc912a7bd839af2010ec57 for reference"
+  },
+  "stub_identity_gate.py": {
+   "sha256": "6af6019cbe4d015acf67476b57d2af40554b54dafeb63ecbaa93c89e4822c9e7",
+   "source": "hao-runtime tools/stub_identity_gate.py"
+  }
+ },
+ "hao_runtime_commit": "d25585f7d4ad1215953fc0ee2fe9876c339e5944",
+ "install_dir": "/usr/local/lib/lsm/hao-embed",
+ "toolchain_tarball": {
+  "note": "hao-embed-toolchain.tar.gz as produced 2026-12-17; placement in repo prebuilt/ is a parent decision (68MB)",
+  "sha256": "9fb2a4cc3a9627b984679917ebbaeaba0573b32642e15895e0b63bd7f56f854b",
+  "size": 68020823
+ }
+}

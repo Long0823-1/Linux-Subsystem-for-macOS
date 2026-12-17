@@ -78,7 +78,12 @@ inputs() {
     "guest-agent/lsm-tcc-grant.sh" \
     "guest-agent/lsm-offline-repair.sh" \
     "guest/lsm-arm64-fixer.sh" \
+    "guest/lsm-arm64-preparer.py" \
+    "guest/lsm-arm64-watcher.py" \
+    "guest/lsm_arm64_common.py" \
+    "guest/install-arm64-preparer.sh" \
     "guest-agent/lsm-arm64-launcher" \
+    "guest-agent/hao-embed-toolchain.tar.gz" \
     "guest-agent/Info.plist" \
     "manager/lsm.png" \
     "VERSION"
@@ -149,7 +154,12 @@ build() {
   cp "$SHARE/guest-agent/lsm-tcc-grant.sh" "$stage/LSM Guest Agent/"
   cp "$SHARE/guest-agent/lsm-offline-repair.sh" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest/lsm-arm64-fixer.sh" "$stage/LSM Guest Agent/" 2>/dev/null || true
+  cp "$SHARE/guest/lsm-arm64-preparer.py" "$stage/LSM Guest Agent/" 2>/dev/null || true
+  cp "$SHARE/guest/lsm-arm64-watcher.py" "$stage/LSM Guest Agent/" 2>/dev/null || true
+  cp "$SHARE/guest/lsm_arm64_common.py" "$stage/LSM Guest Agent/" 2>/dev/null || true
+  cp "$SHARE/guest/install-arm64-preparer.sh" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/lsm-arm64-launcher" "$stage/LSM Guest Agent/" 2>/dev/null || true
+  cp "$SHARE/guest-agent/hao-embed-toolchain.tar.gz" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/guest-agent/Info.plist" "$stage/LSM Guest Agent/" 2>/dev/null || true
   cp "$SHARE/manager/lsm.png" "$stage/LSM Guest Agent/" 2>/dev/null || true
   printf 'Linux Subsystem for macOS guest agent\nversion: %s\nbuilt: %s\n' \
