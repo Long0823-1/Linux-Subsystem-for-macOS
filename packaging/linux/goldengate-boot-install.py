@@ -706,7 +706,23 @@ class Driver:
                 self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
                 self.wait(5 * scale)
                 run_text = self.ocr(self.shot("g-run"))
-                if "install started" in run_text or attempt:
+                if "install started" in run_text:
+                    break
+                if attempt and ("disk selection failed" in run_text
+                                 or "GGKIT not mounted" in run_text
+                                 or "kit is on work/target" in run_text):
+                    # gg-run.sh exited without starting the install
+                    # (e.g. "disk selection failed" when the target
+                    # enumerated past its scan range, measured
+                    # 2026-12-17). Monitoring install.log would
+                    # spin on grep/tail errors until the assembly
+                    # timeout; fail now with the screen as evidence.
+                    # A still-running eraseDisk shows none of these
+                    # markers and falls through to monitoring.
+                    print("gg-run.sh did not start the install; "
+                          f"see {self.state}", file=sys.stderr)
+                    return 4
+                if attempt:
                     break
                 log("gg-run.sh did not start; retrying once")
                 self.key_combo(["ctrl", "c"], 100)
