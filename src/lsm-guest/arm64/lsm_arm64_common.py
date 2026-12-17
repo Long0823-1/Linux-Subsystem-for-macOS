@@ -320,7 +320,8 @@ RESTRICTED_ENTITLEMENTS = {
     "com.apple.developer.pass-type-identifiers",
     "com.apple.developer.default-data-protection",
 }
-# hao's own additions; not evidence the original app claimed anything.
+# Additions permitted in the generated stub. Original claims of these
+# entitlements still count when deciding whether fallback is safe.
 HAO_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit",
     "com.apple.security.cs.disable-library-validation",
@@ -329,7 +330,7 @@ HAO_ENTITLEMENTS = {
 
 def classify_entitlements(entitlements, has_profile):
     """none | public | restricted | provisioned."""
-    keys = set((entitlements or {}).keys()) - HAO_ENTITLEMENTS
+    keys = set((entitlements or {}).keys())
     if has_profile:
         return "provisioned"
     if keys & RESTRICTED_ENTITLEMENTS:

@@ -67,6 +67,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lsm_arm64_common as C  # noqa: E402
@@ -172,15 +173,24 @@ class Runner:
         return self.run(argv).returncode == 0
 
     def entitlements(self, path, arch):
-        r = self.run(["codesign", "-d", "--entitlements", "-", "--xml",
-                      "--arch", arch, path])
-        if r.returncode != 0 or not r.stdout.strip():
+        try:
+            r = self.run(["codesign", "-d", "--entitlements", "-", "--xml",
+                          "--arch", arch, path])
+        except OSError as exc:
+            raise Hold("cannot read %s entitlements: %s" % (arch, exc)) from exc
+        # A failed inspection must never be interpreted as an empty
+        # entitlement set. In particular it must not enable rename fallback.
+        if r.returncode != 0:
+            raise Hold("codesign could not read %s entitlements" % arch)
+        if not r.stdout.strip():
             return {}
         try:
             ent = plistlib.loads(r.stdout)
-            return ent if isinstance(ent, dict) else {}
-        except ValueError:
-            return {}
+        except (ValueError, TypeError, ExpatError, plistlib.InvalidFileException) as exc:
+            raise Hold("invalid %s entitlement plist" % arch) from exc
+        if not isinstance(ent, dict):
+            raise Hold("invalid %s entitlement dictionary" % arch)
+        return ent
 
     def embed(self, snapshot_path, out_path):
         """Run hao-embed on a private snapshot. Returns (ok, detail)."""

@@ -446,6 +446,34 @@ class PreparerTest(unittest.TestCase):
 
 
 class PureLogicTest(unittest.TestCase):
+    def test_original_hao_entitlements_prevent_rename_fallback(self):
+        for key in C.HAO_ENTITLEMENTS:
+            with self.subTest(key=key):
+                category = C.classify_entitlements({key: True}, False)
+                self.assertEqual(category, "public")
+                self.assertEqual(C.fallback_decision(category, False, True)[0],
+                                 "hold")
+
+    def test_entitlement_read_failure_is_not_an_empty_set(self):
+        runner = P.Runner()
+        for rc, data in ((1, b""), (0, b"not a plist"),
+                         (0, plistlib.dumps(["wrong type"])),
+                         (0, b'<?xml version="1.0"?><plist><dict>')):
+            with self.subTest(rc=rc, data=data):
+                runner.run = lambda argv, rc=rc, data=data: (
+                    subprocess.CompletedProcess(argv, rc, data, b""))
+                with self.assertRaises(P.Hold):
+                    runner.entitlements("/example", "arm64")
+
+    def test_entitlement_read_success(self):
+        runner = P.Runner()
+        for data, expected in ((b"", {}), (plistlib.dumps({"example": True}),
+                                            {"example": True})):
+            with self.subTest(data=data):
+                runner.run = lambda argv, data=data: (
+                    subprocess.CompletedProcess(argv, 0, data, b""))
+                self.assertEqual(runner.entitlements("/example", "arm64"), expected)
+
     def test_registry_validation(self):
         row = {"stub_cdhash": "a" * 40, "arm_cdhash": "b" * 40,
                "arch": "arm64", "executable_path": "/Applications/X.app/Contents/MacOS/X",
