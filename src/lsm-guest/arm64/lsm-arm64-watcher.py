@@ -120,9 +120,14 @@ def scan(dirs, check=False):
                     except OSError as e:
                         log("request failed (preparer daemon installed?): "
                             "%s: %s" % (app, e))
-            elif state == "universal" and not check:
-                # Let the preparer drop stale rows if this app was
-                # previously embedded; it no-ops otherwise.
+            elif state in ("universal", "embedded") and not check:
+                # Universal: let the preparer drop stale rows if this
+                # app was previously embedded. Embedded: let it
+                # verify the seal/tamper state and repair a stub
+                # whose slot -3 went stale after a partial-then-full
+                # embed (fresh-install copy race); it returns
+                # "already current" without touching the bundle
+                # otherwise, so this cannot loop.
                 try:
                     request("prepare", app)
                 except OSError:

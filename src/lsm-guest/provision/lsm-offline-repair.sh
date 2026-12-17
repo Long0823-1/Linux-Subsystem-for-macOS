@@ -823,6 +823,17 @@ if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ]; then
     mkdir -p "$D/usr/local/lib/lsm/hao-embed.new"
     if tar --no-same-owner -xzf "$H/.local/share/lsm/guest-agent/hao-embed-toolchain.tar.gz" \
         -C "$D/usr/local/lib/lsm/hao-embed.new" 2>/dev/null; then
+      # Tarball may wrap everything in one top directory
+      # (ARM build-guest-toolchain.py output); unwrap it, as
+      # install-arm64-preparer.sh does.
+      if [ ! -f "$D/usr/local/lib/lsm/hao-embed.new/toolchain.json" ]; then
+          inner=$(find "$D/usr/local/lib/lsm/hao-embed.new" -maxdepth 2 -name toolchain.json | head -1)
+          if [ -n "$inner" ]; then
+              mv "$(dirname "$inner")" "$D/usr/local/lib/lsm/hao-embed.tmp"
+              rm -rf "$D/usr/local/lib/lsm/hao-embed.new"
+              mv "$D/usr/local/lib/lsm/hao-embed.tmp" "$D/usr/local/lib/lsm/hao-embed.new"
+          fi
+      fi
       if [ -f "$D/usr/local/lib/lsm/hao-embed.new/python.tar.gz" ] && \
          [ ! -x "$D/usr/local/lib/lsm/hao-embed.new/python/bin/python3" ]; then
         mkdir -p "$D/usr/local/lib/lsm/hao-embed.new/python"

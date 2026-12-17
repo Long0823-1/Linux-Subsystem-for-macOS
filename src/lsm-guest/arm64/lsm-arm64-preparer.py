@@ -162,6 +162,15 @@ class Runner:
         argv.append(path)
         return self.run(argv).returncode == 0
 
+    def codesign_verify_seal(self, path, arch="x86_64"):
+        # Full verification including the resource seal: catches a
+        # stub whose slot -3 still binds a pre-reseal CodeResources
+        # (partial embed, then nested members embedded in a later
+        # pass resealed the top bundle; measured fresh-install
+        # copy race, OBS generation 2 "invalid resource directory").
+        argv = ["codesign", "--verify", "--strict", "--arch", arch, path]
+        return self.run(argv).returncode == 0
+
     def entitlements(self, path, arch):
         r = self.run(["codesign", "-d", "--entitlements", "-", "--xml",
                       "--arch", arch, path])
@@ -639,6 +648,30 @@ def _rebind_stub_slots(new_data, member):
     return new_data[:sl.offset] + patched + new_data[sl.offset + sl.size:]
 
 
+def _rebind_embedded_main(member, member_recs):
+    """Re-bind an already-embedded bundle main's stub slots to the
+    bundle's current CodeResources after a reseal changed it.
+    Without this the stub keeps naming the pre-reseal seal and full
+    codesign verification fails ("invalid resource directory"),
+    even though the executable slices verify. Updates the recorded
+    stub cdhash; returns True when bytes changed."""
+    data, st = read_executable(member.executable)
+    if not (C.has_x86_64(data) and C.has_hao_slice_record(data)):
+        return False
+    new_data = _rebind_stub_slots(data, member)
+    if new_data == data:
+        return False
+    replace_executable(member.executable, new_data, st,
+                       C.sha256_hex(data))
+    rec = member_recs.get(member.rel)
+    if rec is not None:
+        info = RUNNER.codesign_info(member.executable, "x86_64")
+        if info.get("cdhash"):
+            rec["stub_cdhash"] = info["cdhash"]
+    log("re-bound stub seal slots: " + member.executable)
+    return True
+
+
 def prepare(app, requester_uid=None, dry_run=False):
     roots = allowed_roots_for(requester_uid)
     requested = app
@@ -706,6 +739,34 @@ def prepare(app, requester_uid=None, dry_run=False):
             tc["hao_runtime_commit"]
         if not commit_current and tc["ok"]:
             pass  # fall through to the hold below
+        elif not pending and commit_current and tc["ok"] and \
+                not RUNNER.codesign_verify_seal(app):
+            # Seal broken by an earlier partial-then-full embed
+            # (top CodeResources resealed after main was embedded):
+            # re-bind the main stub to the current seal in place.
+            member_recs = dict(rec.get("members", {}))
+            if not _rebind_embedded_main(main, member_recs) or \
+                    not RUNNER.codesign_verify_seal(app):
+                raise Hold("embedded bundle seal does not verify and "
+                           "stub re-bind did not repair it: " + app)
+            generation = int(rec.get("generation", 0)) + 1
+            main_rec = member_recs.get(main.rel, {})
+            tcc = migrate_tcc_grants(
+                app, C.bundle_id(app), main.rel,
+                main_rec.get("stub_cdhash"), main_rec.get("arm_cdhash"),
+                requester_uid=requester_uid)
+            rec.update({"status": "embedded", "generation": generation,
+                        "members": member_recs, "tcc_migration": tcc,
+                        "updated": int(time.time())})
+            state["bundles"][app] = rec
+            if not dry_run:
+                save_state(state)
+            log("repaired bundle seal %s (generation %d)"
+                % (app, generation))
+            return {"app": app, "status": "embedded",
+                    "detail": "seal repaired (stub re-bound)",
+                    "generation": generation,
+                    "members": sorted(member_recs)}
         elif not pending:
             return {"app": app, "status": "embedded",
                     "detail": "already current" if commit_current else
@@ -975,6 +1036,34 @@ def prepare(app, requester_uid=None, dry_run=False):
             for bundle in bundles:
                 _reseal(app, bundle, changed, cr_backups)
             _reseal(app, app, changed, cr_backups)
+            # The reseals above changed CodeResources that
+            # already-embedded bundle mains bind in stub slot -3;
+            # re-bind them or full verification of the running
+            # slice fails (partial-then-full embed, measured OBS
+            # fresh-install copy race). Deepest bundles first so a
+            # nested rebind does not stale an outer seal entry:
+            # outer CR entries name nested executables by hash, so
+            # rebind nested mains, reseal outer bundles again, then
+            # rebind the top main last.
+            nested = [m for m in members
+                      if m.kind != "main"
+                      and m.executable == C.bundle_executable(m.bundle)
+                      and m.executable not in changed]
+            nested.sort(key=lambda m: -m.bundle.count("/"))
+            rebound = False
+            for m in nested:
+                if _rebind_embedded_main(m, member_recs):
+                    rebound = True
+                    data, _st = read_executable(m.executable)
+                    mrec = member_recs.get(m.rel, {})
+                    changed[m.executable] = (
+                        data, mrec.get("stub_cdhash"),
+                        mrec.get("arm_cdhash"))
+            if rebound:
+                for bundle in bundles:
+                    _reseal(app, bundle, changed, cr_backups)
+                _reseal(app, app, changed, cr_backups)
+            _rebind_embedded_main(main, member_recs)
     except BaseException:
         # Members already replaced keep their registry rows and
         # revert records; a mid-loop failure must not strand an

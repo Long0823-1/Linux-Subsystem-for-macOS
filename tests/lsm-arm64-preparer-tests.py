@@ -182,6 +182,9 @@ class FakeRunner(P.Runner):
             return True  # stub signature itself is well-formed
         return self.anchor == "trusted"
 
+    def codesign_verify_seal(self, path, arch="x86_64"):
+        return getattr(self, "seal_ok", True)
+
     def entitlements(self, path, arch):
         ent = dict(self.ent)
         if arch == "x86_64":
@@ -378,6 +381,25 @@ class PreparerTest(unittest.TestCase):
         with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
             rows = C.parse_registry(f.read())
         self.assertEqual(len(rows), 5)
+
+    def test_broken_seal_repaired_by_rebind(self):
+        # Partial-then-full embed resealed top CodeResources after
+        # main was embedded: seal verify fails, prepare must re-bind
+        # the main stub instead of reporting "already current".
+        app, _members = make_app()
+        self.assertEqual(P.prepare(app)["generation"], 1)
+        self.fake.seal_ok = False
+        orig_rebind = P._rebind_embedded_main
+        def fake_rebind(member, member_recs):
+            self.fake.seal_ok = True
+            return True
+        P._rebind_embedded_main = fake_rebind
+        try:
+            result = P.prepare(app)
+        finally:
+            P._rebind_embedded_main = orig_rebind
+        self.assertEqual(result["detail"], "seal repaired (stub re-bound)")
+        self.assertEqual(result["generation"], 2)
 
     def test_partial_embed_failure_keeps_rows_and_revert(self):
         app, members = make_app()
