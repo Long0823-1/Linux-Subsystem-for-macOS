@@ -123,15 +123,19 @@ def classify_account(text):
     return None
 
 
+def contains_marker(text, marker):
+    # Japanese OCR often inserts spaces between characters.
+    return "".join(marker.lower().split()) in "".join((text or "").lower().split())
+
+
 def recovery_screen(text):
     """Identify the Recovery pane before sending keyboard input."""
-    t = (text or "").lower()
-    if any(s in t for s in ("disk utility", "reinstall macos",
+    if any(contains_marker(text, s) for s in ("disk utility", "reinstall macos",
                              "restore from time machine",
                              "ディスクユーティリティ", "再インストール",
                              "time machine から復元")):
         return "utilities"
-    if any(s in t for s in ("choose a language", "select a language",
+    if any(contains_marker(text, s) for s in ("choose a language", "select a language",
                              "select your language", "english",
                              "言語を選択", "主に日本語")):
         return "language"
@@ -556,7 +560,7 @@ class Driver:
                     # list, whose type-ahead selected Portugues
                     # (measured 2026-12-15).
                     text = self.ocr(shot)
-                    if any(m.lower() in text.lower() for m in ocr_markers):
+                    if any(contains_marker(text, m) for m in ocr_markers):
                         return text
                 elif prev_sig == sig[0]:
                     return text
@@ -683,7 +687,7 @@ class Driver:
         terminal_markers = ("Terminal", "bash-3.2", "ターミナル")
         pane = self.wait_screen("e-term", min_wait=2, timeout=30,
                                 ocr_markers=terminal_markers)
-        if not any(m.lower() in pane.lower() for m in terminal_markers):
+        if not any(contains_marker(pane, m) for m in terminal_markers):
             raise RuntimeError("Recovery Terminal not recognized; check OCR language data")
         self.type_text("diskutil list\n")
         self.wait(1.5 * scale)

@@ -47,6 +47,7 @@ assert gg.classify_account("ACCOUNT_RC:2\nACCOUNT_RC:0") == "success"
 assert gg.classify_account("ACCOUNT_RC:0\nACCOUNT_RC:2") == "failure"
 assert gg.recovery_screen("Restore from Time Machine\nDisk Utility") == "utilities"
 assert gg.recovery_screen("macOS Tahoe を再インストール\nディスクユーティリティ") == "utilities"
+assert gg.recovery_screen("macOS Tahoe を 再 イ ンス トー ル\nディ スク ユー ティ リティ") == "utilities"
 assert gg.recovery_screen("Choose a language\nEnglish") == "language"
 assert gg.recovery_screen("主に日本語") == "language"
 assert gg.recovery_screen("Utilities") is None  # menu bar alone is ambiguous
