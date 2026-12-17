@@ -48,12 +48,35 @@ def log(msg):
         pass
 
 
-def read_head(path, limit=1 << 20):
+def inspect_executable(path):
+    """Inspect slices without truncating large universal executables."""
     try:
         with open(path, "rb") as f:
-            return f.read(limit)
-    except OSError:
-        return b""
+            slices = C.macho_slices(f.read(4096), os.fstat(f.fileno()).st_size)
+            archs = {s.arch for s in slices}
+            arm = next((s for s in slices if s.arch in ("arm64e", "arm64")), None)
+            x86 = next((s for s in slices if s.arch == "x86_64"), None)
+            arm_main = False
+            if arm:
+                f.seek(arm.offset)
+                # Load commands precede executable contents.
+                arm_main = C.has_lc_main(f.read(min(arm.size, 1024 * 1024)))
+            record = False
+            if arm and x86:
+                f.seek(x86.offset)
+                remaining, overlap = x86.size, b""
+                while remaining:
+                    chunk = f.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    if b"haoslice\x01" in overlap + chunk:
+                        record = True
+                        break
+                    overlap = chunk[-8:]
+                    remaining -= len(chunk)
+            return archs, record, arm_main
+    except (OSError, ValueError):
+        return set(), False, False
 
 
 def classify_app(app):
@@ -67,20 +90,21 @@ def classify_app(app):
     if not mains:
         return "not-arm64", "no main executable"
     main = mains[0]
-    data = read_head(main.executable, 64 << 20)
-    if C.is_arm64_only(data):
+    archs, record, _ = inspect_executable(main.executable)
+    if archs & {"arm64", "arm64e"} and "x86_64" not in archs:
         return "arm64-only", "main executable arm64-only"
-    if C.has_x86_64(data) and C.has_hao_slice_record(data):
+    if "x86_64" in archs and record:
         # Embedded main; a nested member may still have been updated
         # back to arm64-only (partial updater).
         for m in members:
             if m.kind in ("main", "system-extension"):
                 continue
-            d = read_head(m.executable, 64 << 20)
-            if C.is_arm64_only(d) and C.has_lc_main(d):
+            nested_archs, _, nested_main = inspect_executable(m.executable)
+            if nested_archs & {"arm64", "arm64e"} and \
+                    "x86_64" not in nested_archs and nested_main:
                 return "arm64-only", "nested member updated: " + m.rel
         return "embedded", "hao stub present"
-    if C.has_x86_64(data):
+    if "x86_64" in archs:
         return "universal", "native x86_64 slice"
     return "not-arm64", "no arm64 slice"
 

@@ -279,6 +279,27 @@ class PreparerTest(unittest.TestCase):
         with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
             self.assertEqual(C.parse_registry(f.read()), [])
 
+    def test_watcher_inspects_large_fat_executable(self):
+        app, _ = make_app()
+        P.prepare(app)
+        main = os.path.join(app, "Contents/MacOS/Test")
+        arm = arm_exe("large")
+        # The marker straddles a read boundary. The ARM slice is beyond
+        # the old 64 MiB watcher limit.
+        stub = b"\x00" * ((1 << 20) - 4) + b"haoslice\x01"
+        stub_offset, arm_offset = 4096, (64 << 20) + 4096
+        header = struct.pack(">II", 0xCAFEBABE, 2)
+        header += struct.pack(">IIIII", 0x01000007, 0, stub_offset, len(stub), 0)
+        header += struct.pack(">IIIII", 0x0100000C, 0, arm_offset, len(arm), 0)
+        with open(main, "wb") as f:
+            f.write(header)
+            f.seek(stub_offset); f.write(stub)
+            f.seek(arm_offset); f.write(arm)
+        archs, record, _ = W.inspect_executable(main)
+        self.assertEqual(archs, {"x86_64", "arm64"})
+        self.assertTrue(record)
+        self.assertEqual(W.classify_app(app)[0], "embedded")
+
     def test_toolchain_missing_holds_entitlement_app(self):
         app, members = make_app()
         os.unlink(os.path.join(TOOLCHAIN, "build/hao-stub"))
