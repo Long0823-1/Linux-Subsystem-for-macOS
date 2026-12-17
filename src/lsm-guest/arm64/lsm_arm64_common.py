@@ -49,8 +49,9 @@ class Slice:
         return "Slice(%s@%d+%d)" % (self.arch, self.offset, self.size)
 
 
-def macho_slices(data):
-    """All slices of a Mach-O file's bytes; [] if not Mach-O."""
+def macho_slices(data, file_size=None):
+    """Read slice headers. file_size permits inspecting a header-only buffer."""
+    length = len(data) if file_size is None else file_size
     if len(data) < 28:
         return []
     magic = data[:4]
@@ -74,16 +75,16 @@ def macho_slices(data):
                 cputype, subtype, offset, size = struct.unpack(
                     ">IIII", data[pos:pos + 16])
                 pos += 20
-            if offset > len(data) or size > len(data) - offset:
+            if offset > length or size > length - offset:
                 return []
             out.append(Slice(cputype, subtype, offset, size))
         return out
     if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):  # thin LE
         cputype, subtype = struct.unpack("<II", data[4:12])
-        return [Slice(cputype, subtype, 0, len(data))]
+        return [Slice(cputype, subtype, 0, length)]
     if magic in (b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):  # thin BE
         cputype, subtype = struct.unpack(">II", data[4:12])
-        return [Slice(cputype, subtype, 0, len(data))]
+        return [Slice(cputype, subtype, 0, length)]
     return []
 
 
