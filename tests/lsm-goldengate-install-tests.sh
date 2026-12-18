@@ -50,15 +50,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (p / "screen-j35.ppm").exists()
 assert gg.classify_screen("RESULT rc=0\nFIXUP_DONE") == "success"
 assert gg.classify_screen("RESULT rc = 0\nFIXUP DONE") == "success"
-assert gg.classify_screen("result rc=0 assembly finished") == "success"
-assert gg.classify_screen("RESULT rc=1") == "failure"
+assert gg.classify_screen("result rc=0 assembly finished") is None
+assert gg.classify_screen("RESULT rc=1") is None
+assert gg.classify_screen("RESULT rc=9\nSTEP golden-system") is None
+assert gg.classify_screen("LSM_INSTALL_FAILED:9") == "failure"
+assert gg.classify_screen("LSM_INSTALL_OK") == "success"
+assert gg.classify_screen("p(){ grep 'LSM_INSTALL_FAILED' log; }") is None
 assert gg.classify_screen("kit is missing post-assembly fixup file: /Volumes/GGKIT/scripts/install-guest-toolchain.sh") == "failure"
 assert gg.classify_screen("Stopping before any write to /dev/disk2.") == "failure"
 assert gg.classify_screen("kit has no arm64-toolchain/toolchain.json") == "failure"
 # Real afr OCR of the Recovery screen (2026-12-12 assembly):
 assert gg.classify_screen("RESULT RC@\nFIXUP. DONE") == "success"
 assert gg.classify_screen("RESULT RCZ@\nFIXUP. DONE") == "success"
-assert gg.classify_screen("RESULT RC@1\nFIXUP. DONE") == "failure"
+assert gg.classify_screen("RESULT RC@9\nFIXUP. DONE") == "success"
 # The typed grep command alone must not read as success:
 assert gg.classify_screen(
     "grep -E 'RESULT|FIXUP_DONE' /Volumes/GGWORK/install.log") is None

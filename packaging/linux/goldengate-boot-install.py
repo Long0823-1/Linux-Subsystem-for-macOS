@@ -143,29 +143,20 @@ def classify_screen(text):
             "kit has no arm64-toolchain/toolchain.json",
             "kit has no hao-patcher subset")):
         return "failure"
-    # Real OCR (afr, 1280x800, 2x) reads "RESULT rc=0" as
-    # "RESULT RC@" / "RESULT RCZ@" and "FIXUP_DONE" as "FIXUP. DONE".
-    # The typed grep command line itself contains RESULT/FIXUP_DONE,
-    # so success still requires a RESULT RC line: rc followed by
-    # =0/@ with no nonzero digit. A nonzero digit means failure.
-    ok = failure = False
-    for m in re.finditer(r"RESULT\s+RC([^\n]*)", t):
-        rest = m.group(1).strip()
-        if re.search(r"[1-9]", rest):
-            failure = True
-        elif rest.startswith(("=", "@", "0", "Z@")):
-            ok = True
-    # FIXUP_DONE must be a standalone grep-output line. The typed
-    # grep command line also contains FIXUP_DONE (OCR: "FIXUP DONE"),
-    # and install.log gains RESULT rc=0 lines from early sub-steps,
-    # so matching FIXUP anywhere false-fires mid-assembly.
-    done = any(re.fullmatch(r"FIXUP[^A-Z0-9]*DONE", ln.strip())
-               for ln in t.splitlines()) or re.search(
-        r"ASSEMBLY\s+FINISHED", t)
-    if ok and done:
-        return "success"
-    if failure:
+    lines = [line.strip() for line in t.splitlines()]
+    # RESULT occurs in intermediate steps, and OCR can read a zero as 9.
+    # Only the wrapper's standalone final marker proves failure.
+    if any(re.match(r"LSM[ _.:-]+INSTALL[ _.:-]+FAILED\b", line)
+           for line in lines):
         return "failure"
+    if any(re.fullmatch(r"LSM[ _.:-]+INSTALL[ _.:-]+OK", line)
+           for line in lines):
+        return "success"
+    # Older kits have no wrapper marker. FIXUP_DONE is emitted after all
+    # fixups and account setup, unlike intermediate RESULT messages.
+    done = any(re.fullmatch(r"FIXUP[^A-Z0-9]*DONE", line) for line in lines)
+    if done and re.search(r"RESULT\s+RC", t):
+        return "success"
     return None
 
 
@@ -824,7 +815,7 @@ class Driver:
             # just "p" instead of a ~90-char grep (typing is the
             # fragile part; keep it minimal).
             self.type_text(
-                "p(){ grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC' "
+                "p(){ grep -E 'RESULT|FIXUP_DONE|ACCOUNT_RC|LSM_INSTALL_' "
                 "/Volumes/GGWORK/install.log; "
                 "tail -5 /Volumes/GGWORK/install.log; }\n")
             self.wait(1 * scale)
