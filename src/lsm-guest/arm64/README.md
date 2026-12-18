@@ -96,3 +96,8 @@ encountered generated code outside a loaded image. A diagnostic launch with
 `--js-flags=--jitless --disable-gpu` started the main process and renderer,
 but the renderer subsequently crashed at an ARM `brk` instruction. Full VS Code
 functionality remains unverified. The flags are not applied automatically.
+
+Zed 1.33.0 also ships `cli` and `git` beside its main executable. These
+bare executables are included in preparation. On the test guest, the bundle
+verified and both `--version` commands ran. Opening a Zed window failed because
+the guest had no compatible Metal device.

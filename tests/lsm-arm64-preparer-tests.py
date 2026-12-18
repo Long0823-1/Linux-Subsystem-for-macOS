@@ -467,6 +467,24 @@ class PreparerTest(unittest.TestCase):
 
 
 class PureLogicTest(unittest.TestCase):
+    def test_discover_bare_macos_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, "Editor.app")
+            contents = os.path.join(app, "Contents")
+            macos = os.path.join(contents, "MacOS")
+            write(os.path.join(contents, "Info.plist"),
+                  plistlib.dumps({"CFBundleExecutable": "Editor"}), 0o644)
+            for name in ("Editor", "cli", "git"):
+                write(os.path.join(macos, name), arm_exe(name))
+            os.symlink(os.path.join(macos, "cli"), os.path.join(macos, "alias"))
+            write(os.path.join(macos, "data"), b"data", 0o644)
+            write(os.path.join(macos, "script"), b"#!/bin/sh\n", 0o755)
+            members = C.discover_members(app)
+            self.assertEqual({m.rel for m in members},
+                             {"Contents/MacOS/Editor", "Contents/MacOS/cli",
+                              "Contents/MacOS/git"})
+            self.assertEqual(members[-1].kind, "main")
+
     def test_staged_bundle_preserves_implicit_executable_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = os.path.join(tmp, "Code Helper (GPU).app")
