@@ -77,6 +77,10 @@ assert gg.classify_screen("") is None
 assert gg.classify_account("ACCOUNT_RC:0") == "success"
 assert gg.classify_account("ACCOUNT RC@0") == "success"
 assert gg.classify_account("ACCOUNT_RC:1") == "failure"
+assert gg.classify_account("ACCOUNT_RC:9\nFIXUP_DONE\nLSM_INSTALL_OK") == "success"
+assert gg.classify_account("LSM_ACCOUNT_OK") == "success"
+assert gg.classify_account("LSM_ACCOUNT_FAILED") == "failure"
+assert gg.classify_account("echo ACCOUNT_RC:$? >> log; tail -5 account.log") is None
 assert gg.classify_account("grep ACCOUNT_RC /Volumes/GGWORK/install.log") is None
 assert gg.classify_account("ACCOUNT RC:@\nlsm-setup: done") == "success"
 assert gg.classify_account("ACCOUNT. RC:@\nlsm-setup: done") == "success"

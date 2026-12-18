@@ -173,6 +173,22 @@ def classify_account(text):
     # and a following "lsm-setup" line would otherwise supply a
     # bogus digit across the newline (verified 2026-12-12).
     upper = text.upper()
+    lines = [line.strip() for line in upper.splitlines()]
+    if any(re.match(r"LSM[ _.:-]+ACCOUNT[ _.:-]+FAILED\b", line)
+           for line in lines):
+        return "failure"
+    if any(re.fullmatch(r"LSM[ _.:-]+ACCOUNT[ _.:-]+OK", line)
+           for line in lines):
+        return "success"
+    # A successful installer wrapper proves the account step succeeded
+    # when it emitted an ACCOUNT_RC line. OCR may read its zero as 9.
+    if (any(re.fullmatch(r"LSM[ _.:-]+INSTALL[ _.:-]+OK", line)
+            for line in lines) and
+            any(re.match(r"ACCOUNT[ _.]+RC\s*[:=@]", line) for line in lines)):
+        return "success"
+    # Ignore the typed shell command, including digits in its arguments.
+    upper = "\n".join(line for line in lines
+                      if re.match(r"^ACCOUNT[ _.]+RC\s*[:=@]", line))
     matches = list(re.finditer(r"ACCOUNT[ _.]+RC[ \t]*[:=@]?[ \t]*([0-9]+)",
                                upper))
     if matches:
@@ -686,14 +702,16 @@ class Driver:
                          "Account already created in a previous attempt")
                 return 0
         self.type_text(
-            "a(){ grep ACCOUNT_RC /Volumes/GGWORK/install.log | tail -1; "
+            "a(){ grep -E 'ACCOUNT_RC|LSM_ACCOUNT_' /Volumes/GGWORK/install.log | tail -2; "
             "tail -3 /Volumes/GGWORK/account.log; }\n")
         self.wait(1)
         self.type_text(
             "ls /Volumes/LSMPAYLOAD; "
             "sh /Volumes/LSMPAYLOAD/lsm-offline-setup.sh "
             "/Volumes/LSMPAYLOAD > /Volumes/GGWORK/account.log 2>&1; "
-            "echo ACCOUNT_RC:$? >> /Volumes/GGWORK/install.log; "
+            "rc=$?; echo ACCOUNT_RC:$rc >> /Volumes/GGWORK/install.log; "
+            "if [ $rc -eq 0 ]; then echo LSM_ACCOUNT_OK; "
+            "else echo LSM_ACCOUNT_FAILED; fi >> /Volumes/GGWORK/install.log; "
             "tail -5 /Volumes/GGWORK/account.log\n")
         deadline = time.time() + 1800
         i = 0
