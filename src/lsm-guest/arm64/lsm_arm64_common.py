@@ -258,6 +258,25 @@ def discover_members(app):
         if depth > 8 or not contained_no_symlink(app, bundle):
             return
         contents = os.path.join(bundle, "Contents")
+        # Some apps ship command-line executables beside the main binary
+        # (Zed's cli and git). Treat them like other bare helpers.
+        macos = os.path.join(contents, "MacOS")
+        main = bundle_executable(bundle)
+        if os.path.isdir(macos) and not os.path.islink(macos):
+            for name in sorted(os.listdir(macos)):
+                p = os.path.join(macos, name)
+                if p != main and p not in seen and not os.path.islink(p) \
+                        and os.path.isfile(p) and os.access(p, os.X_OK) \
+                        and contained_no_symlink(app, p):
+                    try:
+                        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+                        with os.fdopen(fd, "rb") as f:
+                            if not macho_slices(f.read(4096), os.fstat(f.fileno()).st_size):
+                                continue
+                    except OSError:
+                        continue
+                    seen.add(p)
+                    found.append(Member("helper", bundle, p, app))
         helpers = os.path.join(contents, "Helpers")
         if os.path.isdir(helpers) and not os.path.islink(helpers):
             for name in sorted(os.listdir(helpers)):
