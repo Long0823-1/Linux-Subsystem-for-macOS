@@ -422,6 +422,28 @@ class PreparerTest(unittest.TestCase):
         self.assertEqual(result["detail"], "seal repaired (stub re-bound)")
         self.assertEqual(result["generation"], 2)
 
+    def test_dry_run_does_not_repair_broken_seal(self):
+        app, _members = make_app()
+        P.prepare(app)
+        self.fake.seal_ok = False
+        main = C.bundle_executable(app)
+        with open(main, "rb") as f:
+            before = f.read()
+        state_before = P.load_state()
+        orig_rebind = P._rebind_embedded_main
+        def unexpected_rebind(*args):
+            self.fail("dry-run must not modify the bundle")
+        P._rebind_embedded_main = unexpected_rebind
+        try:
+            result = P.prepare(app, dry_run=True)
+        finally:
+            P._rebind_embedded_main = orig_rebind
+        self.assertEqual(result["status"], "dry-run")
+        self.assertEqual(result["action"], "repair-seal")
+        with open(main, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(P.load_state(), state_before)
+
     def test_partial_embed_failure_keeps_rows_and_revert(self):
         app, members = make_app()
         orig_embed = self.fake.embed
