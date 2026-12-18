@@ -51,6 +51,11 @@ assert gg.recovery_screen("macOS Tahoe を 再 イ ンス トー ル\nディ ス
 assert gg.recovery_screen("Choose a language\nEnglish") == "language"
 assert gg.recovery_screen("主に日本語") == "language"
 assert gg.recovery_screen("Utilities") is None  # menu bar alone is ambiguous
+assert gg.assembly_launch_status("Started erase on disk0\nFormatting disk0s2") is None
+assert gg.assembly_launch_status("install started pid 123") == "started"
+assert gg.assembly_launch_status("Error: -69877: Couldn't open device") == "failure"
+assert gg.assembly_launch_status("diskutil: interrupted") == "failure"
+assert gg.assembly_launch_status("disk selection failed") == "failure"
 # afr-only tesseract (Arch default here) must not pick eng
 import subprocess
 orig = gg.subprocess.run
