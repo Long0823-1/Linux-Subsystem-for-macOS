@@ -135,6 +135,14 @@ def classify_screen(text):
     if not text:
         return None
     t = text.upper()
+    # The installer can exit before golden-image.py prints RESULT. These
+    # messages are emitted by the preflight itself, outside the typed poll.
+    if any(contains_marker(text, marker) for marker in (
+            "kit is missing post-assembly fixup file:",
+            "stopping before any write to /dev/",
+            "kit has no arm64-toolchain/toolchain.json",
+            "kit has no hao-patcher subset")):
+        return "failure"
     # Real OCR (afr, 1280x800, 2x) reads "RESULT rc=0" as
     # "RESULT RC@" / "RESULT RCZ@" and "FIXUP_DONE" as "FIXUP. DONE".
     # The typed grep command line itself contains RESULT/FIXUP_DONE,
