@@ -369,6 +369,30 @@ grep -q 'mount attempt 3/3' "$EMPTY/GGWORK/account-error.log" \
 grep -q 'no Data volume after mount retries' "$TMP/nodata.log" \
   || fail "no-Data error not reported"
 
+# Recovery may run with umask 077 and a payload copied with mode 0700.
+# The user watcher must still be able to read the root-owned modules.
+for f in lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py \
+         lsm-arm64-watcher.py lsm_arm64_common.py install-arm64-preparer.sh; do
+  printf '#!/bin/sh\n' >"$PAYLOAD/$f"
+  chmod 700 "$PAYLOAD/$f"
+done
+(umask 077; run_setup) >/dev/null || fail "restrictive umask setup failed"
+python3 - "$DATA" <<'PYEOF' || fail "ARM watcher installation permissions incorrect"
+import os, stat, sys
+root = sys.argv[1]
+for path, mode in [
+    ("usr/local/lib/lsm", 0o755),
+    ("usr/local/lib/lsm/lsm-arm64-preparer.py", 0o644),
+    ("usr/local/lib/lsm/lsm-arm64-watcher.py", 0o644),
+    ("usr/local/lib/lsm/lsm_arm64_common.py", 0o644),
+    ("usr/local/lib/lsm/lsm-arm64-launcher", 0o755),
+    ("Users/taro/Library/LaunchAgents/com.lsm.arm64-fixer.plist", 0o644),
+]:
+    actual = stat.S_IMODE(os.stat(os.path.join(root, path)).st_mode)
+    if actual != mode:
+        raise SystemExit(f"{path}: {actual:o} != {mode:o}")
+PYEOF
+
 # Invalid username is rejected.
 printf 'username=Root\n' >"$PAYLOAD/settings"
 if run_setup 2>/dev/null; then fail "invalid username accepted"; fi
