@@ -93,9 +93,8 @@ def classify_app(app):
     archs, record, _ = inspect_executable(main.executable)
     if archs & {"arm64", "arm64e"} and "x86_64" not in archs:
         return "arm64-only", "main executable arm64-only"
-    if "x86_64" in archs and record:
-        # Embedded main; a nested member may still have been updated
-        # back to arm64-only (partial updater).
+    if "x86_64" in archs:
+        # A native or embedded main can coexist with arm64-only helpers.
         for m in members:
             if m.kind in ("main", "system-extension"):
                 continue
@@ -103,6 +102,7 @@ def classify_app(app):
             if nested_archs & {"arm64", "arm64e"} and \
                     "x86_64" not in nested_archs and nested_main:
                 return "arm64-only", "nested member updated: " + m.rel
+    if "x86_64" in archs and record:
         return "embedded", "hao stub present"
     if "x86_64" in archs:
         return "universal", "native x86_64 slice"

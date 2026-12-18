@@ -403,6 +403,35 @@ class PreparerTest(unittest.TestCase):
             rows = C.parse_registry(f.read())
         self.assertEqual(len(rows), 5)
 
+    def test_native_main_with_arm_helpers_is_reported_and_held(self):
+        app, _members = make_app()
+        main = C.bundle_executable(app)
+        write(main, thin_macho(0x01000007, "native-main"))
+        self.assertEqual(W.classify_app(app)[0], "arm64-only")
+        before = {}
+        for m in C.discover_members(app):
+            with open(m.executable, "rb") as f:
+                before[m.rel] = f.read()
+        with self.assertRaisesRegex(P.Hold, "native main with arm64-only"):
+            P.prepare(app)
+        for m in C.discover_members(app):
+            with open(m.executable, "rb") as f:
+                self.assertEqual(f.read(), before[m.rel])
+        self.assertEqual(P.load_state()["bundles"][app]["status"], "held")
+        for m in C.discover_members(app):
+            if m.kind != "main":
+                write(m.executable, thin_macho(0x01000007, "native"))
+        self.assertEqual(W.classify_app(app)[0], "universal")
+        self.assertEqual(P.prepare(app)["status"], "superseded-universal")
+        self.assertNotIn("hold_reason", P.load_state()["bundles"][app])
+
+    def test_native_main_without_arm_helpers_remains_universal(self):
+        app, _members = make_app()
+        for m in C.discover_members(app):
+            write(m.executable, thin_macho(0x01000007, "native"))
+        self.assertEqual(W.classify_app(app)[0], "universal")
+        self.assertEqual(P.prepare(app)["status"], "universal")
+
     def test_broken_seal_repaired_by_rebind(self):
         # Partial-then-full embed resealed top CodeResources after
         # main was embedded: seal verify fails, prepare must re-bind
