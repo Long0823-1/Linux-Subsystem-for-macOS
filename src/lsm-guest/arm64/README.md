@@ -82,3 +82,17 @@ ld64.lld, python runtime, libSystem.tbd) still need to be produced
 and hash-pinned; until then the preparer reports
 `toolchain incomplete` and holds entitlement-claiming apps.
 System extensions are detected and reported unsupported (Phase 2).
+
+## Measured application behavior
+
+On a fresh GoldenGate SSD install, OBS 33.0.3 embedded its main executable
+and four helpers automatically. Its camera system extension remains unsupported.
+Audio and video access were denied in the test and capture was not verified.
+
+VS Code 1.151.0 uses helper bundles without `CFBundleExecutable`. Staging
+preserves the original `.app` name so macOS can resolve their Info.plist slot
+while verifying the stub. The default VS Code launch was refused when HaoExec
+encountered generated code outside a loaded image. A diagnostic launch with
+`--js-flags=--jitless --disable-gpu` started the main process and renderer.
+This does not establish full VS Code functionality. The flags are not applied
+automatically.
