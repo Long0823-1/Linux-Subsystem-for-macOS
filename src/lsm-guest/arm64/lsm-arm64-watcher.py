@@ -23,6 +23,7 @@ Usage: lsm-arm64-watcher.py [--check] [--status] [dir ...]
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -121,42 +122,85 @@ def request(action, app):
     return name
 
 
-def scan(dirs, check=False):
+def bundle_ready(app):
+    """Check the original seal before requesting preparation of a new app."""
+    seal = os.path.join(app, "Contents", "_CodeSignature", "CodeResources")
+    if not os.path.isfile(seal):
+        return False
+    exe = C.bundle_executable(app)
+    if not exe:
+        return False
+    archs, _record, _main = inspect_executable(exe)
+    arch = "arm64e" if "arm64e" in archs else "arm64"
+    try:
+        result = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "--arch", arch, app],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def process_app(app, check=False, pending=None):
+    state, detail = classify_app(app)
+    if check:
+        if state == "arm64-only":
+            log("arm64-only: %s (%s)" % (app, detail))
+    elif pending is not None and (
+            (state == "arm64-only" and detail == "main executable arm64-only"
+             and not bundle_ready(app)) or
+            (state == "not-arm64" and detail in
+             ("no executable", "no main executable"))):
+        # WatchPaths can fire while an app is still being copied.
+        pending.append(app)
+    elif state == "arm64-only":
+        try:
+            rid = request("prepare", app)
+            log("requested prepare: %s (%s, %s)" % (app, detail, rid))
+        except OSError as e:
+            log("request failed (preparer daemon installed?): "
+                "%s: %s" % (app, e))
+    elif state in ("universal", "embedded") and not check:
+        # Let the preparer check existing embedded seals and stale rows.
+        try:
+            request("prepare", app)
+        except OSError:
+            pass
+    return app, state, detail
+
+
+def scan(dirs, check=False, pending=None):
     results = []
     for d in dirs:
         if not os.path.isdir(d):
             continue
         for name in sorted(os.listdir(d)):
             app = os.path.join(d, name)
-            if not name.endswith(".app") or not os.path.isdir(app) \
-                    or os.path.islink(app):
-                continue
-            state, detail = classify_app(app)
-            results.append((app, state, detail))
-            if state == "arm64-only":
-                if check:
-                    log("arm64-only: %s (%s)" % (app, detail))
-                else:
-                    try:
-                        rid = request("prepare", app)
-                        log("requested prepare: %s (%s, %s)"
-                            % (app, detail, rid))
-                    except OSError as e:
-                        log("request failed (preparer daemon installed?): "
-                            "%s: %s" % (app, e))
-            elif state in ("universal", "embedded") and not check:
-                # Universal: let the preparer drop stale rows if this
-                # app was previously embedded. Embedded: let it
-                # verify the seal/tamper state and repair a stub
-                # whose slot -3 went stale after a partial-then-full
-                # embed (fresh-install copy race); it returns
-                # "already current" without touching the bundle
-                # otherwise, so this cannot loop.
-                try:
-                    request("prepare", app)
-                except OSError:
-                    pass
+            if name.endswith(".app") and os.path.isdir(app) \
+                    and not os.path.islink(app):
+                results.append(process_app(app, check, pending))
     return results
+
+
+def retry_pending(pending, delays=(2, 5, 10, 20, 40, 60)):
+    """Retry incomplete copies without rescanning unrelated applications."""
+    for delay in delays:
+        if not pending:
+            return
+        time.sleep(delay)
+        remaining = []
+        for app in pending:
+            if os.path.isdir(app) and not os.path.islink(app):
+                process_app(app, pending=remaining)
+        pending = remaining
+    for app in pending:
+        if os.path.isdir(app) and not os.path.islink(app) and \
+                classify_app(app)[0] == "arm64-only":
+            # Preserve the existing policy for unsealed apps. The privileged
+            # preparer independently verifies any present resource seal.
+            process_app(app)
+        else:
+            log("deferred incomplete app until next scan: " + app)
 
 
 def main(argv=None):
@@ -167,7 +211,10 @@ def main(argv=None):
     check = "--check" in argv
     argv = [a for a in argv if a != "--check"]
     dirs = argv or ["/Applications", os.path.expanduser("~/Applications")]
-    scan(dirs, check=check)
+    pending = None if check else []
+    scan(dirs, check=check, pending=pending)
+    if pending:
+        retry_pending(pending)
     return 0
 
 

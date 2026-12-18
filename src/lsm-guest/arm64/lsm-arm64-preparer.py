@@ -853,6 +853,16 @@ def prepare(app, requester_uid=None, dry_run=False):
     plan = []
     warnings = []
     resource_seal_verified = False
+    seal_dir = os.path.join(app, "Contents", "_CodeSignature")
+    if C.is_arm64_only(main_data) and os.path.lexists(seal_dir):
+        seal = os.path.join(seal_dir, "CodeResources")
+        arch = C.arm_slice(main_data).arch
+        if not C.contained_no_symlink(app, seal) or not os.path.isfile(seal) or \
+                not RUNNER.codesign_verify_seal(app, arch):
+            reason = "original app resource seal is incomplete or invalid"
+            _record_hold(state, app, rec, "held", reason, dry_run)
+            raise Hold(reason + ": " + app)
+        resource_seal_verified = True
     for m in members:
         data, st = read_executable(m.executable)
         if not C.is_arm64_only(data):
