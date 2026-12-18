@@ -19,6 +19,9 @@ in-place + identity registry**.
   `~/Applications`, detects arm64-only bundles and updates, and
   drops a JSON request into the sticky request directory. It never
   modifies a bundle or the registry itself.
+  When a newly copied app has an incomplete seal, the watcher retries
+  briefly. The preparer independently verifies the original resource seal
+  before modifying a signed bundle and holds incomplete or invalid seals.
 - `lsm-arm64-preparer.py` (root LaunchDaemon
   `com.lsm.arm64-preparer`) is the security boundary: path
   normalization under allowed roots with no symlink components,

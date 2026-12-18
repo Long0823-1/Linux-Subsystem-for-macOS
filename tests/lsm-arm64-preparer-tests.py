@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARM64_DIR = os.path.join(ROOT, "src/lsm-guest/arm64")
@@ -468,7 +469,7 @@ class PreparerTest(unittest.TestCase):
             P.prepare(app)
         write(path, arm_exe("resource"))
         self.fake.seal_ok = False
-        with self.assertRaisesRegex(P.Hold, "app resource seal does not verify"):
+        with self.assertRaisesRegex(P.Hold, "resource seal is incomplete or invalid"):
             P.prepare(app)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), arm_exe("resource"))
@@ -489,6 +490,32 @@ class PreparerTest(unittest.TestCase):
         cr["files2"]["Resources/app/../../outside"] = {"hash2": b"x" * 32}
         write(seal, plistlib.dumps(cr), 0o644)
         self.assertEqual(list(C.resource_executables(app)), [path])
+
+    def test_incomplete_seal_holds_before_any_embedding(self):
+        app, members = make_app()
+        self.fake.seal_ok = False
+        with self.assertRaisesRegex(P.Hold, "resource seal is incomplete or invalid"):
+            P.prepare(app, dry_run=True)
+        self.assertNotIn(app, P.load_state()["bundles"])
+        with self.assertRaisesRegex(P.Hold, "resource seal is incomplete or invalid"):
+            P.prepare(app)
+        self.assertEqual(self.fake.embed_order, [])
+        for rel, data in members.items():
+            with open(os.path.join(app, rel), "rb") as f:
+                self.assertEqual(f.read(), data)
+        self.assertEqual(P.status([app])["bundles"][app]["status"], "held")
+
+    def test_watcher_retries_incomplete_copy_before_request(self):
+        app, _ = make_app()
+        pending, requests = [], []
+        with mock.patch.object(W, "bundle_ready", side_effect=[False, False, True]), \
+                mock.patch.object(W, "request", side_effect=lambda a, p: requests.append(p) or "id"), \
+                mock.patch.object(W, "log"):
+            W.process_app(app, pending=pending)
+            self.assertEqual(pending, [app])
+            self.assertEqual(requests, [])
+            W.retry_pending(pending, delays=(0, 0))
+        self.assertEqual(requests, [app])
 
     def test_broken_seal_repaired_by_rebind(self):
         # Partial-then-full embed resealed top CodeResources after
