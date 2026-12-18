@@ -390,9 +390,20 @@ class Driver:
         cpus_env = os.environ.get("LSM_GG_CPUS")
         mem_env = os.environ.get("LSM_GG_MEMORY_MIB")
         def_cpus, def_mem = default_resources()
+        storage = os.environ.get("LSM_GG_RECOVERY_STORAGE", "nvme")
+        if storage not in ("nvme", "ahci"):
+            raise RuntimeError("LSM_GG_RECOVERY_STORAGE must be nvme or ahci")
+        # The target remains NVMe to match the installed VM. AHCI provides
+        # an alternative Recovery path for the installer and work disks.
+        machine = "q35,accel=kvm,sata=" + ("on" if storage == "ahci" else "off")
+        installer_device = ("ide-hd,drive=inst,bus=ide.0,serial=GGINST,bootindex=1"
+                            if storage == "ahci" else
+                            "nvme,drive=inst,serial=GGINST,bootindex=1")
+        work_device = ("ide-hd,drive=wrk,bus=ide.1,serial=GGWORKDISK"
+                       if storage == "ahci" else "nvme,drive=wrk,serial=GGWORKDISK")
         return [
             str(self.qemu), "-name", f"{self.args.vm} (Golden Gate assembly)",
-            "-machine", "q35,accel=kvm,sata=off",
+            "-machine", machine,
             "-cpu", "Skylake-Client-noTSX-IBRS,+ssse3,+sse4.2,+popcnt,"
                     "+avx,+aes,+xsave,+xsaveopt",
             "-m", mem_env or str(def_mem),
@@ -400,7 +411,7 @@ class Driver:
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={vars_}",
             "-drive", self.prepare_overlay(),
-            "-device", "nvme,drive=inst,serial=GGINST,bootindex=1",
+            "-device", installer_device,
             "-drive", f"file={self.disk},format=qcow2,if=none,id=tgt"
                       + drive_opts(self.disk),
             "-device", "nvme,drive=tgt,serial=GGTARGET",
@@ -411,7 +422,7 @@ class Driver:
                       + (",file.locking=off,cache=writeback"
                          if "/mnt/ntfs-" in str(self.work)
                          else drive_opts(self.work)),
-            "-device", "nvme,drive=wrk,serial=GGWORKDISK",
+            "-device", work_device,
             "-device", "isa-applesmc,osk=ourhardworkbythesewordsguarded"
                        "pleasedontsteal(c)AppleComputerInc",
             "-device", "VGA", "-display", display,

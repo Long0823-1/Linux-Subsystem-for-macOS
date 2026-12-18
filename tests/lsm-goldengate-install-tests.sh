@@ -129,6 +129,27 @@ with tempfile.TemporaryDirectory() as td:
     assert "driver=vvfat" in joined and "label=LSMPAYLOAD" in joined, joined
     assert "read-only=on" in joined, joined
     assert "file.locking=off" in joined, joined
+    import os
+    previous_storage = os.environ.get("LSM_GG_RECOVERY_STORAGE")
+    try:
+        os.environ["LSM_GG_RECOVERY_STORAGE"] = "ahci"
+        ahci = " ".join(drv.qemu_args("/r/CODE.fd", "/r/VARS.fd"))
+        assert "q35,accel=kvm,sata=on" in ahci
+        assert "ide-hd,drive=inst,bus=ide.0" in ahci
+        assert "ide-hd,drive=wrk,bus=ide.1" in ahci
+        assert "nvme,drive=tgt,serial=GGTARGET" in ahci
+        os.environ["LSM_GG_RECOVERY_STORAGE"] = "invalid"
+        try:
+            drv.qemu_args("/r/CODE.fd", "/r/VARS.fd")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("invalid storage must be rejected")
+    finally:
+        if previous_storage is None:
+            os.environ.pop("LSM_GG_RECOVERY_STORAGE", None)
+        else:
+            os.environ["LSM_GG_RECOVERY_STORAGE"] = previous_storage
     # Assembly window on the desktop when a session is reachable,
     # headless otherwise; LSM_GG_DISPLAY overrides.
     import os
