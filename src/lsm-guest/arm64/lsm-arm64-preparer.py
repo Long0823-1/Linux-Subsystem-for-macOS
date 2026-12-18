@@ -437,6 +437,8 @@ def keep_original(data):
 
 
 def original_bytes(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise Hold("invalid backup digest")
     p = os.path.join(STATE_DIR, "arm64-originals", digest)
     with open(p, "rb") as f:
         data = f.read()
@@ -447,9 +449,28 @@ def original_bytes(digest):
 
 # ------------------------------------------------------------- file IO
 
-def read_executable(path):
-    """(data, stat) read once via O_NOFOLLOW; refuse set-ID/hardlink."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+@contextlib.contextmanager
+def open_parent(path):
+    """Open each parent without following links, keeping the final dir open."""
+    if not os.path.isabs(path) or path != os.path.normpath(path):
+        raise Hold("non-canonical path: " + path)
+    parts = path.split("/")[1:]
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise Hold("invalid path: " + path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def read_executable_at(parent, name, path):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -469,36 +490,43 @@ def read_executable(path):
         os.close(fd)
 
 
+def read_executable(path):
+    """Read through no-follow descriptors; refuse set-ID and hard links."""
+    with open_parent(path) as (parent, name):
+        return read_executable_at(parent, name, path)
+
+
 def replace_executable(path, data, expect_st, expect_sha):
     """Rename DATA over PATH only if PATH still holds the verified
     inode/bytes. Preserves mode and ownership of the original."""
-    cur_data, cur_st = read_executable(path)
-    if (cur_st.st_ino, cur_st.st_dev) != (expect_st.st_ino, expect_st.st_dev) \
-            or C.sha256_hex(cur_data) != expect_sha:
-        raise Hold("executable changed during prepare (TOCTOU): " + path)
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".lsm-arm64-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, stat.S_IMODE(expect_st.st_mode))
+    with open_parent(path) as (parent, name):
+        cur_data, cur_st = read_executable_at(parent, name, path)
+        if (cur_st.st_ino, cur_st.st_dev) != (expect_st.st_ino, expect_st.st_dev) \
+                or C.sha256_hex(cur_data) != expect_sha:
+            raise Hold("executable changed during prepare (TOCTOU): " + path)
+        tmp = ".lsm-arm64-" + os.urandom(16).hex()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent)
         try:
-            os.chown(tmp, expect_st.st_uid, expect_st.st_gid)
-        except OSError:
-            pass
-        # Re-check identity immediately before the rename.
-        st2 = os.lstat(path)
-        if (st2.st_ino, st2.st_dev) != (expect_st.st_ino, expect_st.st_dev):
-            raise Hold("executable replaced during prepare: " + path)
-        os.rename(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+                os.fchmod(f.fileno(), stat.S_IMODE(expect_st.st_mode))
+                try:
+                    os.fchown(f.fileno(), expect_st.st_uid, expect_st.st_gid)
+                except OSError:
+                    pass
+            st2 = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (st2.st_ino, st2.st_dev) != (expect_st.st_ino, expect_st.st_dev):
+                raise Hold("executable replaced during prepare: " + path)
+            os.rename(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=parent)
+            except OSError:
+                pass
+            raise
 
 
 def quarantine_value(app):
@@ -1191,16 +1219,13 @@ def _reseal(app, bundle, changed, cr_backups):
                     break
     if not entries:
         return
-    with open(cr_path, "rb") as f:
-        orig = f.read()
+    orig, st = read_executable(cr_path)
     key = os.path.relpath(cr_path, app)
     if key not in cr_backups:
         cr_backups[key] = keep_original(orig)
     new = C.reseal_coderesources(orig, entries)
     if new != orig:
-        st = os.lstat(cr_path)
-        _atomic_write(cr_path, new, stat.S_IMODE(st.st_mode),
-                      owner=(st.st_uid, st.st_gid))
+        replace_executable(cr_path, new, st, C.sha256_hex(orig))
         log("resealed CodeResources: " + cr_path)
 
 
@@ -1387,24 +1412,48 @@ def revert(app, requester_uid=None):
                                             "partial-embedded",
                                             "rename-fallback"):
         raise Hold("no embedded record for " + app)
+    def recorded_path(rel):
+        if not isinstance(rel, str) or os.path.isabs(rel) or \
+                any(p in ("", ".", "..") for p in rel.split("/")):
+            raise Hold("invalid recorded bundle path")
+        path = os.path.join(app, rel)
+        if not C.contained_no_symlink(app, path):
+            raise Hold("recorded path contains a symlink: " + rel)
+        return path
+
+    # Validate every backup and current file before changing any of them.
+    restore = []
     for rel, m in rec.get("members", {}).items():
-        exe = os.path.join(app, rel)
+        exe = recorded_path(rel)
         orig = original_bytes(m["orig_sha256"])
+        cur, st = read_executable(exe)
+        sibling = None
         if rec["status"] == "rename-fallback":
-            sibling = exe + ".lsm-arm64"
-            if os.path.isfile(sibling):
-                os.unlink(sibling)
-            _atomic_write(exe, orig, 0o755)
+            sibling = recorded_path(rel + ".lsm-arm64")
+            saved, _ = read_executable(sibling)
+            if C.sha256_hex(saved) != m["orig_sha256"] or not C.has_x86_64(cur):
+                raise Hold("rename fallback changed since preparation: " + rel)
         else:
-            cur, st = read_executable(exe)
-            replace_executable(exe, orig, st, C.sha256_hex(cur))
+            if not (C.has_x86_64(cur) and C.has_hao_slice_record(cur)):
+                raise Hold("executable was updated since preparation: " + rel)
+            for arch, key in (("x86_64", "stub_cdhash"), (m["arch"], "arm_cdhash")):
+                expected = m.get(key)
+                actual = RUNNER.codesign_info(exe, arch).get("cdhash")
+                if not expected or actual != expected or not RUNNER.codesign_verify(exe, arch):
+                    raise Hold("executable signature changed since preparation: " + rel)
+        restore.append((exe, orig, st, C.sha256_hex(cur), sibling))
     for rel, digest in rec.get("coderesources", {}).items():
-        if os.path.isabs(rel) or ".." in rel.split("/"):
-            raise Hold("bad recorded CodeResources path: " + rel)
-        target = os.path.join(app, rel)
-        if not C.contained_no_symlink(app, target):
-            raise Hold("CodeResources path escapes bundle: " + rel)
-        _atomic_write(target, original_bytes(digest), 0o644)
+        target = recorded_path(rel)
+        cur, st = read_executable(target)
+        restore.append((target, original_bytes(digest), st, C.sha256_hex(cur), None))
+    for target, orig, st, digest, sibling in restore:
+        replace_executable(target, orig, st, digest)
+        if sibling:
+            with open_parent(sibling) as (parent, name):
+                saved, _ = read_executable_at(parent, name, sibling)
+                if C.sha256_hex(saved) != C.sha256_hex(orig):
+                    raise Hold("rename fallback backup changed: " + sibling)
+                os.unlink(name, dir_fd=parent)
     rec["status"] = "reverted"
     rec["updated"] = int(time.time())
     state["bundles"][app] = rec

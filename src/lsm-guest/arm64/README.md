@@ -42,6 +42,8 @@ in-place + identity registry**.
 - Originals are kept content-addressed under
   `/Library/Application Support/LSM/arm64-originals`;
   `revert` restores executables and CodeResources byte-for-byte.
+  Revert first checks recorded backups and current executable signatures.
+  It refuses changed executables and symlinked paths before restoring files.
   App updates are re-embedded with a registry generation bump;
   still-embedded nested members keep their rows.
 - The root-owned registry

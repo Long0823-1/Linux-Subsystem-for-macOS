@@ -293,6 +293,61 @@ class PreparerTest(unittest.TestCase):
         with open(os.path.join(STATE, P.REGISTRY_NAME)) as f:
             self.assertEqual(C.parse_registry(f.read()), [])
 
+    def test_revert_refuses_symlinked_parent_before_any_write(self):
+        app, _ = make_app()
+        P.prepare(app)
+        main = C.bundle_executable(app)
+        with open(main, "rb") as f:
+            main_before = f.read()
+        helpers = os.path.join(app, "Contents", "Helpers")
+        outside = os.path.join(TMP, "outside-helpers")
+        os.rename(helpers, outside)
+        os.symlink(outside, helpers)
+        with open(os.path.join(outside, "helper"), "rb") as f:
+            outside_before = f.read()
+        try:
+            with self.assertRaisesRegex(P.Hold, "symlink"):
+                P.revert(app)
+            with open(main, "rb") as f:
+                self.assertEqual(f.read(), main_before)
+            with open(os.path.join(outside, "helper"), "rb") as f:
+                self.assertEqual(f.read(), outside_before)
+        finally:
+            os.unlink(helpers)
+            os.rename(outside, helpers)
+
+    def test_revert_refuses_updated_executable_before_any_write(self):
+        app, _ = make_app()
+        P.prepare(app)
+        main = C.bundle_executable(app)
+        with open(main, "rb") as f:
+            main_before = f.read()
+        write(os.path.join(app, "Contents/Helpers/helper"), arm_exe("updated"))
+        with self.assertRaisesRegex(P.Hold, "updated since preparation"):
+            P.revert(app)
+        with open(main, "rb") as f:
+            self.assertEqual(f.read(), main_before)
+
+    def test_backup_digest_rejects_paths(self):
+        with self.assertRaisesRegex(P.Hold, "invalid backup digest"):
+            P.original_bytes("../outside")
+
+    def test_opt_in_rename_fallback_reverts_verified_backup(self):
+        app, members = make_app()
+        self.fake.ent = {}
+        os.unlink(os.path.join(TOOLCHAIN, "build/hao-stub"))
+        launcher = os.path.join(TMP, "launcher")
+        write(launcher, thin_macho(0x01000007, "launcher"))
+        with mock.patch.dict(os.environ, {
+                "LSM_ARM64_RENAME_FALLBACK": "1",
+                "LSM_ARM64_LAUNCHER": launcher}):
+            self.assertEqual(P.prepare(app)["status"], "rename-fallback")
+        self.assertEqual(P.revert(app)["status"], "reverted")
+        main = C.bundle_executable(app)
+        with open(main, "rb") as f:
+            self.assertEqual(f.read(), members["Contents/MacOS/Test"])
+        self.assertFalse(os.path.lexists(main + ".lsm-arm64"))
+
     def test_watcher_inspects_large_fat_executable(self):
         app, _ = make_app()
         P.prepare(app)
