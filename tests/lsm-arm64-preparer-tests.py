@@ -467,6 +467,24 @@ class PreparerTest(unittest.TestCase):
 
 
 class PureLogicTest(unittest.TestCase):
+    def test_staged_bundle_preserves_implicit_executable_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "Code Helper (GPU).app")
+            exe = os.path.join(bundle, "Contents", "MacOS", "Code Helper (GPU)")
+            os.makedirs(os.path.dirname(exe))
+            info = plistlib.dumps({"CFBundleName": "Code Helper (GPU)"})
+            with open(os.path.join(bundle, "Contents", "Info.plist"), "wb") as f:
+                f.write(info)
+            member = C.Member("helper", bundle, exe, tmp)
+            snap = P._snapshot_for_embed(tmp, 0, member, exe, b"executable", None)
+            self.assertTrue(snap.endswith("Code Helper (GPU).app/Contents/MacOS/Code Helper (GPU)"))
+            staged_info = os.path.join(P._staged_bundle(tmp, "snap", 0, member),
+                                       "Contents", "Info.plist")
+            with open(staged_info, "rb") as f:
+                self.assertEqual(f.read(), info)
+            self.assertTrue(P._staged_bundle(tmp, "out", 0, member).endswith(
+                "Code Helper (GPU).app"))
+
     def test_original_hao_entitlements_prevent_rename_fallback(self):
         for key in C.HAO_ENTITLEMENTS:
             with self.subTest(key=key):

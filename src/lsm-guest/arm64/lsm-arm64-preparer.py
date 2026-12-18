@@ -586,6 +586,13 @@ def _verify_embedded(orig_data, new_data, orig_info, orig_ent, snapshot_out):
     return stub_info
 
 
+def _staged_bundle(staging, label, index, member):
+    # Preserve the bundle name. Some Electron helpers omit
+    # CFBundleExecutable and macOS derives it from the .app directory.
+    return os.path.join(staging, "%s-%d" % (label, index),
+                        os.path.basename(member.bundle))
+
+
 def _snapshot_for_embed(staging, index, member, bundle_main, data,
                         orig_cr_bytes):
     """Snapshot path hao-embed can verify bound slots against.
@@ -604,7 +611,8 @@ def _snapshot_for_embed(staging, index, member, bundle_main, data,
         with open(snap, "wb") as f:
             f.write(data)
         return snap
-    contents = os.path.join(staging, "snap-%d" % index, "Contents")
+    contents = os.path.join(_staged_bundle(staging, "snap", index, member),
+                            "Contents")
     macos = os.path.join(contents, "MacOS")
     os.makedirs(macos)
     snap = os.path.join(macos, os.path.basename(member.executable))
@@ -972,21 +980,17 @@ def prepare(app, requester_uid=None, dry_run=False):
                     # Contents/MacOS/<name>, and a "<name>.out" file
                     # fails with "invalid Info.plist" (measured
                     # Phase 1, OBS helpers).
-                    out_dir = os.path.join(
-                        staging, "out-%d" % len(changed),
-                        "Contents", "MacOS")
+                    out_bundle = _staged_bundle(staging, "out", len(changed), m)
+                    snap_bundle = _staged_bundle(staging, "snap", len(changed), m)
+                    out_dir = os.path.join(out_bundle, "Contents", "MacOS")
                     os.makedirs(out_dir)
                     out = os.path.join(
                         out_dir, os.path.basename(m.executable))
                     for rel in ("Info.plist",
                                 "_CodeSignature/CodeResources"):
-                        src = os.path.join(
-                            staging, "snap-%d" % len(changed),
-                            "Contents", rel)
+                        src = os.path.join(snap_bundle, "Contents", rel)
                         if os.path.isfile(src):
-                            dst = os.path.join(
-                                staging, "out-%d" % len(changed),
-                                "Contents", rel)
+                            dst = os.path.join(out_bundle, "Contents", rel)
                             os.makedirs(os.path.dirname(dst),
                                         exist_ok=True)
                             shutil.copyfile(src, dst)
