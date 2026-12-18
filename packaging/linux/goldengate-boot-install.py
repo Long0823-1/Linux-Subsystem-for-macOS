@@ -142,6 +142,18 @@ def recovery_screen(text):
     return None
 
 
+def assembly_launch_status(text):
+    """Recognize gg-run's response without interrupting disk formatting."""
+    failures = ("disk selection failed", "GGKIT not mounted",
+                "kit is on work/target", "diskutil: interrupted",
+                "couldn't open device", "error: -")
+    if any(contains_marker(text, s) for s in failures):
+        return "failure"
+    if contains_marker(text, "install started"):
+        return "started"
+    return None
+
+
 _OCR_LANG = None
 
 
@@ -735,31 +747,25 @@ class Driver:
                 "/Volumes/GGWORK/install.log; "
                 "tail -5 /Volumes/GGWORK/install.log; }\n")
             self.wait(1 * scale)
-            for attempt in (0, 1):
-                self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
+            self.type_text("sh /Volumes/GGKIT/gg-run.sh\n")
+            # gg-run formats GGWORK in the foreground before printing
+            # "install started". Formatting can take minutes. Never
+            # interrupt it or retry a potentially destructive operation.
+            launch_deadline = time.time() + 600 * scale
+            while time.time() < launch_deadline:
                 self.wait(5 * scale)
                 run_text = self.ocr(self.shot("g-run"))
-                if "install started" in run_text:
+                launch = assembly_launch_status(run_text)
+                if launch == "started":
                     break
-                if attempt and ("disk selection failed" in run_text
-                                 or "GGKIT not mounted" in run_text
-                                 or "kit is on work/target" in run_text):
-                    # gg-run.sh exited without starting the install
-                    # (e.g. "disk selection failed" when the target
-                    # enumerated past its scan range, measured
-                    # 2026-12-17). Monitoring install.log would
-                    # spin on grep/tail errors until the assembly
-                    # timeout; fail now with the screen as evidence.
-                    # A still-running eraseDisk shows none of these
-                    # markers and falls through to monitoring.
-                    print("gg-run.sh did not start the install; "
-                          f"see {self.state}", file=sys.stderr)
+                if launch == "failure":
+                    print(f"gg-run.sh failed before assembly; see {self.state}",
+                          file=sys.stderr)
                     return 4
-                if attempt:
-                    break
-                log("gg-run.sh did not start; retrying once")
-                self.key_combo(["ctrl", "c"], 100)
-                self.wait(1 * scale)
+            else:
+                print(f"gg-run.sh did not confirm startup; see {self.state}",
+                      file=sys.stderr)
+                return 4
             deadline = time.time() + self.args.timeout
             started = time.time()
             i = 0
