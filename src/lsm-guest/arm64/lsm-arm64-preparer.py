@@ -852,12 +852,22 @@ def prepare(app, requester_uid=None, dry_run=False):
     # Classify every arm64-only member before touching anything.
     plan = []
     warnings = []
+    resource_seal_verified = False
     for m in members:
         data, st = read_executable(m.executable)
         if not C.is_arm64_only(data):
             continue
         if not C.has_lc_main(data):
             continue
+        if m.kind == "resource-helper":
+            if not C.resource_hash_matches(app, m.executable, data):
+                raise Hold("resource helper does not match the app seal: " + m.rel)
+            if not resource_seal_verified:
+                arch = "x86_64" if C.has_x86_64(main_data) else \
+                    C.arm_slice(main_data).arch
+                if not RUNNER.codesign_verify_seal(app, arch):
+                    raise Hold("app resource seal does not verify: " + app)
+                resource_seal_verified = True
         arm = C.arm_slice(data)
         # Identifier/team/cdhash/entitlements come from a private
         # snapshot of the exact bytes that will be embedded, never
