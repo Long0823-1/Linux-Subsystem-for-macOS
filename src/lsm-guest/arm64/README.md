@@ -93,6 +93,6 @@ VS Code 1.151.0 uses helper bundles without `CFBundleExecutable`. Staging
 preserves the original `.app` name so macOS can resolve their Info.plist slot
 while verifying the stub. The default VS Code launch was refused when HaoExec
 encountered generated code outside a loaded image. A diagnostic launch with
-`--js-flags=--jitless --disable-gpu` started the main process and renderer.
-This does not establish full VS Code functionality. The flags are not applied
-automatically.
+`--js-flags=--jitless --disable-gpu` started the main process and renderer,
+but the renderer subsequently crashed at an ARM `brk` instruction. Full VS Code
+functionality remains unverified. The flags are not applied automatically.
