@@ -158,7 +158,7 @@ def has_lc_main(data, sl=None):
 
 # Member kinds, in embed order (nested first so the outer bundle's
 # CodeResources can be resealed over final nested bytes; main last).
-KIND_ORDER = {"helper": 0, "appex": 1, "xpc": 2, "login-item": 3,
+KIND_ORDER = {"helper": 0, "resource-helper": 0, "appex": 1, "xpc": 2, "login-item": 3,
               "system-extension": 4, "main": 5}
 
 
@@ -236,6 +236,71 @@ def _sub_bundles(parent, suffix):
     return out
 
 
+def resource_executables(app):
+    """Find executable files sealed directly by the app, outside nested bundles.
+
+    Electron packages often put command-line tools in Resources/app. Only
+    direct hash entries in the top-level seal are eligible for resealing.
+    """
+    seal = os.path.join(app, "Contents", "_CodeSignature", "CodeResources")
+    if not contained_no_symlink(app, seal):
+        return
+    plist = _plist(seal)
+    entries = plist.get("files2", {}) if isinstance(plist, dict) else {}
+    if not isinstance(entries, dict):
+        return
+    for rel, entry in sorted(entries.items()):
+        if not isinstance(rel, str) or not rel.startswith(
+                ("Resources/app/", "Resources/app.asar.unpacked/")):
+            continue
+        parts = rel.split("/")
+        if any(p in ("", ".", "..") or p.endswith(
+                (".app", ".framework", ".appex", ".xpc", ".bundle",
+                 ".systemextension", ".kext")) for p in parts):
+            continue
+        if not isinstance(entry, dict) or "requirement" in entry or \
+                "cdhash" in entry or not any(
+                isinstance(entry.get(k), bytes) and len(entry[k]) == n
+                for k, n in (("hash", 20), ("hash2", 32))):
+            continue
+        path = os.path.join(app, "Contents", rel)
+        if not contained_no_symlink(app, path) or not os.access(path, os.X_OK) \
+                or not os.path.isfile(path):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                slices = macho_slices(f.read(4096), size)
+                arm = next((s for s in slices if s.arch in ("arm64", "arm64e")), None)
+                if arm is None:
+                    continue
+                f.seek(arm.offset)
+                if not has_lc_main(f.read(min(arm.size, 1024 * 1024))):
+                    continue
+        except (OSError, ValueError):
+            continue
+        yield path
+
+
+def resource_hash_matches(app, executable, data):
+    """Check all recorded direct resource hashes before modifying a helper."""
+    rel = coderesources_relpath(app, executable)
+    seal = os.path.join(app, "Contents", "_CodeSignature", "CodeResources")
+    if not rel or not contained_no_symlink(app, seal):
+        return False
+    plist = _plist(seal)
+    entries = plist.get("files2", {}) if isinstance(plist, dict) else {}
+    entry = entries.get(rel) if isinstance(entries, dict) else None
+    if not isinstance(entry, dict):
+        return False
+    hashes = [(key, func) for key, func in
+              (("hash", hashlib.sha1), ("hash2", hashlib.sha256))
+              if isinstance(entry.get(key), bytes)]
+    return bool(hashes) and all(entry[key] == func(data).digest()
+                                for key, func in hashes)
+
+
 def discover_members(app):
     """Every embed candidate in an .app: main, Helpers (bare Mach-O and
     nested .app), PlugIns/*.appex, XPCServices/*.xpc,
@@ -309,6 +374,10 @@ def discover_members(app):
         add(main_kind, bundle)
 
     walk(app, "main")
+    for path in resource_executables(app):
+        if path not in seen:
+            seen.add(path)
+            found.append(Member("resource-helper", app, path, app))
     found.sort(key=lambda m: (KIND_ORDER[m.kind], m.rel))
     return found
 

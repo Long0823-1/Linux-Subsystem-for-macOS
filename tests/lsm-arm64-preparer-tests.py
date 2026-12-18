@@ -135,6 +135,19 @@ def install_fake_toolchain():
           json.dumps({"hao_runtime_commit": "a" * 40}).encode(), 0o644)
 
 
+def add_resource_helper(app):
+    rel = "Resources/app/bin/command"
+    path = os.path.join(app, "Contents", rel)
+    data = arm_exe("resource")
+    write(path, data)
+    seal = os.path.join(app, "Contents/_CodeSignature/CodeResources")
+    with open(seal, "rb") as f:
+        cr = plistlib.load(f)
+    cr["files2"][rel] = {"hash2": hashlib.sha256(data).digest()}
+    write(seal, plistlib.dumps(cr), 0o644)
+    return path, seal, rel
+
+
 class FakeRunner(P.Runner):
     def __init__(self):
         self.ent = {"com.apple.security.app-sandbox": True,
@@ -431,6 +444,51 @@ class PreparerTest(unittest.TestCase):
             write(m.executable, thin_macho(0x01000007, "native"))
         self.assertEqual(W.classify_app(app)[0], "universal")
         self.assertEqual(P.prepare(app)["status"], "universal")
+
+    def test_sealed_resource_helper_is_embedded_and_reverted(self):
+        app, _ = make_app()
+        path, seal, rel = add_resource_helper(app)
+        self.assertIn("resource-helper", {m.kind for m in C.discover_members(app)})
+        self.assertEqual(P.prepare(app)["status"], "embedded")
+        with open(path, "rb") as f:
+            data = f.read()
+        with open(seal, "rb") as f:
+            cr = plistlib.load(f)
+        self.assertEqual(cr["files2"][rel]["hash2"], hashlib.sha256(data).digest())
+        self.assertEqual(P.prepare(app)["detail"], "already current")
+        P.revert(app)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), arm_exe("resource"))
+
+    def test_tampered_resource_helper_and_invalid_seal_are_held(self):
+        app, _ = make_app()
+        path, _seal, _rel = add_resource_helper(app)
+        write(path, arm_exe("tampered"))
+        with self.assertRaisesRegex(P.Hold, "does not match the app seal"):
+            P.prepare(app)
+        write(path, arm_exe("resource"))
+        self.fake.seal_ok = False
+        with self.assertRaisesRegex(P.Hold, "app resource seal does not verify"):
+            P.prepare(app)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), arm_exe("resource"))
+
+    def test_resource_discovery_excludes_nested_and_linked_files(self):
+        app, _ = make_app()
+        path, seal, rel = add_resource_helper(app)
+        with open(seal, "rb") as f:
+            cr = plistlib.load(f)
+        nested = "Resources/app/Other.framework/command"
+        write(os.path.join(app, "Contents", nested), arm_exe("nested"))
+        cr["files2"][nested] = {"hash2": hashlib.sha256(arm_exe("nested")).digest()}
+        linked = "Resources/app/bin/linked"
+        os.symlink(path, os.path.join(app, "Contents", linked))
+        cr["files2"][linked] = cr["files2"][rel]
+        cr["files2"]["Resources/app/bin/signed-bundle"] = {
+            "hash2": b"x" * 32, "requirement": "identifier example"}
+        cr["files2"]["Resources/app/../../outside"] = {"hash2": b"x" * 32}
+        write(seal, plistlib.dumps(cr), 0o644)
+        self.assertEqual(list(C.resource_executables(app)), [path])
 
     def test_broken_seal_repaired_by_rebind(self):
         # Partial-then-full embed resealed top CodeResources after

@@ -101,3 +101,12 @@ Zed 1.33.0 also ships `cli` and `git` beside its main executable. These
 bare executables are included in preparation. On the test guest, the bundle
 verified and both `--version` commands ran. Opening a Zed window failed because
 the guest had no compatible Metal device.
+
+Electron resource executables under `Contents/Resources/app` and
+`app.asar.unpacked` are included when directly hash-sealed by the app.
+The original app seal and each resource hash must verify before modification.
+Nested framework and bundle signatures are left untouched. On VS Code
+1.151.0, this added nine command-line helpers, including ripgrep and the
+PTY spawn helper. Deep signature verification and `rg --version` passed.
+The renderer and full editor functionality remain subject to the runtime
+limitations described above.
