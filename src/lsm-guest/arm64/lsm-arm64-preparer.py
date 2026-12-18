@@ -804,10 +804,32 @@ def prepare(app, requester_uid=None, dry_run=False):
                        % (rec.get("hao_runtime_commit"),
                           tc["hao_runtime_commit"], app))
     if C.has_x86_64(main_data) and not C.has_hao_slice_record(main_data):
+        # A native main cannot have its resource seal rebound by hao.
+        # Do not modify a bundle containing arm64-only nested executables:
+        # resealing it would invalidate the native main's signature.
+        pending = []
+        for m in members:
+            if m.kind in ("main", "system-extension"):
+                continue
+            data, _st = read_executable(m.executable)
+            if C.is_arm64_only(data) and C.has_lc_main(data):
+                pending.append(m.rel)
         # Native/universal update: drop stale identity rows.
-        if rec.get("status") == "embedded":
+        resolved_hold = rec.get("status") == "held" and \
+            rec.get("hold_reason", "").startswith(
+                "native main with arm64-only nested executables")
+        superseded = rec.get("status") in ("embedded", "partial-embedded") \
+            or resolved_hold
+        if superseded:
             rec["status"] = "superseded-universal"
+            rec.pop("hold_reason", None)
             state["bundles"][app] = rec
+        if pending:
+            reason = ("native main with arm64-only nested executables "
+                      "(resource seal cannot be rebound): " + ", ".join(pending))
+            _record_hold(state, app, rec, "held", reason, dry_run)
+            raise Hold(reason)
+        if superseded:
             if not dry_run:
                 save_state(state)
             return {"app": app, "status": "superseded-universal",
