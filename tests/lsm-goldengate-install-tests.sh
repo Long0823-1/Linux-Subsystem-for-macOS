@@ -18,6 +18,32 @@ python3 - "$DRIVER" <<'PY' || fail "driver unit checks"
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("gg", sys.argv[1])
 gg = importlib.util.module_from_spec(spec); spec.loader.exec_module(gg)
+stall = gg.StallDetector(30)
+assert not stall.observe("screen", (1,), 0)
+assert not stall.observe("screen", (1,), 29)
+assert stall.observe("screen", (1,), 30)
+assert not stall.observe("screen", (2,), 31)
+assert not stall.observe("changed", (2,), 60)
+assert not stall.observe("changed", None, 100)
+assert not stall.observe("changed", (2,), 200)
+assert not gg.StallDetector(0).observe("screen", (1,), 999)
+assert gg.assembly_block_counters({}) is None
+rows = [{"device": n, "stats": dict.fromkeys(
+    ("rd_bytes", "wr_bytes", "rd_operations", "wr_operations"), 1)}
+    for n in ("inst", "tgt", "wrk")]
+assert gg.assembly_block_counters({"return": rows}) == ((1, 1, 1, 1),) * 3
+assert gg.assembly_block_counters({"return": rows[:2]}) is None
+import tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    p = Path(tmp)
+    for i in (0, 12, 35):
+        for suffix in (".ppm", ".ocr.png", ".txt"):
+            (p / f"screen-j{i:02d}{suffix}").touch()
+    gg.prune_assembly_screen(p, 36)
+    assert (p / "screen-j00.ppm").exists()
+    assert not (p / "screen-j12.ppm").exists()
+    assert (p / "screen-j35.ppm").exists()
 assert gg.classify_screen("RESULT rc=0\nFIXUP_DONE") == "success"
 assert gg.classify_screen("RESULT rc = 0\nFIXUP DONE") == "success"
 assert gg.classify_screen("result rc=0 assembly finished") == "success"
