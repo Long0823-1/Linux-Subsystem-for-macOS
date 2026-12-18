@@ -115,3 +115,19 @@ Nested framework and bundle signatures are left untouched. On VS Code
 PTY spawn helper. Deep signature verification and `rg --version` passed.
 The renderer and full editor functionality remain subject to the runtime
 limitations described above.
+
+KeePassXC 2.8.0 ARM64 was prepared with three executables and passed deep
+strict signature verification on the isolated GoldenGate guest. The default
+CLI path encountered a HaoExec refusal for generated executable code in
+PCRE2. With Qt's documented per-process regular-expression JIT setting,
+the CLI successfully created and opened a disposable key-file database:
+
+```sh
+QT_ENABLE_REGEXP_JIT=0 /path/to/KeePassXC.app/Contents/MacOS/keepassxc-cli \
+  ls --no-password --key-file /path/to/keyfile /path/to/database.kdbx
+```
+
+Set the same variable on each CLI invocation that needs it. Disabling the
+regular-expression JIT may reduce performance. The GUI and other KeePassXC
+operations remain unverified. No global environment or signature settings
+are changed. See [Qt's QRegularExpression documentation](https://doc.qt.io/qt-6.8/qregularexpression.html).
