@@ -848,8 +848,17 @@ if [ -f "$P/lsm-arm64-fixer.sh" ]; then
              "$D/Library/LaunchDaemons"
     for f in lsm-arm64-preparer.py lsm-arm64-watcher.py lsm_arm64_common.py \
              lsm-arm64-launcher; do
-        [ -f "$P/$f" ] && cp "$P/$f" "$D/usr/local/lib/lsm/$f"
+        if [ -f "$P/$f" ]; then
+            cp "$P/$f" "$D/usr/local/lib/lsm/$f"
+            chown 0:0 "$D/usr/local/lib/lsm/$f"
+            chmod 644 "$D/usr/local/lib/lsm/$f"
+        fi
     done
+    # Recovery uses a restrictive umask. The user LaunchAgent must be able
+    # to traverse this root-owned directory and read its Python modules.
+    chown 0:0 "$D/usr/local/lib/lsm"
+    chmod 755 "$D/usr/local/lib/lsm"
+    [ ! -f "$D/usr/local/lib/lsm/lsm-arm64-launcher" ] || chmod 755 "$D/usr/local/lib/lsm/lsm-arm64-launcher"
     if [ -f "$P/hao-embed-toolchain.tar.gz" ] && \
        [ ! -L "$D/usr/local/lib/lsm/hao-embed" ]; then
         # Replace whole: never merge a new toolchain into a stale one.
@@ -929,6 +938,7 @@ PLIST
   <key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 EOF
+    chmod 644 "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist"
     log "arm64 watcher installed"
 fi
 # Power policy daemon: PowerManagement defaults alone left powernap=1 on
