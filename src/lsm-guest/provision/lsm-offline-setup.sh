@@ -859,6 +859,11 @@ if [ -f "$P/lsm-arm64-fixer.sh" ]; then
     chown 0:0 "$D/usr/local/lib/lsm"
     chmod 755 "$D/usr/local/lib/lsm"
     [ ! -f "$D/usr/local/lib/lsm/lsm-arm64-launcher" ] || chmod 755 "$D/usr/local/lib/lsm/lsm-arm64-launcher"
+    # The watcher must traverse the state directory to submit requests.
+    # Keep the directory root-owned and non-writable by ordinary users.
+    chown 0:0 "$D/Library/Application Support/LSM" "$D/Library/Application Support/LSM/requests" \
+              "$D/Library/Application Support/LSM/results" "$D/Library/Application Support/LSM/arm64-originals"
+    chmod 755 "$D/Library/Application Support/LSM" "$D/Library/Application Support/LSM/results"
     if [ -f "$P/hao-embed-toolchain.tar.gz" ] && \
        [ ! -L "$D/usr/local/lib/lsm/hao-embed" ]; then
         # Replace whole: never merge a new toolchain into a stale one.
@@ -886,6 +891,7 @@ if [ -f "$P/lsm-arm64-fixer.sh" ]; then
             fi
             rm -rf "$D/usr/local/lib/lsm/hao-embed"
             mv "$D/usr/local/lib/lsm/hao-embed.new" "$D/usr/local/lib/lsm/hao-embed"
+            chmod -R a+rX "$D/usr/local/lib/lsm/hao-embed" 2>/dev/null || true
             chmod -R go-w "$D/usr/local/lib/lsm" 2>/dev/null || true
             find "$D/usr/local/lib/lsm" -perm -6000 -exec chmod a-s {} + 2>/dev/null || true
         else

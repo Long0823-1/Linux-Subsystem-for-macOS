@@ -376,6 +376,14 @@ for f in lsm-arm64-fixer.sh lsm-arm64-launcher lsm-arm64-preparer.py \
   printf '#!/bin/sh\n' >"$PAYLOAD/$f"
   chmod 700 "$PAYLOAD/$f"
 done
+mkdir -p "$TMP/toolchain/python/bin"
+printf '{}\n' >"$TMP/toolchain/toolchain.json"
+printf '#!/bin/sh\n' >"$TMP/toolchain/python/bin/python3"
+chmod 700 "$TMP/toolchain/python/bin/python3"
+chmod 700 "$TMP/toolchain" "$TMP/toolchain/python" "$TMP/toolchain/python/bin"
+tar -czf "$PAYLOAD/hao-embed-toolchain.tar.gz" -C "$TMP" toolchain
+mkdir -p "$DATA/Library/Application Support/LSM"
+chmod 700 "$DATA/Library/Application Support/LSM"
 (umask 077; run_setup) >/dev/null || fail "restrictive umask setup failed"
 python3 - "$DATA" <<'PYEOF' || fail "ARM watcher installation permissions incorrect"
 import os, stat, sys
@@ -386,11 +394,18 @@ for path, mode in [
     ("usr/local/lib/lsm/lsm-arm64-watcher.py", 0o644),
     ("usr/local/lib/lsm/lsm_arm64_common.py", 0o644),
     ("usr/local/lib/lsm/lsm-arm64-launcher", 0o755),
+    ("usr/local/lib/lsm/hao-embed", 0o755),
+    ("Library/Application Support/LSM", 0o755),
+    ("Library/Application Support/LSM/requests", 0o1777),
+    ("Library/Application Support/LSM/results", 0o755),
+    ("Library/Application Support/LSM/arm64-originals", 0o700),
     ("Users/taro/Library/LaunchAgents/com.lsm.arm64-fixer.plist", 0o644),
 ]:
     actual = stat.S_IMODE(os.stat(os.path.join(root, path)).st_mode)
     if actual != mode:
         raise SystemExit(f"{path}: {actual:o} != {mode:o}")
+if os.stat(os.path.join(root, "usr/local/lib/lsm/hao-embed/python/bin/python3")).st_mode & 0o005 != 0o005:
+    raise SystemExit("toolchain interpreter is not publicly executable")
 PYEOF
 
 # Invalid username is rejected.
