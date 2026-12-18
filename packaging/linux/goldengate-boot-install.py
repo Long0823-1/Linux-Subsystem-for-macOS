@@ -44,6 +44,54 @@ def allocated_bytes(path):
         return 0
 
 
+class StallDetector:
+    """Detect an unresponsive Recovery screen with no disk activity."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.last = None
+        self.since = None
+
+    def observe(self, screen, counters, now):
+        # Missing OCR or block statistics cannot establish a stall.
+        if not screen or counters is None:
+            self.last = self.since = None
+            return False
+        sample = (screen, counters)
+        if sample != self.last:
+            self.last, self.since = sample, now
+            return False
+        return self.seconds > 0 and now - self.since >= self.seconds
+
+
+def assembly_block_counters(reply):
+    """Return counters for the three assembly disks, or None if incomplete."""
+    rows = reply.get("return")
+    if not isinstance(rows, list):
+        return None
+    found = {}
+    for row in rows:
+        name = row.get("device")
+        if name in ("inst", "tgt", "wrk"):
+            stats = row.get("stats", {})
+            keys = ("rd_bytes", "wr_bytes", "rd_operations", "wr_operations")
+            if not all(isinstance(stats.get(k), int) for k in keys):
+                return None
+            found[name] = tuple(stats[k] for k in keys)
+    if len(found) != 3:
+        return None
+    return tuple(found[name] for name in ("inst", "tgt", "wrk"))
+
+
+def prune_assembly_screen(state, index):
+    """Keep the first 12 and most recent 24 assembly screenshots."""
+    old = index - 24
+    if old < 12:
+        return
+    for suffix in (".ppm", ".ocr.png", ".txt"):
+        (state / f"screen-j{old:02d}{suffix}").unlink(missing_ok=True)
+
+
 def default_resources():
     """Assembly sizing when lsmd did not pass LSM_GG_CPUS/MEMORY:
     host minus a reserve, capped (see choose_install_resources)."""
@@ -768,6 +816,7 @@ class Driver:
                 return 4
             deadline = time.time() + self.args.timeout
             started = time.time()
+            stall = StallDetector(int(os.environ.get("LSM_GG_STALL_SECONDS", "1800")))
             i = 0
             while time.time() < deadline:
                 # 10s poll (was 120s, then 25s): OCR is <1s, so
@@ -778,6 +827,7 @@ class Driver:
                 shot = self.shot(f"j{i:02d}")
                 text = self.ocr(shot)
                 (self.state / f"screen-j{i:02d}.txt").write_text(text)
+                prune_assembly_screen(self.state, i)
                 verdict = classify_screen(text)
                 elapsed = time.time() - started
                 progress("assembly",
@@ -811,6 +861,13 @@ class Driver:
                 if verdict == "failure":
                     print("assembly reported RESULT rc!=0; see "
                           f"{self.state}", file=sys.stderr)
+                    return 4
+                counters = assembly_block_counters(
+                    self.qmp({"execute": "query-blockstats"}))
+                if stall.observe(text, counters, time.monotonic()):
+                    print("Recovery screen and assembly disk I/O unchanged "
+                          "for the stall interval; stopping without retry. "
+                          f"See {self.state}", file=sys.stderr)
                     return 4
                 i += 1
             print(f"assembly timed out after {self.args.timeout}s; see "
