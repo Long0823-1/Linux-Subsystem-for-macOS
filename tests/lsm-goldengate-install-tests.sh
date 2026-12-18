@@ -27,6 +27,10 @@ assert not stall.observe("changed", (2,), 60)
 assert not stall.observe("changed", None, 100)
 assert not stall.observe("changed", (2,), 200)
 assert not gg.StallDetector(0).observe("screen", (1,), 999)
+assert gg.assembly_activity("kit verification: bytes_read=123") == "Verifying Golden Gate kit"
+assert gg.assembly_activity("kit verification: bytes_read=123\nmaterializing local hao-kit") == "Preparing local hao-kit"
+assert gg.assembly_activity("copying hao-kit a\n== assemble: golden-assemble.sh") == "Assembling Golden Gate"
+assert gg.assembly_activity("") == "Assembling Golden Gate"
 assert gg.assembly_block_counters({}) is None
 rows = [{"device": n, "stats": dict.fromkeys(
     ("rd_bytes", "wr_bytes", "rd_operations", "wr_operations"), 1)}

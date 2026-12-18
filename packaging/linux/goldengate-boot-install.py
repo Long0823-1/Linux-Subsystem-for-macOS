@@ -83,6 +83,20 @@ def assembly_block_counters(reply):
     return tuple(found[name] for name in ("inst", "tgt", "wrk"))
 
 
+def assembly_activity(text):
+    """Summarize the latest visible installer phase without estimating time."""
+    phase = "Assembling Golden Gate"
+    for line in text.lower().splitlines():
+        if "kit verification:" in line or "kit verification：" in line:
+            phase = "Verifying Golden Gate kit"
+        elif ("materializing local hao-kit" in line or
+              "copying hao-kit" in line or "reuse verified" in line):
+            phase = "Preparing local hao-kit"
+        elif "== assemble:" in line:
+            phase = "Assembling Golden Gate"
+    return phase
+
+
 def prune_assembly_screen(state, index):
     """Keep the first 12 and most recent 24 assembly screenshots."""
     old = index - 24
@@ -831,7 +845,7 @@ class Driver:
                 verdict = classify_screen(text)
                 elapsed = time.time() - started
                 progress("assembly",
-                         f"Assembling Golden Gate ({int(elapsed // 60)} min)",
+                         f"{assembly_activity(text)} ({int(elapsed // 60)} min)",
                          bytes_done=allocated_bytes(self.work)
                          + allocated_bytes(self.disk),
                          input_locked=locked, qemu_visible=visible)
