@@ -762,6 +762,9 @@ def prepare(app, requester_uid=None, dry_run=False):
             # Seal broken by an earlier partial-then-full embed
             # (top CodeResources resealed after main was embedded):
             # re-bind the main stub to the current seal in place.
+            if dry_run:
+                return {"app": app, "status": "dry-run",
+                        "action": "repair-seal"}
             member_recs = dict(rec.get("members", {}))
             if not _rebind_embedded_main(main, member_recs) or \
                     not RUNNER.codesign_verify_seal(app):
