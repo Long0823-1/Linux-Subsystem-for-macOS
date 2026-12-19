@@ -10,8 +10,9 @@ script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 checker="$script_dir/lsm-arm64-runtime-check.py"
 python=/usr/local/lib/lsm/hao-embed/python/bin/python3
 git="$app/Contents/Resources/app/git/bin/git"
-if [ ! -x "$git" ] || [ ! -r "$checker" ] || [ ! -x "$python" ]; then
-  echo "Bundled Git, runtime checker or guest Python is missing." >&2
+main="$app/Contents/MacOS/GitHub Desktop"
+if [ ! -x "$git" ] || [ ! -x "$main" ] || [ ! -r "$checker" ] || [ ! -x "$python" ]; then
+  echo "Bundled Git, main executable, runtime checker or guest Python is missing." >&2
   exit 1
 fi
 /usr/bin/codesign --verify --deep --strict --arch x86_64 "$app"
@@ -37,4 +38,14 @@ run_checked "$git" -C "$tmp/repo" show HEAD:probe.txt
 /usr/bin/env -i PATH=/usr/bin:/bin HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 \
   GIT_CONFIG_GLOBAL=/dev/null "$git" -C "$tmp/repo" show HEAD:probe.txt > "$tmp/result"
 cmp -s "$tmp/result" "$tmp/repo/probe.txt" || { echo "Content mismatch." >&2; exit 1; }
-echo "GitHub Desktop signature and bundled Git checks passed."
+# The default V8 JIT path aborts with a Hao binding refusal because Hao
+# does not run arm64 code generated at run time. Electron's Node mode
+# with the process-local jitless setting executes JavaScript and edits
+# files without Hao diagnostics. This does not verify GUI rendering.
+js='const fs=require("fs");const p=process.env.HOME+"/node-edit.txt";fs.writeFileSync(p,"edited "+(40+2)+"\n");'
+/usr/bin/env -i PATH=/usr/bin:/bin HOME="$tmp" TMPDIR="$tmp" \
+  ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--jitless \
+  "$python" "$checker" --timeout 60 -- "$main" -e "$js"
+printf 'edited 42\n' > "$tmp/node-expected.txt"
+cmp -s "$tmp/node-edit.txt" "$tmp/node-expected.txt" || { echo "Node-mode edit mismatch." >&2; exit 1; }
+echo "GitHub Desktop signature, bundled Git and jitless Node-mode checks passed."

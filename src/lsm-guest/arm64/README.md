@@ -203,7 +203,13 @@ network helpers and renderer running and registered as a foreground app, but a
 captured display did not show the window contents, so visual rendering and GUI
 operation remain unverified. The flags are not applied automatically.
 Preparation of bundles with many helpers can take several minutes.
+Electron's Node mode shows the same split: by default it aborted with the
+same Hao binding refusal, while the process-local
+`ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--jitless` setting executed JavaScript
+and wrote a file with no Hao diagnostics on the isolated guest. That
+verifies jitless JavaScript execution and file editing only, not the GUI.
 
-To repeat the signature and bundled Git checks, run
+To repeat the signature, bundled Git and jitless Node-mode checks, run
 `tests/lsm-github-desktop-goldengate-test.sh /path/to/GitHub\\ Desktop.app`
-as the logged-in user. The test uses a private temporary repository.
+as the logged-in user. The test uses a private temporary repository and
+directory.
