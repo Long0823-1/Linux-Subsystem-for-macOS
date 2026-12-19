@@ -184,3 +184,9 @@ the required toolchain files in `toolchain.json`. Missing, duplicate, invalid
 or mismatched entries hold preparation. The installed Python executable is
 extracted from the pinned Python archive and is not listed separately by the
 current packagers. Rebuild older toolchains that lack the file manifest.
+
+For a repeatable Zed check, run
+`tests/lsm-zed-goldengate-test.sh /path/to/Zed.app` as the logged-in
+user. It verifies the prepared x86_64 signature, checks the CLI version
+and exercises the bundled Git with a disposable local repository and
+isolated configuration. It does not test the editor window or Metal.
