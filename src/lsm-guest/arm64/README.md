@@ -96,6 +96,12 @@ System extensions are detected and reported unsupported (Phase 2).
 On a fresh GoldenGate SSD install, OBS 33.0.3 embedded its main executable
 and four helpers automatically. Its camera system extension remains unsupported.
 Audio and video access were denied in the test and capture was not verified.
+On the isolated run 28 guest it embedded six members, deep strict x86_64
+verification passed and `--version` ran with no Hao diagnostics. A GUI
+launch stayed in the AppKit event loop but produced no window contents and
+its log stopped after the macOS permission checks; a pre-created synthetic
+color/media scene with `--startrecording` (also with `--safe-mode`) created
+no recording. Synthetic capture and recording remain unverified.
 
 VS Code 1.151.0 uses helper bundles without `CFBundleExecutable`. Staging
 preserves the original `.app` name so macOS can resolve their Info.plist slot
@@ -104,6 +110,17 @@ encountered generated code outside a loaded image. A diagnostic launch with
 `--js-flags=--jitless --disable-gpu` started the main process and renderer,
 but the renderer subsequently crashed at an ARM `brk` instruction. Full VS Code
 functionality remains unverified. The flags are not applied automatically.
+Electron's Node mode shows the same split as GitHub Desktop: by default it
+aborted with the Hao binding refusal, while the process-local
+`ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--jitless` setting executed JavaScript
+and edited a file with no Hao diagnostics. The bundled `bin/code` wrapper
+unsets `NODE_OPTIONS`, so its `--version` still aborted; invoking
+`Contents/Resources/app/out/cli.js` directly under the same jitless setting
+printed the version and exited 0. That verifies jitless JavaScript
+execution, file editing and the CLI entry point only, not the editor
+window. To repeat these checks, run
+`tests/lsm-vscode-goldengate-test.sh /path/to/Visual\ Studio\ Code.app` as
+the logged-in user.
 
 Zed 1.33.0 also ships `cli` and `git` beside its main executable. These
 bare executables are included in preparation. On the test guest, the bundle
@@ -170,6 +187,18 @@ verification. Its `--version` exited 0 while Hao reported 596 unresolved
 imports. A synthetic audio playback attempt timed out. With plugin scanning
 disabled, two unresolved imports in libvlc remained. The corresponding
 symbols exist in the bundled libvlccore. Playback remains unverified.
+Re-measured on run 28 (one embedded member): `--version` again reported 596
+unresolved imports covering 29 unique symbols, dominated by
+`__objc_empty_vtable` (358) and `_config_ChainParse` (72). The two libvlc
+symbols are `_input_resource_Terminate` and `_vlc_sem_wait`; both are
+defined in the bundled libvlccore, as are 27 of the 29 symbols, and 23 of
+those 27 are a strict prefix of another libvlccore export (for example
+`_vlc_sem_wait` beside `_vlc_sem_wait_i11e`). Some prefix exports do
+resolve, so the exact Hao export-resolution defect is not established.
+Synthetic tone playback exited 5 with no audio output device, a transcode
+attempt aborted or exited 5 and produced no file, and Hao reported the
+bundled Sparkle framework dylib not loaded (`legacy dyld: missing DONE
+opcode`). Playback remains unverified.
 
 Audacity 4.0.2 ARM64 automatically embedded its main executable and
 crashpad handler on the isolated guest. Deep strict x86_64 signature
