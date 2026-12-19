@@ -8,7 +8,8 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 SHARE="$TMP/share"
-mkdir -p "$SHARE/guest-agent" "$SHARE/manager" "$TMP/bin" "$TMP/root"
+mkdir -p "$SHARE/guest-agent" "$SHARE/guest" "$SHARE/manager" "$TMP/bin" "$TMP/root"
+echo preparer-v1 > "$SHARE/guest/lsm-arm64-preparer.py"
 echo agent-v1 > "$SHARE/guest-agent/lsm-guest-agent"
 echo legacy-v1 > "$SHARE/guest-agent/lsm-guest-agent-legacy"
 echo plist > "$SHARE/guest-agent/com.lsm.guestagent.plist"
@@ -39,7 +40,8 @@ fi
 grep -q Accessibility "$stage/install.command" || { echo "install.command must mention Accessibility grant" >&2; exit 1; }
 [ -f "$stage/LSM Guest Agent/lsm_guest_agent.m" ] || { echo "agent source missing from ISO" >&2; exit 1; }
 [ -f "$stage/LSM Guest Agent/lsm-guest-agent-legacy" ] || { echo "legacy agent missing from ISO" >&2; exit 1; }
-cat "$stage/LSM Guest Agent/lsm-guest-agent" > "$out"
+[ -f "$stage/LSM Guest Agent/lsm-arm64-preparer.py" ] || { echo "preparer missing from ISO" >&2; exit 1; }
+cat "$stage/LSM Guest Agent/lsm-guest-agent" "$stage/LSM Guest Agent/lsm-arm64-preparer.py" > "$out"
 EOF
 cp "$TMP/bin/bsdtar" "$TMP/bin/xorriso"
 chmod +x "$TMP/bin/bsdtar" "$TMP/bin/xorriso"
@@ -132,6 +134,13 @@ grep -q agent-v2 "$ISO" || fail "mount did not rebuild stale ISO"
 out=$(run status)
 echo "$out" | grep -q "state: fresh" || fail "status after rebuild: $out"
 no_temps
+
+# The ARM preparer must be copied into the ISO and trigger a rebuild.
+echo preparer-v2 > "$SHARE/guest/lsm-arm64-preparer.py"
+out=$(run status)
+echo "$out" | grep -q "state: stale" || fail "preparer change must mark ISO stale: $out"
+run mount >/dev/null
+grep -q preparer-v2 "$ISO" || fail "rebuilt ISO must contain current preparer"
 
 # Agent source change also marks the ISO stale (fresh-install payload parity).
 echo agent-source-v2 > "$SHARE/guest-agent/lsm_guest_agent.m"
