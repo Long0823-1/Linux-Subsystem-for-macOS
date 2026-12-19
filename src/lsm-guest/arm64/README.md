@@ -23,7 +23,10 @@ in-place + identity registry**.
   briefly. The preparer independently verifies the original resource seal
   before modifying a signed bundle and holds incomplete or invalid seals.
 - `lsm-arm64-preparer.py` (root LaunchDaemon
-  `com.lsm.arm64-preparer`) is the security boundary: path
+  `com.lsm.arm64-preparer`) checks the request queue at load and every
+  30 seconds. Periodic checks avoid missed filesystem notifications and
+  repeated launches from permission changes to the queue directory.
+  It is the security boundary: path
   normalization under allowed roots with no symlink components,
   original-signature verification (`anchor trusted` required for
   identity registration; unsigned/ad-hoc apps claiming restricted
