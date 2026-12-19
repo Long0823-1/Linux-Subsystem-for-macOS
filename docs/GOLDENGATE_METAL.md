@@ -38,8 +38,19 @@ under `/Library/GPUBundles`, and this probe passed every compute stage:
 device, shader compilation, pipeline, dispatch and GPU readback. Zed,
 which previously failed to open a window for lack of a compatible Metal
 device, rendered its first frame. Screen compositing, video acceleration
-and full Metal API coverage remain unverified, and a fresh SSD install
-with the rebuilt guest set has not been run yet.
+and full Metal API coverage remain unverified.
+
+A subsequent fresh SSD install with the rebuilt guest set completed on
+GoldenGate 27.2.1. The first attempt stopped at the OpenCore provenance
+check because a manually staged installer retained the old RgfxGate hash.
+Rebuilding the staged provenance with `patch_reims_kext_reasons` and
+updating the kit manifest allowed the next fresh install to finish.
+The strict provenance check remained enabled. On the installed guest,
+RgfxGate reported `installed` and Data ready at 79 s. Device creation,
+shader compilation, pipeline creation, dispatch and GPU readback passed.
+The Zed signature, CLI and local Git regression test also passed.
+The separate display probe returned `permission-required`, so screen
+compositing remains unverified.
 
 The upstream bundle build currently uses ad hoc signing. A supported
 deployment needs an appropriately signed and authorized driver distribution.
