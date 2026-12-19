@@ -277,37 +277,52 @@ def check_toolchain():
                if not os.path.isfile(os.path.join(TOOLCHAIN, f))]
     commit = None
     manifest = os.path.join(TOOLCHAIN, "toolchain.json")
+    # The Python executable is extracted from the pinned python.tar.gz
+    # during installation, so current manifests do not list its extracted path.
+    pinned = set(TOOLCHAIN_FILES) - {"toolchain.json", "python/bin/python3"}
     if os.path.isfile(manifest):
         try:
             with open(manifest) as f:
-                commit = json.load(f).get("hao_runtime_commit")
-        except (OSError, ValueError):
-            missing.append("toolchain.json(unreadable)")
-    # If the manifest records per-file hashes (ARM build-guest-toolchain
-    # list format or fetch-hao-embed-toolchain dict format), the staged
-    # files must match them: a swapped toolchain binary must not run
-    # as root under a stale manifest.
-    if os.path.isfile(manifest):
-        try:
-            with open(manifest) as f:
-                files = json.load(f).get("files")
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("manifest")
+            commit = data.get("hao_runtime_commit")
+            if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                missing.append("toolchain.json(invalid-commit)")
+            files = data.get("files")
             entries = {}
             if isinstance(files, list):
-                entries = {e.get("path"): e.get("sha256") for e in files
-                           if isinstance(e, dict)}
+                for entry in files:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                        raise ValueError("file entry")
+                    rel = entry["path"]
+                    if rel in entries:
+                        raise ValueError("duplicate file entry")
+                    entries[rel] = entry.get("sha256")
             elif isinstance(files, dict):
-                entries = {k: (v.get("sha256") if isinstance(v, dict) else v)
-                           for k, v in files.items()}
-            for rel, want in entries.items():
-                if not want or rel not in TOOLCHAIN_FILES:
+                entries = {rel: (value.get("sha256") if isinstance(value, dict) else value)
+                           for rel, value in files.items()}
+            else:
+                raise ValueError("file list")
+            for rel in sorted(pinned):
+                want = entries.get(rel)
+                if not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want):
+                    missing.append(rel + "(unpinned)")
                     continue
                 path = os.path.join(TOOLCHAIN, rel)
-                if os.path.isfile(path):
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    digest = hashlib.sha256()
                     with open(path, "rb") as f:
-                        if C.sha256_hex(f.read()) != want:
-                            missing.append(rel + "(hash-mismatch)")
-        except (OSError, ValueError):
-            pass
+                        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() != want:
+                        missing.append(rel + "(hash-mismatch)")
+                except OSError:
+                    missing.append(rel + "(unreadable)")
+        except (OSError, ValueError, TypeError):
+            missing.append("toolchain.json(invalid-manifest)")
     if not os.path.isdir(X86_CACHE):
         missing.append("x86-cache:" + X86_CACHE)
     return {"ok": not missing, "missing": missing,
