@@ -167,3 +167,11 @@ verification. Its `--version` exited 0 while Hao reported 596 unresolved
 imports. A synthetic audio playback attempt timed out. With plugin scanning
 disabled, two unresolved imports in libvlc remained. The corresponding
 symbols exist in the bundled libvlccore. Playback remains unverified.
+
+Audacity 4.0.2 ARM64 automatically embedded its main executable and
+crashpad handler on the isolated guest. Deep strict x86_64 signature
+verification, `--version` and `--plugin-registration-self-test` passed
+without reported Hao diagnostics. To repeat these checks, run
+`tests/lsm-audacity-goldengate-test.sh /path/to/Audacity.app` as the
+logged-in user. Audio recording, playback and visual rendering remain
+unverified.

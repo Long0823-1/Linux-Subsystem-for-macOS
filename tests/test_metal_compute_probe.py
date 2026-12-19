@@ -21,6 +21,18 @@ class MetalProbeTests(unittest.TestCase):
     def test_missing_gate(self):
         self.assertIsNone(module.gate_state([{}]))
 
+    def test_stages_do_not_claim_compositing(self):
+        missing = module.stages("no-device")
+        self.assertEqual(missing["device"], "failed")
+        self.assertEqual(missing["shader_compile"], "not-run")
+        success = module.stages("ok")
+        self.assertEqual(success["gpu_readback"], "passed")
+        self.assertEqual(success["screen_compositing"], "not-tested")
+        failure = module.stages("shader-compile-failed")
+        self.assertEqual(failure["device"], "passed")
+        self.assertEqual(failure["shader_compile"], "failed")
+        self.assertEqual(failure["gpu_readback"], "not-run")
+
     def test_non_macos(self):
         with patch.object(module.sys, "platform", "linux"):
             self.assertEqual(module.probe(), "unsupported-platform")

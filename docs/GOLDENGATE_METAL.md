@@ -10,6 +10,8 @@ The probe requests the default Metal device, compiles a small compute shader,
 submits it and checks a shared-buffer readback. It reports a JSON result and,
 when available, the read-only RgfxGate install status. Exit 0 means this
 compute test passed on the default device. Exit 124 means it timed out.
+The JSON `stages` field separates device, shader compilation, pipeline and
+GPU readback. Screen compositing is explicitly reported as not tested.
 A successful compute test alone does not establish WindowServer compositing,
 video acceleration or full Metal API coverage.
 
