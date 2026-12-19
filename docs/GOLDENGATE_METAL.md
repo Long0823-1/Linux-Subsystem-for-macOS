@@ -14,15 +14,32 @@ The JSON `stages` field separates device, shader compilation, pipeline and
 GPU readback. On macOS, `volume_observation` reports whether the root,
 Data and Library/Preferences paths currently exist, are directories, are
 read-only and report the same device ID as the Data path. This is a post-boot
-snapshot. It cannot establish what was mounted when RgfxGate ran. Screen compositing is explicitly reported as not tested.
+snapshot. It cannot establish what was mounted when RgfxGate ran. When the
+installed RgfxGate publishes it, `rgfx_gate.data_wait` separates the wait
+before the install pass into its IOBSD/context stage and its
+`/Library/Preferences` stage, with the last lookup errno and the elapsed
+seconds, so a `no-data-volume` result says which wait gave up. Screen compositing is explicitly reported as not tested.
 A successful compute test alone does not establish WindowServer compositing,
 video acceleration or full Metal API coverage.
 
 On the isolated GoldenGate 27.2.1 fresh install, the RX 570 presentation
-appeared in System Information with Metal marked supported. The actual
-device request returned no device. RgfxGate reported `no-data-volume`
-after both a fresh boot and a normal reboot. No Metal bundle was present.
-The shader and GPU readback stages therefore remain unverified.
+appeared in System Information with Metal marked supported, but the actual
+device request returned no device. The cause was timing, not signing:
+RgfxGate waited about 60 s for the Data volume, whose mount completed
+69 s after boot, so it reported `no-data-volume`, installed no bundle and
+Metal found no device. The reims-vgpu fix carried in ARM-Support
+(`patches/reims-vgpu-rgfxgate-data-wait.patch`) extends the x86-64 wait to
+about 300 s (arm64e keeps about 60 s) and publishes the `data_wait`
+diagnostic above.
+
+With that RgfxGate in an isolated clone of the fresh-install guest, the
+wait ended ready at 69 s (72 s after a reboot), the bundle was installed
+under `/Library/GPUBundles`, and this probe passed every compute stage:
+device, shader compilation, pipeline, dispatch and GPU readback. Zed,
+which previously failed to open a window for lack of a compatible Metal
+device, rendered its first frame. Screen compositing, video acceleration
+and full Metal API coverage remain unverified, and a fresh SSD install
+with the rebuilt guest set has not been run yet.
 
 The upstream bundle build currently uses ad hoc signing. A supported
 deployment needs an appropriately signed and authorized driver distribution.

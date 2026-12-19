@@ -31,13 +31,30 @@ GATE_STATES = {
 }
 
 
+# Values published by reims-vgpu in RgfxGateDataWait (rgfx_pass.h,
+# rgfx_data_wait_pack): the stage the wait before the install pass ended in,
+# the errno of its last /Library/Preferences lookup and its elapsed seconds.
+# Older RgfxGate builds publish none of it.
+DATA_WAIT_STAGES = {0: "iobsd", 1: "preferences", 2: "ready"}
+
+
+def data_wait(resource):
+    value = resource.get("RgfxGateDataWait")
+    if not isinstance(value, int):
+        return None
+    return {"stage": DATA_WAIT_STAGES.get(value & 255, "unknown"),
+            "lookup_errno": (value >> 8) & 255,
+            "elapsed_seconds": (value >> 16) & 65535}
+
+
 def gate_state(resources):
     for resource in resources:
         value = resource.get("RgfxGateInstallResult")
         if isinstance(value, int):
             return {"state": GATE_STATES.get(value & 255, "unknown"),
                     "errno": (value >> 8) & 255,
-                    "done": resource.get("RgfxGateInstallDone") is True}
+                    "done": resource.get("RgfxGateInstallDone") is True,
+                    "data_wait": data_wait(resource)}
     return None
 
 
