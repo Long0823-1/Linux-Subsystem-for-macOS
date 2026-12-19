@@ -1414,6 +1414,7 @@ int main(){
    CHECK(vm_os_catalog().size()==16);
    CHECK(vm_os_info(VmOsKind::Tahoe).support==VmOsSupport::Supported);
    CHECK(vm_os_info(VmOsKind::GoldenGate).support==VmOsSupport::Experimental);
+   CHECK(std::string(vm_os_info(VmOsKind::GoldenGate).gpu).find("unverified")!=std::string::npos);
    CHECK(vm_os_info(VmOsKind::ElCapitan).support==VmOsSupport::Planned);
    CHECK(vm_os_info(VmOsKind::Mojave).support==VmOsSupport::Planned);
    std::vector<std::string> existing={"Tahoe","GoldenGate","Tahoe-2"};

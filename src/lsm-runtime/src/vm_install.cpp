@@ -49,7 +49,7 @@ void replace_all(std::string& text, const std::string& from, const std::string& 
 // - CPU: QEMU Skylake-Client-class works 10.11..26 in OSX-KVM-style
 //   setups; Mojave+ needs AVX2, Sierra+ SSE4.1.
 // - GPU: reims-vgpu guest kexts/Metal plugin target modern macOS
-//   (verified on Tahoe and Golden Gate). Legacy releases have no
+//   (Tahoe verified; Golden Gate compute verification remains pending). Legacy releases have no
 //   reims-vgpu driver: software rendering / basic framebuffer only.
 // - Guest agent: two flavors, same protocol. Modern (minOS 14) uses
 //   ScreenCaptureKit streams; legacy (minOS 10.11, one binary for
@@ -173,7 +173,7 @@ const std::vector<VmOsInfo> kCatalog = {
      ""},
     {VmOsKind::GoldenGate, "goldengate", "macOS Golden Gate", "27",
      VmOsSupport::Experimental, "iMac20,1", "Skylake-Client (ARM apps translated)",
-     "reims-vgpu verified (Metal 3)",
+     "reims-vgpu device presentation verified; Metal compute unverified",
      "Guest agent verified on the assembled system",
      "LSM Golden Gate self-installer (separate ARM-Support repo)",
      "Experimental: assembly runs through the configured "

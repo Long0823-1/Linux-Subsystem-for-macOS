@@ -117,6 +117,33 @@ def probe():
     return "ok" if c.c_uint32.from_address(contents).value == VALUE else "readback-mismatch"
 
 
+def stages(result):
+    """Describe only stages reached by the compute probe."""
+    names = ("device", "shader_compile", "pipeline", "resources", "dispatch", "gpu_readback")
+    values = dict.fromkeys(names, "not-run")
+    values["screen_compositing"] = "not-tested"
+    failures = {
+        "no-device": "device",
+        "shader-compile-failed": "shader_compile",
+        "function-unavailable": "pipeline",
+        "pipeline-creation-failed": "pipeline",
+        "resource-creation-failed": "resources",
+        "buffer-not-shared": "resources",
+        "encoder-creation-failed": "dispatch",
+        "command-failed": "dispatch",
+        "readback-mismatch": "gpu_readback",
+    }
+    if result == "ok":
+        values.update(dict.fromkeys(names, "passed"))
+    elif result in failures:
+        failed = failures[result]
+        for name in names:
+            values[name] = "failed" if name == failed else "passed"
+            if name == failed:
+                break
+    return values
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=int, default=90)
@@ -129,7 +156,7 @@ def main():
             result = probe()
         except (OSError, AttributeError, ValueError):
             result = "probe-error"
-        print(json.dumps({"result": result, "rgfx_gate": read_gate()}), flush=True)
+        print(json.dumps({"result": result, "rgfx_gate": read_gate(), "stages": stages(result)}), flush=True)
         return int(result != "ok")
     process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
