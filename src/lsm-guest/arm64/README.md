@@ -190,3 +190,14 @@ For a repeatable Zed check, run
 user. It verifies the prepared x86_64 signature, checks the CLI version
 and exercises the bundled Git with a disposable local repository and
 isolated configuration. It does not test the editor window or Metal.
+
+GitHub Desktop 4.0.1 ARM64 automatically prepared 176 members on the
+isolated guest after a complete, verified bundle was moved into Applications.
+Deep strict x86_64 verification and the bundled Git's local init/add/commit/show
+checks passed. The main application's version command aborted with a Hao
+refusal, and the GUI did not remain running. Editor and GUI operation remain
+unverified. Preparation of bundles with many helpers can take several minutes.
+
+To repeat the signature and bundled Git checks, run
+`tests/lsm-github-desktop-goldengate-test.sh /path/to/GitHub\\ Desktop.app`
+as the logged-in user. The test uses a private temporary repository.

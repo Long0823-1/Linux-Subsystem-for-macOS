@@ -49,6 +49,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_display_compositing_probe.py
       - name: Check Zed regression script syntax
         run: sh -n tests/lsm-zed-goldengate-test.sh
+      - name: Check GitHub Desktop regression script syntax
+        run: sh -n tests/lsm-github-desktop-goldengate-test.sh
       - name: Check required project notices
         run: |
           for file in LICENSE NOTICE SECURITY.md CONTRIBUTING.md SUPPORT.md \
