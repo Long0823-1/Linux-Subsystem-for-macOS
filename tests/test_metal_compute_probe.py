@@ -15,10 +15,29 @@ class MetalProbeTests(unittest.TestCase):
     def test_gate_result(self):
         self.assertEqual(module.gate_state([{
             "RgfxGateInstallResult": 6 | (28 << 8), "RgfxGateInstallDone": True
-        }]), {"state": "failed", "errno": 28, "done": True})
+        }]), {"state": "failed", "errno": 28, "done": True, "data_wait": None})
         self.assertEqual(module.gate_state([{
             "RgfxGateInstallResult": 7, "RgfxGateInstallDone": True
         }])["state"], "no-data-volume")
+
+    def test_data_wait_diagnostic(self):
+        # Preferences stage, lookup errno 2 (ENOENT), 300 s: the wait timed
+        # out looking for /Library/Preferences, not for IOBSD.
+        packed = 1 | (2 << 8) | (300 << 16)
+        state = module.gate_state([{
+            "RgfxGateInstallResult": 7, "RgfxGateInstallDone": True,
+            "RgfxGateDataWait": packed}])
+        self.assertEqual(state["data_wait"], {
+            "stage": "preferences", "lookup_errno": 2, "elapsed_seconds": 300})
+        # Ready after 69 s, the Golden Gate mount time that outlasted the
+        # old ~60 s wait.
+        self.assertEqual(module.data_wait(
+            {"RgfxGateDataWait": 2 | (2 << 8) | (69 << 16)}),
+            {"stage": "ready", "lookup_errno": 2, "elapsed_seconds": 69})
+        self.assertEqual(module.data_wait({"RgfxGateDataWait": 0}),
+                         {"stage": "iobsd", "lookup_errno": 0,
+                          "elapsed_seconds": 0})
+        self.assertIsNone(module.data_wait({}))
 
     def test_missing_gate(self):
         self.assertIsNone(module.gate_state([{}]))
