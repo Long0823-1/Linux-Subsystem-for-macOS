@@ -194,9 +194,15 @@ isolated configuration. It does not test the editor window or Metal.
 GitHub Desktop 4.0.1 ARM64 automatically prepared 176 members on the
 isolated guest after a complete, verified bundle was moved into Applications.
 Deep strict x86_64 verification and the bundled Git's local init/add/commit/show
-checks passed. The main application's version command aborted with a Hao
-refusal, and the GUI did not remain running. Editor and GUI operation remain
-unverified. Preparation of bundles with many helpers can take several minutes.
+checks passed. The main application's version command aborted (rc 134) with a
+Hao binding refusal: the target was guest code outside a loaded image, called
+from Electron Framework. This is the V8 JIT generated-code limitation also seen
+with VS Code; Hao does not run arm64 code generated at run time. A diagnostic
+launch with the jitless and disable-gpu diagnostic flags kept the main process, GPU and
+network helpers and renderer running and registered as a foreground app, but a
+captured display did not show the window contents, so visual rendering and GUI
+operation remain unverified. The flags are not applied automatically.
+Preparation of bundles with many helpers can take several minutes.
 
 To repeat the signature and bundled Git checks, run
 `tests/lsm-github-desktop-goldengate-test.sh /path/to/GitHub\\ Desktop.app`
