@@ -128,6 +128,15 @@ QT_ENABLE_REGEXP_JIT=0 /path/to/KeePassXC.app/Contents/MacOS/keepassxc-cli \
 ```
 
 Set the same variable on each CLI invocation that needs it. Disabling the
-regular-expression JIT may reduce performance. The GUI and other KeePassXC
-operations remain unverified. No global environment or signature settings
+regular-expression JIT may reduce performance. For a GUI launch from the logged-in user's Terminal, macOS `open` can
+pass the setting to the new process:
+
+```sh
+open -n --env QT_ENABLE_REGEXP_JIT=0 -a /path/to/KeePassXC.app
+```
+
+On the isolated guest, KeePassXC became the active application and registered
+on-screen windows with this command. The captured display did not show their
+contents, so visual rendering and interactive GUI operations remain unverified.
+Other KeePassXC operations remain unverified. No global environment or signature settings
 are changed. See [Qt's QRegularExpression documentation](https://doc.qt.io/qt-6.8/qregularexpression.html).
