@@ -57,6 +57,19 @@ W = load_module("lsm_arm64_watcher",
                 os.path.join(ARM64_DIR, "lsm-arm64-watcher.py"))
 
 
+class LaunchDaemonTests(unittest.TestCase):
+    def test_preparer_retries_missed_watch_events(self):
+        with open(os.path.join(ARM64_DIR, "install-arm64-preparer.sh")) as f:
+            script = f.read()
+        xml = script.split("<<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+        config = plistlib.loads(xml.encode())
+        self.assertEqual(config["Label"], "com.lsm.arm64-preparer")
+        self.assertNotIn("WatchPaths", config)
+        self.assertGreaterEqual(config["StartInterval"], 30)
+        self.assertLessEqual(config["StartInterval"], 60)
+        self.assertTrue(config["RunAtLoad"])
+
+
 def thin_macho(cputype, tag):
     hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 0, 2, 1, 24, 0, 0)
     # magic bytes must be cf fa ed fe (little-endian thin 64)
