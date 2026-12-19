@@ -863,9 +863,9 @@ if [ -f "$H/.local/share/lsm/guest-agent/lsm-arm64-fixer.sh" ]; then
     <string>serve</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <key>WatchPaths</key><array>
-    <string>/Library/Application Support/LSM/requests</string>
-  </array>
+  <!-- Poll the request queue. WatchPaths can miss events and changes
+       to the directory's permissions can repeatedly trigger it. -->
+  <key>StartInterval</key><integer>30</integer>
   <key>ThrottleInterval</key><integer>5</integer>
   <key>StandardOutPath</key><string>/var/log/lsm-arm64-preparer.log</string>
   <key>StandardErrorPath</key><string>/var/log/lsm-arm64-preparer.log</string>
