@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Check Metal device creation, shader compilation and GPU readback on macOS."""
+import argparse
+import ctypes as c
+import json
+import os
+import plistlib
+import signal
+import subprocess
+import sys
+
+VALUE = 0x1234ABCD
+SOURCE = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void lsm_probe(device uint *out [[buffer(0)]]) { out[0] = 0x1234ABCDu; }
+"""
+
+
+class Size(c.Structure):
+    _fields_ = [("width", c.c_ulong), ("height", c.c_ulong), ("depth", c.c_ulong)]
+
+
+# Values published by reims-vgpu in RgfxGateInstallResult. The low byte
+# describes the pass and the next byte contains a write errno, if any.
+GATE_STATES = {
+    0: "absent", 1: "running", 2: "unknown", 3: "present",
+    4: "installed", 5: "tagged", 6: "failed", 7: "no-data-volume",
+    8: "skipped", 9: "refused",
+}
+
+
+def gate_state(resources):
+    for resource in resources:
+        value = resource.get("RgfxGateInstallResult")
+        if isinstance(value, int):
+            return {"state": GATE_STATES.get(value & 255, "unknown"),
+                    "errno": (value >> 8) & 255,
+                    "done": resource.get("RgfxGateInstallDone") is True}
+    return None
+
+
+def read_gate():
+    if sys.platform != "darwin":
+        return None
+    try:
+        data = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-a", "-r", "-c", "IOResources"],
+            stderr=subprocess.DEVNULL, timeout=10)
+        return gate_state(plistlib.loads(data))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def probe():
+    if sys.platform != "darwin":
+        return "unsupported-platform"
+    ptr = c.c_void_p
+    foundation = c.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+    objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.argtypes = [c.c_char_p]
+    objc.objc_getClass.restype = ptr
+    objc.sel_registerName.argtypes = [c.c_char_p]
+    objc.sel_registerName.restype = ptr
+    address = c.cast(objc.objc_msgSend, ptr).value
+
+    def send(receiver, selector, result, argtypes=(), *args):
+        method = c.CFUNCTYPE(result, ptr, ptr, *argtypes)(address)
+        return method(receiver, objc.sel_registerName(selector.encode()), *args)
+
+    metal = c.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+    metal.MTLCreateSystemDefaultDevice.argtypes = []
+    metal.MTLCreateSystemDefaultDevice.restype = ptr
+    device = metal.MTLCreateSystemDefaultDevice()
+    if not device:
+        return "no-device"
+    string_class = objc.objc_getClass(b"NSString")
+    if not string_class:
+        return "foundation-unavailable"
+    source = send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), SOURCE.encode())
+    name = send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), b"lsm_probe")
+    error = ptr()
+    library = send(device, "newLibraryWithSource:options:error:", ptr,
+                   (ptr, ptr, c.POINTER(ptr)), source, None, c.byref(error))
+    if not library:
+        return "shader-compile-failed"
+    function = send(library, "newFunctionWithName:", ptr, (ptr,), name)
+    if not function:
+        return "function-unavailable"
+    pipeline = send(device, "newComputePipelineStateWithFunction:error:", ptr,
+                    (ptr, c.POINTER(ptr)), function, c.byref(error))
+    if not pipeline:
+        return "pipeline-creation-failed"
+    buffer = send(device, "newBufferWithLength:options:", ptr,
+                  (c.c_ulong, c.c_ulong), 4, 0)
+    queue = send(device, "newCommandQueue", ptr)
+    if not buffer or not queue:
+        return "resource-creation-failed"
+    contents = send(buffer, "contents", ptr)
+    if not contents:
+        return "buffer-not-shared"
+    c.c_uint32.from_address(contents).value = 0
+    command = send(queue, "commandBuffer", ptr)
+    encoder = send(command, "computeCommandEncoder", ptr) if command else None
+    if not encoder:
+        return "encoder-creation-failed"
+    send(encoder, "setComputePipelineState:", None, (ptr,), pipeline)
+    send(encoder, "setBuffer:offset:atIndex:", None, (ptr, c.c_ulong, c.c_ulong), buffer, 0, 0)
+    send(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", None,
+         (Size, Size), Size(1, 1, 1), Size(1, 1, 1))
+    send(encoder, "endEncoding", None)
+    send(command, "commit", None)
+    send(command, "waitUntilCompleted", None)
+    status = send(command, "status", c.c_ulong)
+    if status != 4:
+        return "command-failed"
+    return "ok" if c.c_uint32.from_address(contents).value == VALUE else "readback-mismatch"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not 1 <= args.timeout <= 600:
+        parser.error("timeout must be between 1 and 600 seconds")
+    if args.worker:
+        try:
+            result = probe()
+        except (OSError, AttributeError, ValueError):
+            result = "probe-error"
+        print(json.dumps({"result": result, "rgfx_gate": read_gate()}), flush=True)
+        return int(result != "ok")
+    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        print(json.dumps({"result": "timeout"}))
+        return 124
+    if output:
+        try:
+            report = json.loads(output)
+            result = report["result"]
+        except (ValueError, KeyError):
+            result = "worker-failed"
+            report = {"result": result}
+    else:
+        result = "worker-failed"
+        report = {"result": result}
+    print(json.dumps(report))
+    return int(result != "ok" or process.returncode != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
