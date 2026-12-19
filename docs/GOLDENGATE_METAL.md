@@ -25,3 +25,24 @@ The upstream bundle build currently uses ad hoc signing. A supported
 deployment needs an appropriately signed and authorized driver distribution.
 This project does not change signature validation, Gatekeeper or approval
 records to install or load a driver.
+
+## Display compositing
+
+On an isolated guest only, the optional display probe can check whether a
+synthetic AppKit window appears in a primary-display capture.
+
+```sh
+/usr/local/lib/lsm/hao-embed/python/bin/python3 tests/lsm-display-compositing-probe.py --isolated-display
+```
+
+The probe first checks Screen Recording permission. If it reports
+`permission-required`, grant permission through macOS System Settings if
+appropriate, then rerun in the logged-in session. The probe never requests or
+changes permission. It temporarily captures the primary display before and
+after opening its own window. Captures can contain other visible content and
+are removed when the probe exits, including on timeout. Use a clean isolated
+guest. No screenshots are included in the report.
+
+A pass indicates the synthetic window was observed in the display capture.
+It does not establish that Metal or the virtual GPU performed compositing.
+Run the compute probe separately to verify device creation and GPU readback.
