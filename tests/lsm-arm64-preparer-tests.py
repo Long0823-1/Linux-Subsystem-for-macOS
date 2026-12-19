@@ -68,6 +68,15 @@ class LaunchDaemonTests(unittest.TestCase):
         self.assertGreaterEqual(config["StartInterval"], 30)
         self.assertLessEqual(config["StartInterval"], 60)
         self.assertTrue(config["RunAtLoad"])
+        for name in ("lsm-offline-setup.sh", "lsm-offline-repair.sh"):
+            path = os.path.join(ARM64_DIR, "..", "provision", name)
+            with open(path) as f:
+                provision = f.read()
+            marker = 'cat > "$D/Library/LaunchDaemons/com.lsm.arm64-preparer.plist"'
+            section = provision.split(marker, 1)[1]
+            xml = section.split("<<'PLIST'\n", 1)[1].split("\nPLIST", 1)[0]
+            self.assertEqual(plistlib.loads(xml.encode()), config, name)
+
 
 
 def thin_macho(cputype, tag):
