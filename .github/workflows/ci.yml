@@ -41,6 +41,8 @@ jobs:
         run: test -x build/ci-linux/bin/LsmManager
       - name: Run tests
         run: ctest --test-dir build/ci-linux --output-on-failure
+      - name: Test ARM runtime diagnostics
+        run: python3 -m unittest discover -s tests -p test_arm64_runtime_check.py
       - name: Check required project notices
         run: |
           for file in LICENSE NOTICE SECURITY.md CONTRIBUTING.md SUPPORT.md \

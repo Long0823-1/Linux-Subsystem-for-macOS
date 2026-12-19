@@ -146,3 +146,24 @@ To repeat the KeePassXC CLI check on a prepared GoldenGate bundle, run
 logged-in user. It verifies the x86_64 signature and creates and reads a
 disposable key-file database in a private temporary directory. The test
 removes the temporary files on exit and never uses an existing database.
+
+## Runtime diagnostics
+
+The optional `tests/lsm-arm64-runtime-check.py` runs a command as the
+current user, counts known Hao diagnostics, and returns failure when it sees
+unresolved imports or refusals even if the command exits successfully.
+Output is discarded and no command arguments are printed. For example
+
+```sh
+python3 tests/lsm-arm64-runtime-check.py --timeout 60 -- \
+  /path/to/VLC.app/Contents/MacOS/VLC --version
+```
+
+Exit 124 indicates a timeout. A clean result only covers the command
+executed. Test actual application operations separately.
+
+On the isolated guest, VLC 3.0.24 ARM64 passed prepared x86_64 signature
+verification. Its `--version` exited 0 while Hao reported 596 unresolved
+imports. A synthetic audio playback attempt timed out. With plugin scanning
+disabled, two unresolved imports in libvlc remained. The corresponding
+symbols exist in the bundled libvlccore. Playback remains unverified.
