@@ -175,3 +175,9 @@ without reported Hao diagnostics. To repeat these checks, run
 `tests/lsm-audacity-goldengate-test.sh /path/to/Audacity.app` as the
 logged-in user. Audio recording, playback and visual rendering remain
 unverified.
+
+The preparer requires a valid hao-runtime commit and SHA-256 entries for
+the required toolchain files in `toolchain.json`. Missing, duplicate, invalid
+or mismatched entries hold preparation. The installed Python executable is
+extracted from the pinned Python archive and is not listed separately by the
+current packagers. Rebuild older toolchains that lack the file manifest.

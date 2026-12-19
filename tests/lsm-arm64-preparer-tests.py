@@ -133,7 +133,10 @@ def install_fake_toolchain():
             continue
         write(os.path.join(TOOLCHAIN, rel), b"fake\n")
     write(os.path.join(TOOLCHAIN, "toolchain.json"),
-          json.dumps({"hao_runtime_commit": "a" * 40}).encode(), 0o644)
+          json.dumps({"hao_runtime_commit": "a" * 40, "files": [
+              {"path": rel, "sha256": hashlib.sha256(b"fake\n").hexdigest()}
+              for rel in P.TOOLCHAIN_FILES if rel not in ("toolchain.json", "python/bin/python3")
+          ]}).encode(), 0o644)
 
 
 def add_resource_helper(app):
@@ -368,6 +371,32 @@ class PreparerTest(unittest.TestCase):
         self.assertEqual(archs, {"x86_64", "arm64"})
         self.assertTrue(record)
         self.assertEqual(W.classify_app(app)[0], "embedded")
+
+    def test_toolchain_manifest_rejects_unpinned_and_tampered_files(self):
+        manifest = os.path.join(TOOLCHAIN, "toolchain.json")
+        with open(manifest) as f:
+            data = json.load(f)
+        self.assertTrue(P.check_toolchain()["ok"])
+        data["files"] = [e for e in data["files"] if e["path"] != "hao-embed"]
+        write(manifest, json.dumps(data).encode())
+        self.assertIn("hao-embed(unpinned)", P.check_toolchain()["missing"])
+        install_fake_toolchain()
+        write(os.path.join(TOOLCHAIN, "hao-embed"), b"changed")
+        self.assertIn("hao-embed(hash-mismatch)", P.check_toolchain()["missing"])
+
+    def test_toolchain_manifest_rejects_invalid_and_duplicate_entries(self):
+        manifest = os.path.join(TOOLCHAIN, "toolchain.json")
+        with open(manifest) as f:
+            data = json.load(f)
+        data["files"].append(data["files"][0])
+        write(manifest, json.dumps(data).encode())
+        self.assertIn("toolchain.json(invalid-manifest)", P.check_toolchain()["missing"])
+        data["files"].pop()
+        data["hao_runtime_commit"] = "unknown"
+        write(manifest, json.dumps(data).encode())
+        self.assertIn("toolchain.json(invalid-commit)", P.check_toolchain()["missing"])
+        write(manifest, b"{")
+        self.assertIn("toolchain.json(invalid-manifest)", P.check_toolchain()["missing"])
 
     def test_toolchain_missing_holds_entitlement_app(self):
         app, members = make_app()
