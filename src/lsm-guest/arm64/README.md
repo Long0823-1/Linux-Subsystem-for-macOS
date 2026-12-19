@@ -140,3 +140,9 @@ on-screen windows with this command. The captured display did not show their
 contents, so visual rendering and interactive GUI operations remain unverified.
 Other KeePassXC operations remain unverified. No global environment or signature settings
 are changed. See [Qt's QRegularExpression documentation](https://doc.qt.io/qt-6.8/qregularexpression.html).
+
+To repeat the KeePassXC CLI check on a prepared GoldenGate bundle, run
+`tests/lsm-keepassxc-goldengate-test.sh /path/to/KeePassXC.app` as the
+logged-in user. It verifies the x86_64 signature and creates and reads a
+disposable key-file database in a private temporary directory. The test
+removes the temporary files on exit and never uses an existing database.
