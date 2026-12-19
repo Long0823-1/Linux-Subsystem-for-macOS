@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import stat
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
@@ -32,6 +34,37 @@ class MetalProbeTests(unittest.TestCase):
         self.assertEqual(failure["device"], "passed")
         self.assertEqual(failure["shader_compile"], "failed")
         self.assertEqual(failure["gpu_readback"], "not-run")
+
+    def test_volume_observation(self):
+        def fake_stat(path):
+            if path == "/":
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=1)
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=2)
+
+        def fake_vfs(path):
+            return SimpleNamespace(f_flag=1 if path == "/" else 0)
+
+        with patch.object(module.sys, "platform", "darwin"):
+            result = module.volume_observation(fake_stat, fake_vfs)
+        self.assertTrue(result["root"]["read_only"])
+        self.assertFalse(result["root"]["same_device_as_data"])
+        self.assertTrue(result["preferences"]["same_device_as_data"])
+        self.assertNotIn("st_dev", str(result))
+
+    def test_missing_data_does_not_infer_mount(self):
+        def fake_stat(path):
+            if path == "/System/Volumes/Data":
+                raise FileNotFoundError()
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=1)
+
+        def unavailable(path):
+            raise OSError()
+
+        with patch.object(module.sys, "platform", "darwin"):
+            result = module.volume_observation(fake_stat, unavailable)
+        self.assertFalse(result["data"]["available"])
+        self.assertIsNone(result["preferences"]["same_device_as_data"])
+        self.assertIsNone(result["root"]["read_only"])
 
     def test_non_macos(self):
         with patch.object(module.sys, "platform", "linux"):

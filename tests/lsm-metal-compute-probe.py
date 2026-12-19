@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import signal
+import stat
 import subprocess
 import sys
 
@@ -50,6 +51,33 @@ def read_gate():
         return gate_state(plistlib.loads(data))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def volume_observation(stat_path=os.stat, stat_vfs=os.statvfs):
+    """Snapshot fixed paths after boot without exposing device identifiers."""
+    if sys.platform != "darwin":
+        return None
+    paths = {"root": "/", "data": "/System/Volumes/Data",
+             "preferences": "/Library/Preferences"}
+    entries, devices = {}, {}
+    for name, path in paths.items():
+        entry = {"available": False, "directory": None, "read_only": None,
+                 "same_device_as_data": None}
+        entries[name] = entry
+        try:
+            info = stat_path(path)
+            entry.update(available=True, directory=stat.S_ISDIR(info.st_mode))
+            devices[name] = info.st_dev
+        except OSError:
+            continue
+        try:
+            entry["read_only"] = bool(stat_vfs(path).f_flag & getattr(os, "ST_RDONLY", 1))
+        except OSError:
+            pass
+    if "data" in devices:
+        for name, device in devices.items():
+            entries[name]["same_device_as_data"] = device == devices["data"]
+    return entries
 
 
 def probe():
@@ -156,7 +184,9 @@ def main():
             result = probe()
         except (OSError, AttributeError, ValueError):
             result = "probe-error"
-        print(json.dumps({"result": result, "rgfx_gate": read_gate(), "stages": stages(result)}), flush=True)
+        print(json.dumps({"result": result, "rgfx_gate": read_gate(),
+                          "volume_observation": volume_observation(),
+                          "stages": stages(result)}), flush=True)
         return int(result != "ok")
     process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

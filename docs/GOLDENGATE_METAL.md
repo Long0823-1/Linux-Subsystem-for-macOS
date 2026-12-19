@@ -11,7 +11,10 @@ submits it and checks a shared-buffer readback. It reports a JSON result and,
 when available, the read-only RgfxGate install status. Exit 0 means this
 compute test passed on the default device. Exit 124 means it timed out.
 The JSON `stages` field separates device, shader compilation, pipeline and
-GPU readback. Screen compositing is explicitly reported as not tested.
+GPU readback. On macOS, `volume_observation` reports whether the root,
+Data and Library/Preferences paths currently exist, are directories, are
+read-only and report the same device ID as the Data path. This is a post-boot
+snapshot. It cannot establish what was mounted when RgfxGate ran. Screen compositing is explicitly reported as not tested.
 A successful compute test alone does not establish WindowServer compositing,
 video acceleration or full Metal API coverage.
 
