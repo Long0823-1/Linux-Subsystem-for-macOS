@@ -10,6 +10,13 @@ spec.loader.exec_module(module)
 
 
 class RenderProbeTests(unittest.TestCase):
+    def test_texture_pattern(self):
+        data = module.texture_pattern()
+        self.assertEqual(len(data), module.WIDTH * module.HEIGHT * 4)
+        self.assertEqual(data[:4], bytes((0, 0, 0, 255)))
+        self.assertEqual(data[4:8], bytes((17, 0, 17, 255)))
+        self.assertEqual(data[-4:], bytes((255, 255, 0, 255)))
+
     def test_presentation_requires_all_stages(self):
         stages = dict.fromkeys(("window", "drawable", "submit", "presented_time"), "passed")
         self.assertTrue(module.presentation_confirmed(stages))
