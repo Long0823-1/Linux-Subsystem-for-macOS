@@ -20,6 +20,18 @@ vertex float4 vertex_probe(uint i [[vertex_id]]) {
 }
 fragment float4 fragment_probe() { return float4(1, 0, 1, 1); }
 """
+TEXTURE_SOURCE = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vertex_probe(uint i [[vertex_id]]) {
+    const float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+    return float4(p[i], 0, 1);
+}
+fragment float4 fragment_probe(float4 pos [[position]],
+                               texture2d<float, access::read> image [[texture(0)]]) {
+    return image.read(uint2(pos.xy));
+}
+"""
 STAGES = ("device", "shader_compile", "pipeline", "resources", "draw", "texture_readback")
 
 
@@ -128,12 +140,17 @@ def pixels_match(data):
     return data == PIXEL * (WIDTH * HEIGHT)
 
 
+def texture_pattern():
+    return bytes(channel for y in range(HEIGHT) for x in range(WIDTH)
+                 for channel in (x * 17, y * 17, (x ^ y) * 17, 255))
+
+
 def presentation_confirmed(stages):
     return all(stages.get(stage) == "passed"
                for stage in ("window", "drawable", "submit", "presented_time"))
 
 
-def probe(present=False):
+def probe(present=False, texture_check=False):
     stages = dict.fromkeys(STAGES, "not-run")
     stages["screen_compositing"] = "not-tested"
     stages["window_presentation"] = "not-tested"
@@ -169,7 +186,8 @@ def probe(present=False):
         return send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), value.encode())
     error = ptr()
     library = send(device, "newLibraryWithSource:options:error:", ptr,
-                   (ptr, ptr, c.POINTER(ptr)), string(SOURCE), None, c.byref(error))
+                   (ptr, ptr, c.POINTER(ptr)),
+                   string(TEXTURE_SOURCE if texture_check else SOURCE), None, c.byref(error))
     if not library:
         return failed("shader_compile")
     stages["shader_compile"] = "passed"
@@ -197,6 +215,21 @@ def probe(present=False):
     queue = send(device, "newCommandQueue", ptr)
     if not texture or not queue:
         return failed("resources")
+    input_texture = None
+    if texture_check:
+        source_desc = send(objc.objc_getClass(b"MTLTextureDescriptor"),
+                           "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", ptr,
+                           (c.c_ulong, c.c_ulong, c.c_ulong, c.c_bool), 70, WIDTH, HEIGHT, False)
+        send(source_desc, "setStorageMode:", None, (c.c_ulong,), 0)
+        send(source_desc, "setUsage:", None, (c.c_ulong,), 1)  # shader read
+        input_texture = send(device, "newTextureWithDescriptor:", ptr, (ptr,), source_desc)
+        if not input_texture:
+            return failed("resources")
+        data = texture_pattern()
+        source_bytes = (c.c_ubyte * len(data)).from_buffer_copy(data)
+        send(input_texture, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", None,
+             (Region, c.c_ulong, ptr, c.c_ulong),
+             Region(Origin(0, 0, 0), Size(WIDTH, HEIGHT, 1)), 0, source_bytes, WIDTH * 4)
     stages["resources"] = "passed"
     render = send(objc.objc_getClass(b"MTLRenderPassDescriptor"), "renderPassDescriptor", ptr)
     attachments = send(render, "colorAttachments", ptr)
@@ -209,6 +242,8 @@ def probe(present=False):
     if not encoder:
         return failed("draw")
     send(encoder, "setRenderPipelineState:", None, (ptr,), pipeline)
+    if input_texture:
+        send(encoder, "setFragmentTexture:atIndex:", None, (ptr, c.c_ulong), input_texture, 0)
     send(encoder, "drawPrimitives:vertexStart:vertexCount:", None,
          (c.c_ulong, c.c_ulong, c.c_ulong), 3, 0, 3)
     send(encoder, "endEncoding", None)
@@ -221,7 +256,7 @@ def probe(present=False):
     send(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", None,
          (ptr, c.c_ulong, Region, c.c_ulong), output, WIDTH * 4,
          Region(Origin(0, 0, 0), Size(WIDTH, HEIGHT, 1)), 0)
-    if not pixels_match(bytes(output)):
+    if not (bytes(output) == texture_pattern() if texture_check else pixels_match(bytes(output))):
         return failed("texture_readback")
     stages["texture_readback"] = "passed"
     if present:
@@ -235,21 +270,23 @@ def probe(present=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=int, default=90)
-    parser.add_argument("--present", action="store_true",
-                        help="also present a temporary Metal window")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--present", action="store_true", help="also present a temporary Metal window")
+    mode.add_argument("--texture", action="store_true", help="verify fragment texture reads")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.timeout <= 600:
         parser.error("timeout must be between 1 and 600 seconds")
     if args.worker:
         try:
-            report = probe(args.present)
+            report = probe(args.present, args.texture)
         except (OSError, AttributeError, ValueError):
             report = {"result": "probe-error"}
         print(json.dumps(report), flush=True)
         return int(report["result"] != "ok")
     process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"]
-                               + (["--present"] if args.present else []),
+                               + (["--present"] if args.present else [])
+                               + (["--texture"] if args.texture else []),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     try:

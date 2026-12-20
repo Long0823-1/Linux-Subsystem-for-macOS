@@ -42,6 +42,11 @@ reports device, shader, pipeline, resource, draw and readback stages
 separately. The isolated GoldenGate 27.2.1 guest passed these stages.
 This offscreen test leaves screen compositing untested.
 
+Add `--texture` to test a fragment shader reading a populated RGBA
+texture. The probe compares every rendered pixel with the uploaded
+pattern. This passed on the isolated 27.2.1 guest. This mode and
+`--present` are separate checks.
+
 Add `--present` on an isolated guest to also open a temporary Metal window
 and submit a drawable. The probe reports window creation, drawable
 acquisition, submission and the drawable's presented time separately.
