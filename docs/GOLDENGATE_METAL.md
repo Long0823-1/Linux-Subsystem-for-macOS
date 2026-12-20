@@ -48,8 +48,24 @@ acquisition, submission and the drawable's presented time separately.
 The isolated 27.2.1 guest created the window and drawable and completed
 submission, but did not report a nonzero presented time within five
 seconds. The probe returns `presentation-unconfirmed` in that case.
-This does not establish that the window appeared on the display. The
-separate display probe is still needed to verify screen compositing.
+This does not establish that the window appeared on the display.
+
+The host can independently observe the isolated VM's virtual GPU scanout.
+On the host, start the probe with the isolated VM's QMP socket and wait
+for `ready`.
+
+```sh
+python3 tests/lsm-gfx-scanout-probe.py --isolated-vm --qmp-socket /path/to/qmp.sock
+```
+
+Then run the render probe with `--present` on the guest. The host checks
+for the synthetic window's magenta pixels to appear and disappear on
+device `gfx` (use `--device` if the QMP device ID differs). Only counts
+are reported. Temporary scanout files are deleted after each sample.
+On the isolated 27.2.1 guest, 4096 pixels appeared and disappeared even
+though the guest's presented time remained unconfirmed. This verifies
+the synthetic window on the virtual GPU scanout. Physical display
+output and general Metal API coverage remain unverified.
 
 On the isolated GoldenGate 27.2.1 fresh install, the RX 570 presentation
 appeared in System Information with Metal marked supported, but the actual
