@@ -47,6 +47,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_metal_compute_probe.py
       - name: Test Metal render probe
         run: python3 -m unittest discover -s tests -p test_metal_render_probe.py
+      - name: Test virtual GPU scanout probe
+        run: python3 -m unittest discover -s tests -p test_gfx_scanout_probe.py
       - name: Test isolated display probe
         run: python3 -m unittest discover -s tests -p test_display_compositing_probe.py
       - name: Check Zed regression script syntax
