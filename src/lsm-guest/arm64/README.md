@@ -122,6 +122,17 @@ window. To repeat these checks, run
 `tests/lsm-vscode-goldengate-test.sh /path/to/Visual\ Studio\ Code.app` as
 the logged-in user.
 
+For an opt-in CLI launcher on a normally prepared bundle, run
+
+```sh
+sh scripts/lsm-vscode-cli-jitless.sh "/path/to/Visual Studio Code.app" --version
+```
+
+Pass other CLI arguments after the app path. The launcher verifies the
+prepared signature and runs the CLI with jitless Node mode for that process.
+On the isolated guest, version, help and extension listing passed without
+Hao diagnostics. Editor windows and rendering remain unverified.
+
 Zed 1.33.0 also ships `cli` and `git` beside its main executable. These
 bare executables are included in preparation. On the test guest, the bundle
 verified and both `--version` commands ran. Opening a Zed window failed because
