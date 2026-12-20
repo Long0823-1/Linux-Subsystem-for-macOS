@@ -26,8 +26,8 @@
    "source": "generated minimal stub (only _hao_self_main) by build-guest-toolchain.py"
   },
   "build/libhao.dylib": {
-   "sha256": "3c855f7cae7f17dd3df29bcebcb47456a857c3131878243454008551174ac8b8",
-   "source": "hao-runtime d25585f + sdk26/narrowret patches + hao-runtime-app-identities.patch (bridge). Unpatched build 2213df489f38579478af75c273bbde86b30b810e5b8d6c7f145baefffbd63a92 matches guest /usr/lib/hao/libhao.dylib"
+   "sha256": "0c1e7f5e02afa94071449659e54dc28f6f773a4b94d4ae1c8c0da1c565beeabf",
+   "source": "hao-runtime d25585f + sdk26/narrowret patches + hao-runtime-app-identities.patch (bridge) + hao-runtime-export-trie-empty-edge.patch (strict-prefix exports via empty trie edges; libhao carries the hao-export-trie-empty-edge marker). Tahoe guest build 2026-12-20; all other build products unchanged"
   },
   "build/libhao_codeid.a": {
    "sha256": "d3733ab3272eda5dcb5738f586099bc7904d200c16214872969b75a563a3da14",
@@ -81,7 +81,7 @@
  "hao_runtime_commit": "d25585f7d4ad1215953fc0ee2fe9876c339e5944",
  "install_dir": "/usr/local/lib/lsm/hao-embed",
  "toolchain_tarball": {
-  "note": "hao-embed-toolchain.tar.gz as produced 2026-12-17; placement in repo prebuilt/ is a parent decision (68MB)",
+  "note": "hao-embed-toolchain.tar.gz as produced 2026-12-17; predates the export-trie libhao above, regenerate before placement in repo prebuilt/ (parent decision, 68MB)",
   "sha256": "9fb2a4cc3a9627b984679917ebbaeaba0573b32642e15895e0b63bd7f56f854b",
   "size": 68020823
  }
