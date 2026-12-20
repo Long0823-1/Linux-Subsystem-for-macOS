@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 WIDTH = HEIGHT = 16
 PIXEL = bytes((255, 0, 255, 255))
@@ -34,13 +35,108 @@ class Region(c.Structure):
     _fields_ = [("origin", Origin), ("size", Size)]
 
 
+class PointF(c.Structure):
+    _fields_ = [("x", c.c_double), ("y", c.c_double)]
+
+
+class SizeF(c.Structure):
+    _fields_ = [("width", c.c_double), ("height", c.c_double)]
+
+
+class RectF(c.Structure):
+    _fields_ = [("origin", PointF), ("size", SizeF)]
+
+
+def present_window(send, objc, device, queue, pipeline):
+    """Submit a drawable to a temporary window without capturing the screen."""
+    stages = dict.fromkeys(("window", "drawable", "submit", "presented_time"), "not-run")
+    def failed(stage):
+        stages[stage] = "failed"
+        return stages
+
+    c.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    c.CDLL("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+    ptr = c.c_void_p
+    cls = objc.objc_getClass
+    app = send(cls(b"NSApplication"), "sharedApplication", ptr)
+    send(app, "setActivationPolicy:", c.c_bool, (c.c_long,), 1)
+    send(app, "finishLaunching", None)
+    window = send(send(cls(b"NSWindow"), "alloc", ptr),
+                  "initWithContentRect:styleMask:backing:defer:", ptr,
+                  (RectF, c.c_ulong, c.c_ulong, c.c_bool),
+                  RectF(PointF(100, 100), SizeF(64, 64)), 0, 2, False)
+    if not window:
+        return failed("window")
+    try:
+        send(window, "setReleasedWhenClosed:", None, (c.c_bool,), False)
+        view = send(window, "contentView", ptr)
+        layer = send(cls(b"CAMetalLayer"), "layer", ptr)
+        if not view or not layer:
+            return failed("window")
+        send(layer, "setDevice:", None, (ptr,), device)
+        send(layer, "setPixelFormat:", None, (c.c_ulong,), 70)
+        send(layer, "setDrawableSize:", None, (SizeF,), SizeF(64, 64))
+        send(view, "setWantsLayer:", None, (c.c_bool,), True)
+        send(view, "setLayer:", None, (ptr,), layer)
+        send(window, "orderFrontRegardless", None)
+        send(window, "displayIfNeeded", None)
+        stages["window"] = "passed"
+        loop = send(cls(b"NSRunLoop"), "currentRunLoop", ptr)
+        def pump(seconds):
+            date = send(cls(b"NSDate"), "dateWithTimeIntervalSinceNow:", ptr,
+                        (c.c_double,), seconds)
+            send(loop, "runUntilDate:", None, (ptr,), date)
+        pump(0.5)
+        drawable = send(layer, "nextDrawable", ptr)
+        texture = send(drawable, "texture", ptr) if drawable else None
+        if not texture:
+            return failed("drawable")
+        stages["drawable"] = "passed"
+        render = send(cls(b"MTLRenderPassDescriptor"), "renderPassDescriptor", ptr)
+        attachments = send(render, "colorAttachments", ptr)
+        color = send(attachments, "objectAtIndexedSubscript:", ptr, (c.c_ulong,), 0)
+        send(color, "setTexture:", None, (ptr,), texture)
+        send(color, "setLoadAction:", None, (c.c_ulong,), 0)
+        send(color, "setStoreAction:", None, (c.c_ulong,), 1)
+        command = send(queue, "commandBuffer", ptr)
+        encoder = send(command, "renderCommandEncoderWithDescriptor:", ptr, (ptr,), render)
+        if not encoder:
+            return failed("submit")
+        send(encoder, "setRenderPipelineState:", None, (ptr,), pipeline)
+        send(encoder, "drawPrimitives:vertexStart:vertexCount:", None,
+             (c.c_ulong, c.c_ulong, c.c_ulong), 3, 0, 3)
+        send(encoder, "endEncoding", None)
+        send(command, "presentDrawable:", None, (ptr,), drawable)
+        send(command, "commit", None)
+        send(command, "waitUntilCompleted", None)
+        if send(command, "status", c.c_ulong) != 4:
+            return failed("submit")
+        stages["submit"] = "passed"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if send(drawable, "presentedTime", c.c_double) > 0:
+                stages["presented_time"] = "passed"
+                return stages
+            pump(0.2)
+        stages["presented_time"] = "unconfirmed"
+        return stages
+    finally:
+        send(window, "close", None)
+
+
 def pixels_match(data):
     return data == PIXEL * (WIDTH * HEIGHT)
 
 
-def probe():
+def presentation_confirmed(stages):
+    return all(stages.get(stage) == "passed"
+               for stage in ("window", "drawable", "submit", "presented_time"))
+
+
+def probe(present=False):
     stages = dict.fromkeys(STAGES, "not-run")
     stages["screen_compositing"] = "not-tested"
+    stages["window_presentation"] = "not-tested"
 
     def failed(stage):
         stages[stage] = "failed"
@@ -128,24 +224,32 @@ def probe():
     if not pixels_match(bytes(output)):
         return failed("texture_readback")
     stages["texture_readback"] = "passed"
+    if present:
+        presentation = present_window(send, objc, device, queue, pipeline)
+        stages["window_presentation"] = presentation
+        if not presentation_confirmed(presentation):
+            return {"result": "presentation-unconfirmed", "stages": stages}
     return {"result": "ok", "stages": stages}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--present", action="store_true",
+                        help="also present a temporary Metal window")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.timeout <= 600:
         parser.error("timeout must be between 1 and 600 seconds")
     if args.worker:
         try:
-            report = probe()
+            report = probe(args.present)
         except (OSError, AttributeError, ValueError):
             report = {"result": "probe-error"}
         print(json.dumps(report), flush=True)
         return int(report["result"] != "ok")
-    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
+    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"]
+                               + (["--present"] if args.present else []),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     try:

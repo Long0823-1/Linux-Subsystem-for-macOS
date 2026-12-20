@@ -10,6 +10,13 @@ spec.loader.exec_module(module)
 
 
 class RenderProbeTests(unittest.TestCase):
+    def test_presentation_requires_all_stages(self):
+        stages = dict.fromkeys(("window", "drawable", "submit", "presented_time"), "passed")
+        self.assertTrue(module.presentation_confirmed(stages))
+        stages["presented_time"] = "unconfirmed"
+        self.assertFalse(module.presentation_confirmed(stages))
+        self.assertFalse(module.presentation_confirmed({}))
+
     def test_pixels(self):
         data = module.PIXEL * (module.WIDTH * module.HEIGHT)
         self.assertTrue(module.pixels_match(data))
