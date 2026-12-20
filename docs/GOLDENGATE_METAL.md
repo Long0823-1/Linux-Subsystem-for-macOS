@@ -42,6 +42,15 @@ reports device, shader, pipeline, resource, draw and readback stages
 separately. The isolated GoldenGate 27.2.1 guest passed these stages.
 This offscreen test leaves screen compositing untested.
 
+Add `--present` on an isolated guest to also open a temporary Metal window
+and submit a drawable. The probe reports window creation, drawable
+acquisition, submission and the drawable's presented time separately.
+The isolated 27.2.1 guest created the window and drawable and completed
+submission, but did not report a nonzero presented time within five
+seconds. The probe returns `presentation-unconfirmed` in that case.
+This does not establish that the window appeared on the display. The
+separate display probe is still needed to verify screen compositing.
+
 On the isolated GoldenGate 27.2.1 fresh install, the RX 570 presentation
 appeared in System Information with Metal marked supported, but the actual
 device request returned no device. The cause was timing, not signing:
