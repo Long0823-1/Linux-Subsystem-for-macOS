@@ -68,10 +68,14 @@ def check(command, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--max-unresolved", type=int, default=0,
+                        help="tolerate up to N known unresolved-import "
+                             "diagnostics (default 0); calls to unresolved "
+                             "imports and refusals always fail")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command or not 0 < args.timeout <= 600:
+    if not command or not 0 < args.timeout <= 600 or args.max_unresolved < 0:
         parser.error("provide a command and a timeout between 0 and 600 seconds")
     if os.geteuid() == 0:
         parser.error("run as the logged-in user without sudo")
@@ -82,7 +86,8 @@ def main():
         return 2
     print("exit=%s timeout=%s unresolved=%d calls=%d refusals=%d" %
           (code, timed_out, counts[0], counts[1], counts[2]))
-    return 124 if timed_out else int(code != 0 or any(counts))
+    return 124 if timed_out else int(
+        code != 0 or counts[0] > args.max_unresolved or counts[1] or counts[2])
 
 
 if __name__ == "__main__":

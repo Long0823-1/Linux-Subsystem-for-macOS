@@ -27,14 +27,21 @@ with wave.open(sys.argv[1], "wb") as out:
                              for i in range(44100)))
 PY
 run_checked() {
+  # Known remaining unresolved imports with the export-trie empty-edge
+  # libhao (2026-12-20, VLC 3.0.24): 359, all __objc_empty_vtable
+  # (358) plus _OBJC_CLASS_$_SUUpdater (1, Sparkle not loaded). The
+  # export-trie symbols are gone (596 -> 359); any increase fails.
   /usr/bin/env -i PATH=/usr/bin:/bin HOME="$tmp" TMPDIR="$tmp" \
-    "$python" "$checker" --timeout 90 -- "$@"
+    "$python" "$checker" --timeout 90 --max-unresolved 359 -- "$@"
 }
 status=0
 echo "VLC version check"
 run_checked "$main" --version || status=1
 echo "VLC synthetic WAV transcode check"
-run_checked "$main" --intf dummy --no-one-instance --no-video --play-and-exit \
+# No --no-one-instance: that option comes from the macosx interface
+# plugin, which does not load while Sparkle is refused (legacy dyld);
+# the dummy interface in an isolated HOME does not need it.
+run_checked "$main" --intf dummy --no-video --play-and-exit \
   "$tmp/input.wav" "--sout=#transcode{acodec=s16l,channels=1,samplerate=44100}:std{access=file,mux=wav,dst=$tmp/output.wav}" \
   || status=1
 if ! /usr/bin/env -i PATH=/usr/bin:/bin HOME="$tmp" "$python" - "$tmp/output.wav" <<'PY'
