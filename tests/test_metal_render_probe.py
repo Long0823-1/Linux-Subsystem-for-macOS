@@ -1,0 +1,28 @@
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location(
+    "render_probe", Path(__file__).with_name("lsm-metal-render-probe.py"))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class RenderProbeTests(unittest.TestCase):
+    def test_pixels(self):
+        data = module.PIXEL * (module.WIDTH * module.HEIGHT)
+        self.assertTrue(module.pixels_match(data))
+        self.assertFalse(module.pixels_match(data[:-1]))
+        self.assertFalse(module.pixels_match(bytes(len(data))))
+
+    def test_unsupported_does_not_claim_rendering(self):
+        with patch.object(module.sys, "platform", "linux"):
+            report = module.probe()
+        self.assertEqual(report["result"], "unsupported-platform")
+        self.assertEqual(report["stages"]["draw"], "not-run")
+        self.assertEqual(report["stages"]["screen_compositing"], "not-tested")
+
+
+if __name__ == "__main__":
+    unittest.main()

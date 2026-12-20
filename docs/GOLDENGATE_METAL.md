@@ -30,6 +30,18 @@ On the isolated GoldenGate 27.2.1 guest, the extended check passed after
 a reboot. RgfxGate reported `present` and Data ready at 82 seconds.
 The separate display probe returned `permission-required`.
 
+To test offscreen rasterization, run
+
+```sh
+/usr/local/lib/lsm/hao-embed/python/bin/python3 tests/lsm-metal-render-probe.py
+```
+
+This compiles vertex and fragment shaders, draws a triangle into a
+16 × 16 RGBA texture, and checks every pixel after GPU readback. It
+reports device, shader, pipeline, resource, draw and readback stages
+separately. The isolated GoldenGate 27.2.1 guest passed these stages.
+This offscreen test leaves screen compositing untested.
+
 On the isolated GoldenGate 27.2.1 fresh install, the RX 570 presentation
 appeared in System Information with Metal marked supported, but the actual
 device request returned no device. The cause was timing, not signing:

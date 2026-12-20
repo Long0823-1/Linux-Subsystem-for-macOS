@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Verify an offscreen Metal render and texture readback on macOS."""
+import argparse
+import ctypes as c
+import json
+import os
+import signal
+import subprocess
+import sys
+
+WIDTH = HEIGHT = 16
+PIXEL = bytes((255, 0, 255, 255))
+SOURCE = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vertex_probe(uint i [[vertex_id]]) {
+    const float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+    return float4(p[i], 0, 1);
+}
+fragment float4 fragment_probe() { return float4(1, 0, 1, 1); }
+"""
+STAGES = ("device", "shader_compile", "pipeline", "resources", "draw", "texture_readback")
+
+
+class Origin(c.Structure):
+    _fields_ = [(name, c.c_ulong) for name in ("x", "y", "z")]
+
+
+class Size(c.Structure):
+    _fields_ = [(name, c.c_ulong) for name in ("width", "height", "depth")]
+
+
+class Region(c.Structure):
+    _fields_ = [("origin", Origin), ("size", Size)]
+
+
+def pixels_match(data):
+    return data == PIXEL * (WIDTH * HEIGHT)
+
+
+def probe():
+    stages = dict.fromkeys(STAGES, "not-run")
+    stages["screen_compositing"] = "not-tested"
+
+    def failed(stage):
+        stages[stage] = "failed"
+        return {"result": "failed", "stages": stages}
+
+    if sys.platform != "darwin":
+        return {"result": "unsupported-platform", "stages": stages}
+    ptr = c.c_void_p
+    c.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+    objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.argtypes = [c.c_char_p]
+    objc.objc_getClass.restype = ptr
+    objc.sel_registerName.argtypes = [c.c_char_p]
+    objc.sel_registerName.restype = ptr
+    address = c.cast(objc.objc_msgSend, ptr).value
+
+    def send(receiver, selector, result, argtypes=(), *args):
+        method = c.CFUNCTYPE(result, ptr, ptr, *argtypes)(address)
+        return method(receiver, objc.sel_registerName(selector.encode()), *args)
+
+    metal = c.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+    metal.MTLCreateSystemDefaultDevice.argtypes = []
+    metal.MTLCreateSystemDefaultDevice.restype = ptr
+    device = metal.MTLCreateSystemDefaultDevice()
+    if not device:
+        return failed("device")
+    stages["device"] = "passed"
+    string_class = objc.objc_getClass(b"NSString")
+    def string(value):
+        return send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), value.encode())
+    error = ptr()
+    library = send(device, "newLibraryWithSource:options:error:", ptr,
+                   (ptr, ptr, c.POINTER(ptr)), string(SOURCE), None, c.byref(error))
+    if not library:
+        return failed("shader_compile")
+    stages["shader_compile"] = "passed"
+    vertex = send(library, "newFunctionWithName:", ptr, (ptr,), string("vertex_probe"))
+    fragment = send(library, "newFunctionWithName:", ptr, (ptr,), string("fragment_probe"))
+    descriptor = send(objc.objc_getClass(b"MTLRenderPipelineDescriptor"), "new", ptr)
+    if not vertex or not fragment or not descriptor:
+        return failed("pipeline")
+    send(descriptor, "setVertexFunction:", None, (ptr,), vertex)
+    send(descriptor, "setFragmentFunction:", None, (ptr,), fragment)
+    attachments = send(descriptor, "colorAttachments", ptr)
+    color = send(attachments, "objectAtIndexedSubscript:", ptr, (c.c_ulong,), 0)
+    send(color, "setPixelFormat:", None, (c.c_ulong,), 70)  # RGBA8Unorm
+    pipeline = send(device, "newRenderPipelineStateWithDescriptor:error:", ptr,
+                    (ptr, c.POINTER(ptr)), descriptor, c.byref(error))
+    if not pipeline:
+        return failed("pipeline")
+    stages["pipeline"] = "passed"
+    texture_desc = send(objc.objc_getClass(b"MTLTextureDescriptor"),
+                        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", ptr,
+                        (c.c_ulong, c.c_ulong, c.c_ulong, c.c_bool), 70, WIDTH, HEIGHT, False)
+    send(texture_desc, "setStorageMode:", None, (c.c_ulong,), 0)  # shared
+    send(texture_desc, "setUsage:", None, (c.c_ulong,), 4)  # render target
+    texture = send(device, "newTextureWithDescriptor:", ptr, (ptr,), texture_desc)
+    queue = send(device, "newCommandQueue", ptr)
+    if not texture or not queue:
+        return failed("resources")
+    stages["resources"] = "passed"
+    render = send(objc.objc_getClass(b"MTLRenderPassDescriptor"), "renderPassDescriptor", ptr)
+    attachments = send(render, "colorAttachments", ptr)
+    color = send(attachments, "objectAtIndexedSubscript:", ptr, (c.c_ulong,), 0)
+    send(color, "setTexture:", None, (ptr,), texture)
+    send(color, "setLoadAction:", None, (c.c_ulong,), 0)  # don't care
+    send(color, "setStoreAction:", None, (c.c_ulong,), 1)  # store
+    command = send(queue, "commandBuffer", ptr)
+    encoder = send(command, "renderCommandEncoderWithDescriptor:", ptr, (ptr,), render)
+    if not encoder:
+        return failed("draw")
+    send(encoder, "setRenderPipelineState:", None, (ptr,), pipeline)
+    send(encoder, "drawPrimitives:vertexStart:vertexCount:", None,
+         (c.c_ulong, c.c_ulong, c.c_ulong), 3, 0, 3)
+    send(encoder, "endEncoding", None)
+    send(command, "commit", None)
+    send(command, "waitUntilCompleted", None)
+    if send(command, "status", c.c_ulong) != 4:
+        return failed("draw")
+    stages["draw"] = "passed"
+    output = (c.c_ubyte * (WIDTH * HEIGHT * 4))()
+    send(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", None,
+         (ptr, c.c_ulong, Region, c.c_ulong), output, WIDTH * 4,
+         Region(Origin(0, 0, 0), Size(WIDTH, HEIGHT, 1)), 0)
+    if not pixels_match(bytes(output)):
+        return failed("texture_readback")
+    stages["texture_readback"] = "passed"
+    return {"result": "ok", "stages": stages}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not 1 <= args.timeout <= 600:
+        parser.error("timeout must be between 1 and 600 seconds")
+    if args.worker:
+        try:
+            report = probe()
+        except (OSError, AttributeError, ValueError):
+            report = {"result": "probe-error"}
+        print(json.dumps(report), flush=True)
+        return int(report["result"] != "ok")
+    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        print(json.dumps({"result": "timeout"}))
+        return 124
+    try:
+        report = json.loads(output)
+    except ValueError:
+        report = {"result": "worker-failed"}
+    print(json.dumps(report))
+    return int(process.returncode != 0 or report.get("result") != "ok")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
