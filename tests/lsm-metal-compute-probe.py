@@ -16,6 +16,22 @@ SOURCE = """
 using namespace metal;
 kernel void lsm_probe(device uint *out [[buffer(0)]]) { out[0] = 0x1234ABCDu; }
 """
+EXTENDED_COUNT = 256
+EXTENDED_GROUP_SIZE = 64
+EXTENDED_SOURCE = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void lsm_probe(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = (i * 1664525u + 1013904223u) ^ 0x1234ABCDu;
+}
+"""
+
+
+def expected_values(extended):
+    if not extended:
+        return [VALUE]
+    return [((i * 1664525 + 1013904223) & 0xffffffff) ^ VALUE
+            for i in range(EXTENDED_COUNT)]
 
 
 class Size(c.Structure):
@@ -97,7 +113,7 @@ def volume_observation(stat_path=os.stat, stat_vfs=os.statvfs):
     return entries
 
 
-def probe():
+def probe(extended=False):
     if sys.platform != "darwin":
         return "unsupported-platform"
     ptr = c.c_void_p
@@ -122,7 +138,9 @@ def probe():
     string_class = objc.objc_getClass(b"NSString")
     if not string_class:
         return "foundation-unavailable"
-    source = send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), SOURCE.encode())
+    shader = EXTENDED_SOURCE if extended else SOURCE
+    values = expected_values(extended)
+    source = send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), shader.encode())
     name = send(string_class, "stringWithUTF8String:", ptr, (c.c_char_p,), b"lsm_probe")
     error = ptr()
     library = send(device, "newLibraryWithSource:options:error:", ptr,
@@ -137,29 +155,32 @@ def probe():
     if not pipeline:
         return "pipeline-creation-failed"
     buffer = send(device, "newBufferWithLength:options:", ptr,
-                  (c.c_ulong, c.c_ulong), 4, 0)
+                  (c.c_ulong, c.c_ulong), len(values) * 4, 0)
     queue = send(device, "newCommandQueue", ptr)
     if not buffer or not queue:
         return "resource-creation-failed"
     contents = send(buffer, "contents", ptr)
     if not contents:
         return "buffer-not-shared"
-    c.c_uint32.from_address(contents).value = 0
+    words = (c.c_uint32 * len(values)).from_address(contents)
+    for i, value in enumerate(values):
+        words[i] = value ^ 0xffffffff
     command = send(queue, "commandBuffer", ptr)
     encoder = send(command, "computeCommandEncoder", ptr) if command else None
     if not encoder:
         return "encoder-creation-failed"
     send(encoder, "setComputePipelineState:", None, (ptr,), pipeline)
     send(encoder, "setBuffer:offset:atIndex:", None, (ptr, c.c_ulong, c.c_ulong), buffer, 0, 0)
+    group_size = EXTENDED_GROUP_SIZE if extended else 1
     send(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", None,
-         (Size, Size), Size(1, 1, 1), Size(1, 1, 1))
+         (Size, Size), Size(len(values) // group_size, 1, 1), Size(group_size, 1, 1))
     send(encoder, "endEncoding", None)
     send(command, "commit", None)
     send(command, "waitUntilCompleted", None)
     status = send(command, "status", c.c_ulong)
     if status != 4:
         return "command-failed"
-    return "ok" if c.c_uint32.from_address(contents).value == VALUE else "readback-mismatch"
+    return "ok" if list(words) == values else "readback-mismatch"
 
 
 def stages(result):
@@ -192,20 +213,24 @@ def stages(result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--extended", action="store_true",
+                        help="verify a 256-element, four-threadgroup compute workload")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.timeout <= 600:
         parser.error("timeout must be between 1 and 600 seconds")
     if args.worker:
         try:
-            result = probe()
+            result = probe(args.extended)
         except (OSError, AttributeError, ValueError):
             result = "probe-error"
-        print(json.dumps({"result": result, "rgfx_gate": read_gate(),
+        print(json.dumps({"result": result, "workload": "extended" if args.extended else "basic",
+                          "rgfx_gate": read_gate(),
                           "volume_observation": volume_observation(),
                           "stages": stages(result)}), flush=True)
         return int(result != "ok")
-    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"],
+    process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--worker"]
+                               + (["--extended"] if args.extended else []),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     try:

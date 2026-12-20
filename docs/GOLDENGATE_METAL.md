@@ -22,6 +22,14 @@ seconds, so a `no-data-volume` result says which wait gave up. Screen compositin
 A successful compute test alone does not establish WindowServer compositing,
 video acceleration or full Metal API coverage.
 
+For a larger compute check, add `--extended`. This dispatches four
+threadgroups of 64 threads and checks every shared-buffer result against
+the expected value. The default remains the single-thread smoke test.
+The extended check also leaves screen compositing untested.
+On the isolated GoldenGate 27.2.1 guest, the extended check passed after
+a reboot. RgfxGate reported `present` and Data ready at 82 seconds.
+The separate display probe returned `permission-required`.
+
 On the isolated GoldenGate 27.2.1 fresh install, the RX 570 presentation
 appeared in System Information with Metal marked supported, but the actual
 device request returned no device. The cause was timing, not signing:
