@@ -34,6 +34,7 @@ struct UsbHostDevice {
     unsigned interface_class = 0; // first interface class when device class is 0
     std::string manufacturer, name, serial, speed, sysfs_name;
     bool bluetooth_interface = false, wifi_interface = false;
+    std::vector<unsigned> interface_classes;
     bool writable = false; // /dev/bus/usb/BBB/DDD openable read-write by this user
     std::string key;       // persistent identity (see above)
     std::string qid;       // QEMU device id derived from the key
@@ -62,12 +63,37 @@ inline std::string usb_hex4(unsigned v) {
 }
 inline bool usb_serial_meaningful(const std::string& serial) {
     if (serial.size() < 4) return false;
-    // VIA/Generic hubs and many cheap devices report all-zero serials;
-    // those collide across devices and must not be used as identity.
-    return serial.find_first_not_of('0') != std::string::npos;
+    // VIA/Generic hubs and many cheap devices report placeholder
+    // serials; those collide across devices and must not be used as
+    // identity. Measured placeholders: all-zero, all-same-character,
+    // zero-padded tiny counters ("0000000000000001" on a USB-C PD
+    // device) and the Realtek generic "00e04c000001".
+    if (serial.find_first_not_of(serial[0]) == std::string::npos) return false;
+    std::string lower;
+    for (char c : serial) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "00e04c000001") return false;
+    size_t first = serial.find_first_not_of('0');
+    if (first != std::string::npos && first >= 6 && serial.size() - first <= 2) return false;
+    return true;
+}
+// Apple DFU/Recovery devices report a descriptor string as the
+// serial, and both the product id (1227 DFU / 1281 Recovery) and the
+// descriptor change with the mode. The ECID inside it is the stable
+// per-device identity across modes and replugs.
+inline std::string usb_apple_ecid(const std::string& text) {
+    size_t pos = text.find("ECID:");
+    if (pos == std::string::npos) return {};
+    std::string ecid;
+    for (size_t i = pos + 5; i < text.size() && std::isxdigit(static_cast<unsigned char>(text[i])); ++i)
+        ecid += static_cast<char>(std::toupper(static_cast<unsigned char>(text[i])));
+    return ecid.size() >= 8 ? ecid : std::string{};
 }
 inline std::string usb_device_key(unsigned vendor, unsigned product,
                                   const std::string& serial, const std::string& sysfs_name) {
+    if (vendor == 0x05ac) {
+        std::string ecid = usb_apple_ecid(serial);
+        if (!ecid.empty()) return "05ac:ecid:" + ecid;
+    }
     std::string id = usb_hex4(vendor) + ":" + usb_hex4(product) + ":";
     if (usb_serial_meaningful(serial)) {
         std::string s;
@@ -82,12 +108,35 @@ inline std::string usb_qid_for_key(const std::string& key) {
     char b[32]; std::snprintf(b, sizeof(b), "lsmusb_%016llx", static_cast<unsigned long long>(h));
     return b;
 }
+// A remembered selection key matches a present device exactly, or by
+// ECID for Apple devices selected under a legacy mode-specific key
+// (DFU key must still match the same device in Recovery mode).
+inline bool usb_key_matches_device(const std::string& key, const UsbHostDevice& d) {
+    if (key == d.key) return true;
+    if (d.vendor != 0x05ac) return false;
+    std::string a = usb_apple_ecid(key), b = usb_apple_ecid(d.serial);
+    if (b.empty()) b = usb_apple_ecid(d.key);
+    return !a.empty() && a == b;
+}
 inline std::string usb_kind(const UsbHostDevice& d) {
     if (d.vendor == 0x05ac) return "apple";
     unsigned cls = d.device_class ? d.device_class : d.interface_class;
     if (d.wifi_interface) return "wifi";
     if (d.bluetooth_interface ||
         (cls == 0xe0 && d.device_subclass == 0x01 && d.device_protocol == 0x01)) return "bluetooth";
+    // Composite devices (class 00/ef): classify by the most specific
+    // interface present, not whichever interface enumerated first
+    // (a keyboard+mouse receiver must not read as "other" because a
+    // vendor interface came first).
+    if (!d.device_class || d.device_class == 0xef) {
+        for (unsigned want : {0x03u, 0x08u, 0x01u, 0x0eu, 0x02u, 0x0au, 0x07u}) {
+            if (std::find(d.interface_classes.begin(), d.interface_classes.end(), want) ==
+                d.interface_classes.end())
+                continue;
+            cls = want;
+            break;
+        }
+    }
     switch (cls) {
         case 0x01: return "audio";
         case 0x02: case 0x0a: return "network";
@@ -122,7 +171,10 @@ inline std::vector<UsbHostDevice> enumerate_usb_devices(
         d.device_class = usb_parse_hex(usb_read(e.path() / "bDeviceClass"));
         d.device_subclass = usb_parse_hex(usb_read(e.path() / "bDeviceSubClass"));
         d.device_protocol = usb_parse_hex(usb_read(e.path() / "bDeviceProtocol"));
-        if (d.device_class == 0x09 || d.vendor == 0x1d6b) continue; // hubs / root hubs
+        // Hubs / root hubs, and USB-C Billboard devices (class 11,
+        // the PD alternate-mode descriptor): never offered. Passing
+        // a hub would take every device behind it from the host.
+        if (d.device_class == 0x09 || d.device_class == 0x11 || d.vendor == 0x1d6b) continue;
         d.sysfs_name = e.path().filename().string();
         d.manufacturer = usb_read(e.path() / "manufacturer");
         d.name = usb_read(e.path() / "product");
@@ -139,11 +191,17 @@ inline std::vector<UsbHostDevice> enumerate_usb_devices(
                 unsigned isub = usb_parse_hex(usb_read(i.path() / "bInterfaceSubClass"));
                 unsigned iproto = usb_parse_hex(usb_read(i.path() / "bInterfaceProtocol"));
                 if (ic && !d.interface_class) d.interface_class = ic;
+                if (ic) d.interface_classes.push_back(ic);
                 if (ic == 0xe0 && isub == 0x01 && iproto == 0x01) d.bluetooth_interface = true;
                 std::error_code wec;
                 if (fs::exists(i.path() / "ieee80211", wec)) d.wifi_interface = true;
             }
         }
+        // Some hubs report device class 00 and only expose the hub
+        // function at interface level; exclude those too.
+        if (std::find(d.interface_classes.begin(), d.interface_classes.end(), 0x09u) !=
+            d.interface_classes.end())
+            continue;
         char dev[64];
         std::snprintf(dev, sizeof(dev), "/%03u/%03u", d.bus, d.address);
         d.writable = ::access((dev_root + dev).c_str(), R_OK | W_OK) == 0;
@@ -156,6 +214,34 @@ inline std::vector<UsbHostDevice> enumerate_usb_devices(
         return a.bus != b.bus ? a.bus < b.bus : a.address < b.address;
     });
     return out;
+}
+
+// Parse HMP "info usb" for one device id. QEMU keeps an unclaimed
+// usb-host device as a dummy at 1.5 Mb/s waiting for a hotplug it can
+// claim, so presence alone is not attachment: the reported speed must
+// match the host device speed (a genuine low-speed device stays
+// 1.5 Mb/s and is accepted when the host speed is 1.5 too).
+struct UsbInfoUsbEntry { bool present = false; bool claimed = false; };
+inline UsbInfoUsbEntry usb_info_usb_entry(const std::string& info, const std::string& qid,
+                                          double host_speed_mbps) {
+    UsbInfoUsbEntry out;
+    std::istringstream in(info);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find("ID: " + qid) == std::string::npos) continue;
+        out.present = true;
+        size_t sp = line.find("Speed ");
+        double speed = 0;
+        if (sp != std::string::npos) {
+            try { speed = std::stod(line.substr(sp + 6)); } catch (...) { speed = 0; }
+        }
+        out.claimed = speed > 0 && (host_speed_mbps <= 1.5 || speed > 1.5);
+        return out;
+    }
+    return out;
+}
+inline double usb_speed_mbps(const std::string& speed) {
+    try { return speed.empty() ? 0 : std::stod(speed); } catch (...) { return 0; }
 }
 
 // True when a host kernel driver (btusb, hid-generic, usb-storage,
@@ -213,6 +299,17 @@ inline std::string usb_udev_rules(const std::map<std::string, std::string>& sel)
     for (auto& [key, name] : sel) {
         (void)name;
         if (key.size() < 9) continue;
+        // Apple ECID identity spans DFU (1227) and Recovery (1281);
+        // grant both modes so a mode switch does not lose access.
+        if (key.rfind("05ac:ecid:", 0) == 0) {
+            for (const char* pair : {"05ac:1227", "05ac:1281"}) {
+                if (std::find(seen.begin(), seen.end(), pair) != seen.end()) continue;
+                seen.push_back(pair);
+                out += "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTRS{idVendor}==\"05ac\", "
+                       "ATTRS{idProduct}==\"" + std::string(pair).substr(5, 4) + "\", TAG+=\"uaccess\"\n";
+            }
+            continue;
+        }
         std::string pair = key.substr(0, 9);
         if (std::find(seen.begin(), seen.end(), pair) != seen.end()) continue;
         seen.push_back(pair);

@@ -228,6 +228,7 @@ struct Daemon{
  // host) every tick.
  std::map<std::string,std::string> usb_selected;
  std::map<std::string,std::string> usb_attached;
+ std::map<std::string,std::string> usb_dummy; // qid present in QEMU but unclaimed
  std::map<std::string,std::string> usb_errors;
  std::map<std::string,std::chrono::steady_clock::time_point> usb_retry_after;
  std::mutex usb_mu;
@@ -375,51 +376,92 @@ struct Daemon{
  void usb_reconcile_locked(){
    std::string resp;
    if(!usb_qmp("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"info usb\"}}",resp)){
-     usb_attached.clear();return;
+     usb_attached.clear();usb_dummy.clear();return;
    }
-   std::map<std::string,std::string> now;
+   auto devices=lsm::runtime::enumerate_usb_devices();
+   std::map<std::string,std::string> now,dummy;
    for(auto&[key,name]:usb_selected){
      (void)name;std::string qid=lsm::runtime::usb_qid_for_key(key);
-     if(resp.find(qid)!=std::string::npos)now[key]=qid;
+     double speed=0;
+     for(auto&d:devices)if(lsm::runtime::usb_key_matches_device(key,d))
+       speed=lsm::runtime::usb_speed_mbps(d.speed);
+     auto entry=lsm::runtime::usb_info_usb_entry(resp,qid,speed);
+     if(entry.claimed)now[key]=qid;
+     else if(entry.present)dummy[key]=qid; // unclaimed dummy, not attached
    }
-   usb_attached=now;
+   usb_attached=now;usb_dummy=dummy;
  }
- bool usb_attach_device_locked(const lsm::runtime::UsbHostDevice& d,std::string& err){
-   if(usb_attached.count(d.key))return true;
+ std::string usb_selection_key_for(const lsm::runtime::UsbHostDevice& d){
+   for(auto&[key,name]:usb_selected){(void)name;
+     if(lsm::runtime::usb_key_matches_device(key,d))return key;}
+   return d.key;
+ }
+ bool usb_attach_device_locked(const lsm::runtime::UsbHostDevice& d_in,std::string& err){
+   std::string sel_key=usb_selection_key_for(d_in);
+   std::string qid=lsm::runtime::usb_qid_for_key(sel_key);
+   if(usb_attached.count(sel_key))return true;
+   // Re-enumerate immediately before device_add: bus/address are
+   // recycled on replug, and attaching whatever now sits at the old
+   // address would hand the guest the wrong device.
+   lsm::runtime::UsbHostDevice d;
+   bool still=false;
+   for(auto&cur:lsm::runtime::enumerate_usb_devices())
+     if(cur.sysfs_name==d_in.sysfs_name&&
+        lsm::runtime::usb_key_matches_device(sel_key,cur)){d=cur;still=true;break;}
+   if(!still){err="USB device disappeared before it could be connected.";usb_errors[sel_key]=err;return false;}
    if(!d.writable){
      err="No permission to open this USB device. Use 'Allow USB access' in LSM Manager "
          "(or run: lsm usb grant-permission), then reconnect the device.";
-     usb_errors[d.key]=err;return false;
+     usb_errors[sel_key]=err;return false;
+   }
+   // An unclaimed dummy with our id blocks device_add; remove it so
+   // this attempt can claim for real. It never reached the guest.
+   if(usb_dummy.count(sel_key)){
+     std::string ignored;
+     usb_qmp("{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+qid+"\"}}",ignored);
+     usb_dummy.erase(sel_key);
+     std::this_thread::sleep_for(std::chrono::milliseconds(200));
    }
    std::string cmd="{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\","
-     "\"bus\":\"xhci.0\",\"id\":\""+d.qid+"\",\"hostbus\":"+std::to_string(d.bus)+
+     "\"bus\":\"xhci.0\",\"id\":\""+qid+"\",\"hostbus\":"+std::to_string(d.bus)+
      ",\"hostaddr\":"+std::to_string(d.address)+
      ",\"vendorid\":"+std::to_string(d.vendor)+
      ",\"productid\":"+std::to_string(d.product)+"}}";
    std::string resp;
    if(usb_qmp(cmd,resp)){
      // device_add also succeeds when libusb cannot claim the device
-     // (QEMU then waits as a dummy device; measured on Arch with a
-     // root-owned /dev/bus/usb node). A real claim detaches the host
-     // kernel driver, so verify that before reporting success.
-     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-     if(lsm::runtime::usb_host_driver_bound(d.sysfs_name)){
+     // (QEMU then waits as a dummy 1.5 Mb/s device; measured on Arch
+     // with a root-owned /dev/bus/usb node). Verify the claim by
+     // polling: host driver detached AND info usb speed matches the
+     // host speed. A fixed 300 ms wait both missed slow claims
+     // (removing a working attach) and accepted driverless dummies.
+     bool claimed=false;
+     for(int i=0;i<20&&!claimed;++i){
+       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+       if(lsm::runtime::usb_host_driver_bound(d.sysfs_name))continue;
+       std::string info;
+       if(!usb_qmp("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"info usb\"}}",info))
+         continue;
+       claimed=lsm::runtime::usb_info_usb_entry(
+         info,qid,lsm::runtime::usb_speed_mbps(d.speed)).claimed;
+     }
+     if(!claimed){
        std::string ignored;
-       usb_qmp("{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+d.qid+"\"}}",ignored);
+       usb_qmp("{\"execute\":\"device_del\",\"arguments\":{\"id\":\""+qid+"\"}}",ignored);
        err="QEMU could not claim the device (the Linux driver is still bound). "
            "This is usually permission: use 'Allow USB access' in LSM Manager "
            "(or: lsm usb grant-permission), then reconnect the device.";
-       usb_errors[d.key]=err;return false;
+       usb_errors[sel_key]=err;return false;
      }
-     usb_attached[d.key]=d.qid;usb_errors.erase(d.key);
-     daemon_log("usb: attached "+d.key+" ("+d.name+") to macOS");
+     usb_attached[sel_key]=qid;usb_errors.erase(sel_key);
+     daemon_log("usb: attached "+sel_key+" ("+d.name+") to macOS");
      return true;
    }
    err=resp.empty()?"macOS/QEMU is not running":resp;
    if(err.find("permission")!=std::string::npos||err.find("Permission")!=std::string::npos||
       err.find("LIBUSB_ERROR_ACCESS")!=std::string::npos)
      err+=" — use 'Allow USB access' in LSM Manager (or: lsm usb grant-permission), then reconnect the device.";
-   usb_errors[d.key]=err;
+   usb_errors[sel_key]=err;
    return false;
  }
  bool usb_detach_key_locked(const std::string& key,std::string& err){
@@ -430,7 +472,7 @@ struct Daemon{
    // Device already gone from QEMU (unplugged, VM restarted) is the
    // desired end state, not an error worth keeping the selection for.
    if(ok||resp.find("not found")!=std::string::npos||resp.empty()){
-     usb_attached.erase(it);usb_errors.erase(key);
+     usb_attached.erase(it);usb_dummy.erase(key);usb_errors.erase(key);
      daemon_log("usb: detached "+key+" from macOS");
      return true;
    }
@@ -448,7 +490,7 @@ struct Daemon{
    for(auto&[key,name]:usb_selected){
      (void)name;
      const lsm::runtime::UsbHostDevice* found=nullptr;
-     for(auto&d:devices)if(d.key==key){found=&d;break;}
+     for(auto&d:devices)if(lsm::runtime::usb_key_matches_device(key,d)){found=&d;break;}
      if(!found){
        if(usb_attached.count(key)){std::string err;usb_detach_key_locked(key,err);}
        continue;
@@ -470,7 +512,8 @@ struct Daemon{
    o<<"{\"ok\":true,\"vm_running\":"<<(running?"true":"false")<<",\"devices\":[";
    bool first=true;bool any_unwritable_selected=false;
    for(auto&d:devices){
-     bool selected=usb_selected.count(d.key)!=0;
+     std::string sel_key=usb_selection_key_for(d);
+     bool selected=usb_selected.count(sel_key)!=0;
      if(selected&&!d.writable)any_unwritable_selected=true;
      if(!first)o<<',';first=false;
      o<<"{\"bus\":"<<d.bus<<",\"address\":"<<d.address
@@ -481,15 +524,15 @@ struct Daemon{
       <<",\"port\":\""<<esc(d.sysfs_name)<<"\",\"key\":\""<<esc(d.key)<<"\""
       <<",\"writable\":"<<(d.writable?"true":"false")
       <<",\"selected\":"<<(selected?"true":"false")
-      <<",\"attached\":"<<(usb_attached.count(d.key)?"true":"false");
-     auto e=usb_errors.find(d.key);
+      <<",\"attached\":"<<(usb_attached.count(sel_key)?"true":"false");
+     auto e=usb_errors.find(sel_key);
      if(e!=usb_errors.end())o<<",\"error\":\""<<esc(e->second)<<"\"";
      o<<"}";
    }
    // Selected devices that are not plugged in right now stay visible
    // so the user can see (and remove) the remembered selection.
    for(auto&[key,name]:usb_selected){
-     bool present=false;for(auto&d:devices)if(d.key==key)present=true;
+     bool present=false;for(auto&d:devices)if(lsm::runtime::usb_key_matches_device(key,d))present=true;
      if(present)continue;
      if(!first)o<<',';first=false;
      unsigned v=lsm::runtime::usb_parse_hex(key.substr(0,4));
@@ -508,7 +551,7 @@ struct Daemon{
  bool usb_resolve(const std::string& body,lsm::runtime::UsbHostDevice& out,std::string& err){
    std::string want=lsm::runtime::usb_trim(body);
    auto devices=lsm::runtime::enumerate_usb_devices();
-   for(auto&d:devices)if(d.key==want){out=d;return true;}
+   for(auto&d:devices)if(d.key==want||lsm::runtime::usb_key_matches_device(want,d)){out=d;return true;}
    // Selected-but-absent device (detach): synthesize from the key.
    if(usb_selected.count(want)){
      out=lsm::runtime::UsbHostDevice{};
@@ -540,8 +583,9 @@ struct Daemon{
    if(!usb_resolve(body,d,err)){code=404;return err_json(err);}
    if(d.bus==0){code=409;return err_json("That USB device is not plugged in right now.");}
    std::string name=d.manufacturer.empty()?d.name:(d.name.empty()?d.manufacturer:d.manufacturer+" "+d.name);
-   usb_selected[d.key]=name;save_usb_selection_locked();
-   usb_retry_after.erase(d.key);
+   std::string sel_key=usb_selection_key_for(d);
+   usb_selected[sel_key]=name;save_usb_selection_locked();
+   usb_retry_after.erase(sel_key);
    if(!usb_vm_running())
      return ok_json(true,",\"selected\":true,\"attached\":false,\"pending\":true,"
        "\"message\":\"Selected. It will be connected to macOS when the VM starts.\"");
@@ -556,10 +600,11 @@ struct Daemon{
    std::lock_guard<std::mutex> lk(usb_mu);
    lsm::runtime::UsbHostDevice d;std::string err;
    if(!usb_resolve(body,d,err)){code=404;return err_json(err);}
-   usb_selected.erase(d.key);save_usb_selection_locked();
-   usb_retry_after.erase(d.key);usb_errors.erase(d.key);
+   std::string sel_key=usb_selection_key_for(d);
+   usb_selected.erase(sel_key);save_usb_selection_locked();
+   usb_retry_after.erase(sel_key);usb_errors.erase(sel_key);
    if(usb_vm_running())usb_reconcile_locked();
-   if(!usb_detach_key_locked(d.key,err)){code=409;return err_json("USB disconnect failed: "+err);}
+   if(!usb_detach_key_locked(sel_key,err)){code=409;return err_json("USB disconnect failed: "+err);}
    return ok_json(true,",\"selected\":false,\"attached\":false");
  }
  // Install udev rules for the selected devices via pkexec (one GUI

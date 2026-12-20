@@ -1354,6 +1354,63 @@ int main(){
    // Same vendor:product selected twice -> one rule.
    CHECK(rules.find("046d",rules.find("046d")+4)==std::string::npos);
  }
+ // USB precision: placeholder serials, Apple ECID identity across
+ // DFU/Recovery, interface-level hubs, Billboard exclusion,
+ // composite kind, and info-usb claim parsing.
+ {
+   using namespace lsm::runtime;
+   CHECK(usb_device_key(0x2109,0x8817,"0000000000000001","1-13.5")=="2109:8817:p:1-13.5");
+   CHECK(usb_device_key(0x35bc,0x0108,"00e04c000001","1-8.2")=="35bc:0108:p:1-8.2");
+   CHECK(usb_device_key(0x046d,0xc08b,"111111111111","1-8.1.3")=="046d:c08b:p:1-8.1.3");
+   std::string dfu="CPID:8015 CPRV:11 CPFM:03 SCEP:01 BDID:06 ECID:00196192006BA02E IBFL:3C";
+   std::string rec="SDOM:01 CPID:8015 CPRV:11 CPFM:03 SCEP:01 BDID:06 ECID:00196192006ba02e IBFL:3D SRNM:[GHKX811EJCLL]";
+   CHECK(usb_device_key(0x05ac,0x1227,dfu,"1-5")=="05ac:ecid:00196192006BA02E");
+   CHECK(usb_device_key(0x05ac,0x1281,rec,"1-5")=="05ac:ecid:00196192006BA02E");
+   UsbHostDevice apple;apple.vendor=0x05ac;apple.product=0x1281;apple.serial=rec;
+   apple.key=usb_device_key(apple.vendor,apple.product,apple.serial,"1-5");
+   // Legacy selection key recorded in DFU mode matches Recovery.
+   CHECK(usb_key_matches_device("05ac:1227:s:"+dfu,apple));
+   CHECK(!usb_key_matches_device("05ac:1227:s:ECID:00196192006BA02F",apple));
+   std::map<std::string,std::string> esel{{apple.key,"Apple Mobile Device"}};
+   std::string erules=usb_udev_rules(esel);
+   CHECK(erules.find("ATTRS{idProduct}==\"1227\"")!=std::string::npos);
+   CHECK(erules.find("ATTRS{idProduct}==\"1281\"")!=std::string::npos);
+   // info usb: dummy 1.5 Mb/s is present but not claimed for a
+   // 480 Mb/s host device; genuine low-speed stays claimed.
+   std::string info="  Device 0.2, Port 2, Speed 1.5 Mb/s, Product QEMU USB Host, ID: lsmusb_abc\n"
+                    "  Device 0.3, Port 3, Speed 480 Mb/s, Product iPhone, ID: lsmusb_def\n";
+   auto dummy=usb_info_usb_entry(info,"lsmusb_abc",480);
+   CHECK(dummy.present&&!dummy.claimed);
+   CHECK(usb_info_usb_entry(info,"lsmusb_abc",1.5).claimed);
+   CHECK(usb_info_usb_entry(info,"lsmusb_def",480).claimed);
+   CHECK(!usb_info_usb_entry(info,"lsmusb_missing",480).present);
+   // Interface-level hub + Billboard excluded; composite HID kind.
+   auto sysfs=root/"sysfs-usb2";fs::create_directories(sysfs);
+   auto dev=[&](const std::string& name,const std::string& vendor,const std::string& product,
+                const std::string& cls,const std::string& iface_cls){
+     auto d=sysfs/name;fs::create_directories(d);
+     auto put=[&](const std::string& f,const std::string& v){std::ofstream(d/f)<<v<<"\n";};
+     put("idVendor",vendor);put("idProduct",product);put("busnum","1");put("devnum","2");
+     put("bDeviceClass",cls);put("bDeviceSubClass","00");put("bDeviceProtocol","00");
+     if(!iface_cls.empty()){
+       auto i=d/(name+":1.0");fs::create_directories(i);
+       std::ofstream(i/"bInterfaceClass")<<iface_cls<<"\n";
+       std::ofstream(i/"bInterfaceSubClass")<<"00\n";
+       std::ofstream(i/"bInterfaceProtocol")<<"00\n";
+     }
+     return d;
+   };
+   dev("1-2","2109","2817","00","09");   // hub at interface level only
+   dev("1-3","2109","8817","11","");     // USB-C Billboard
+   auto kb=dev("1-4","1a2c","4324","00","ff"); // vendor iface first
+   {auto i=kb/"1-4:1.1";fs::create_directories(i);
+    std::ofstream(i/"bInterfaceClass")<<"03\n";
+    std::ofstream(i/"bInterfaceSubClass")<<"01\n";
+    std::ofstream(i/"bInterfaceProtocol")<<"01\n";}
+   auto all=enumerate_usb_devices(sysfs.string(),"/nonexistent-dev-bus-usb");
+   CHECK(all.size()==1);
+   if(all.size()==1)CHECK(all[0].kind=="hid");
+ }
 
  // Graphical-session env recovery (pkexec from a detached lsmd must
  // reach the desktop polkit agent, not a textual agent on /dev/tty).
