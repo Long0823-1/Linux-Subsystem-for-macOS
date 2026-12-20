@@ -238,6 +238,12 @@ or mismatched entries hold preparation. The installed Python executable is
 extracted from the pinned Python archive and is not listed separately by the
 current packagers. Rebuild older toolchains that lack the file manifest.
 
+When rebuilding a GoldenGate installer, the ARM-Support kit builder checks
+each `overlay-plan.json` file hash against its `overlay-files` input.
+Regenerate the plan and all payload manifests when replacing libhao.
+An inconsistent plan can otherwise pass the kit's file hashes and fail
+only during Recovery assembly.
+
 For a repeatable Zed check, run
 `tests/lsm-zed-goldengate-test.sh /path/to/Zed.app` as the logged-in
 user. It verifies the prepared x86_64 signature, checks the CLI version
