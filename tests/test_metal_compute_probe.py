@@ -12,6 +12,15 @@ spec.loader.exec_module(module)
 
 
 class MetalProbeTests(unittest.TestCase):
+    def test_extended_workload(self):
+        values = module.expected_values(True)
+        self.assertEqual(len(values), 256)
+        self.assertEqual(len(values) % module.EXTENDED_GROUP_SIZE, 0)
+        self.assertEqual(values[0], 1013904223 ^ module.VALUE)
+        self.assertEqual(values[1], (1664525 + 1013904223) ^ module.VALUE)
+        self.assertEqual(len(set(values)), len(values))
+        self.assertEqual(module.expected_values(False), [module.VALUE])
+
     def test_gate_result(self):
         self.assertEqual(module.gate_state([{
             "RgfxGateInstallResult": 6 | (28 << 8), "RgfxGateInstallDone": True
