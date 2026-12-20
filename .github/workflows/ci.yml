@@ -51,6 +51,8 @@ jobs:
         run: sh -n tests/lsm-zed-goldengate-test.sh
       - name: Check GitHub Desktop regression script syntax
         run: sh -n tests/lsm-github-desktop-goldengate-test.sh
+      - name: Check VLC regression script syntax
+        run: sh -n tests/lsm-vlc-goldengate-test.sh
       - name: Check required project notices
         run: |
           for file in LICENSE NOTICE SECURITY.md CONTRIBUTING.md SUPPORT.md \

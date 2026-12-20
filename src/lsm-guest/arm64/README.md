@@ -200,6 +200,19 @@ attempt aborted or exited 5 and produced no file, and Hao reported the
 bundled Sparkle framework dylib not loaded (`legacy dyld: missing DONE
 opcode`). Playback remains unverified.
 
+To repeat the signature, version and synthetic WAV transcode checks without
+requiring an audio output device, run
+
+```sh
+sh tests/lsm-vlc-goldengate-test.sh /path/to/VLC.app
+```
+
+Run as the logged-in user after normal preparation. The isolated 27.2.1
+guest reported 596 unresolved imports for both version and transcode.
+Version exited 0, while transcode exited 1 and produced no valid WAV.
+The check therefore fails on this configuration. The test uses a temporary
+synthetic tone and removes its files on exit.
+
 Audacity 4.0.2 ARM64 automatically embedded its main executable and
 crashpad handler on the isolated guest. Deep strict x86_64 signature
 verification, `--version` and `--plugin-registration-self-test` passed
