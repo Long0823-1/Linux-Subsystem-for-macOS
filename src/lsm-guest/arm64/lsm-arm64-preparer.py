@@ -272,7 +272,38 @@ def anchor_class(info):
 
 # ------------------------------------------------------------ toolchain
 
+_TOOLCHAIN_CACHE = {}
+
+
+def _toolchain_stat_key():
+    key = []
+    for rel in TOOLCHAIN_FILES:
+        try:
+            st = os.stat(os.path.join(TOOLCHAIN, rel))
+            key.append((rel, st.st_size, st.st_mtime_ns))
+        except OSError:
+            key.append((rel, None, None))
+    key.append(("x86-cache", os.path.isdir(X86_CACHE)))
+    return tuple(key)
+
+
 def check_toolchain():
+    # Hashing every pinned toolchain file on every prepare made each
+    # queued duplicate pay it again (serve polls every 30 s, one
+    # process per poll, several apps per poll). The toolchain tree is
+    # root-owned; reuse the verified result while every file's size
+    # and mtime are unchanged, re-hash as soon as any of them moves.
+    key = _toolchain_stat_key()
+    cached = _TOOLCHAIN_CACHE.get("result")
+    if cached is not None and _TOOLCHAIN_CACHE.get("key") == key:
+        return dict(cached)
+    result = _check_toolchain_uncached()
+    _TOOLCHAIN_CACHE["key"] = key
+    _TOOLCHAIN_CACHE["result"] = result
+    return dict(result)
+
+
+def _check_toolchain_uncached():
     missing = [f for f in TOOLCHAIN_FILES
                if not os.path.isfile(os.path.join(TOOLCHAIN, f))]
     commit = None
@@ -733,6 +764,47 @@ def _rebind_embedded_main(member, member_recs):
     return True
 
 
+def _verified_fingerprint(app, members, member_data):
+    """Fingerprint of the exact bundle state that passed full
+    verification: whole-bundle stat walk (any file added, removed,
+    resized or retimed changes it) plus content hashes of every
+    executable member and every CodeResources seal. The content
+    hashes are the security-relevant part: a tampered or fake-stub
+    executable changes the fingerprint even if its size and mtime
+    are preserved, so it can never take the already-current fast
+    path. Non-executable resources are covered by the stat walk and
+    by the OS seal check at launch; the seal itself is re-verified
+    whenever this fingerprint changes."""
+    h = hashlib.sha256()
+    h.update(C.bundle_stat_fingerprint(app).encode())
+    for m in sorted(members, key=lambda m: m.rel):
+        data = member_data.get(m.rel)
+        if data is None:
+            try:
+                data, _st = read_executable(m.executable)
+            except (Hold, OSError):
+                h.update(("%s\0unreadable\0" % m.rel).encode())
+                continue
+        h.update(("%s\0%s\0" % (m.rel, C.sha256_hex(data))).encode())
+    bundles = {app} | {m.bundle for m in members}
+    for bundle in sorted(bundles):
+        cr = os.path.join(bundle, "Contents", "_CodeSignature",
+                          "CodeResources")
+        rel = os.path.relpath(cr, app)
+        if os.path.isfile(cr) and not os.path.islink(cr) \
+                and C.contained_no_symlink(app, cr):
+            with open(cr, "rb") as f:
+                h.update(("%s\0%s\0" % (
+                    rel, C.sha256_hex(f.read()))).encode())
+        else:
+            h.update(("%s\0missing\0" % rel).encode())
+    return h.hexdigest()
+
+
+def _current_fingerprint(app):
+    return _verified_fingerprint(app, C.discover_members(app), {})
+
+
 def prepare(app, requester_uid=None, dry_run=False):
     roots = allowed_roots_for(requester_uid)
     requested = app
@@ -760,12 +832,27 @@ def prepare(app, requester_uid=None, dry_run=False):
         # A nested member updated back to arm64-only (partial updater)
         # still needs embedding even though main is current.
         pending = []
+        member_data = {}
         for m in members:
+            d, _st = read_executable(m.executable)
+            member_data[m.rel] = d
             if m.kind == "system-extension":
                 continue
-            d, _st = read_executable(m.executable)
             if C.is_arm64_only(d) and C.has_lc_main(d):
                 pending.append(m.rel)
+        fingerprint = _verified_fingerprint(app, members, member_data)
+        commit_current = rec.get("hao_runtime_commit") == \
+            tc["hao_runtime_commit"]
+        if not pending and commit_current and tc["ok"] and \
+                rec.get("verified_fingerprint") == fingerprint:
+            # Fast path: these exact member/seal bytes already passed
+            # the full codesign verification below and nothing in the
+            # bundle changed since. Re-verifying every member of
+            # every duplicate request is what made the queue drain
+            # slower than the watcher could refill it (run37).
+            return {"app": app, "status": "embedded",
+                    "detail": "already current",
+                    "generation": rec.get("generation", 1)}
         # Tamper check: a fat file carrying a hao record is only
         # "already current" if its stub/arm cdhashes still match
         # the registry record. A flipped arm-slice byte otherwise
@@ -796,8 +883,6 @@ def prepare(app, requester_uid=None, dry_run=False):
                     not RUNNER.codesign_verify(exe, arm.arch):
                 raise Hold("embedded executable signature does not "
                            "verify (tampered since prepare): " + rel)
-        commit_current = rec.get("hao_runtime_commit") == \
-            tc["hao_runtime_commit"]
         if not commit_current and tc["ok"]:
             pass  # fall through to the hold below
         elif not pending and commit_current and tc["ok"] and \
@@ -821,6 +906,8 @@ def prepare(app, requester_uid=None, dry_run=False):
                 requester_uid=requester_uid)
             rec.update({"status": "embedded", "generation": generation,
                         "members": member_recs, "tcc_migration": tcc,
+                        "verified_fingerprint":
+                            _current_fingerprint(app),
                         "updated": int(time.time())})
             state["bundles"][app] = rec
             if not dry_run:
@@ -832,6 +919,15 @@ def prepare(app, requester_uid=None, dry_run=False):
                     "generation": generation,
                     "members": sorted(member_recs)}
         elif not pending:
+            if commit_current and tc["ok"] and not dry_run:
+                # Full verification (member cdhashes, both slices and
+                # the bundle seal) just passed for this fingerprint;
+                # remember it so the next duplicate request is cheap.
+                # States recorded before this field existed take this
+                # path once and are fast afterwards.
+                rec["verified_fingerprint"] = fingerprint
+                state["bundles"][app] = rec
+                save_state(state)
             return {"app": app, "status": "embedded",
                     "detail": "already current" if commit_current else
                     "already embedded (toolchain unavailable; not "
@@ -1192,12 +1288,18 @@ def prepare(app, requester_uid=None, dry_run=False):
                              main_rec.get("stub_cdhash"),
                              main_rec.get("arm_cdhash"),
                              requester_uid=requester_uid)
+    # Record the verified fingerprint only when the finished bundle
+    # seal verifies; a broken seal must keep taking the full path
+    # (which repairs it) instead of being blessed as current.
+    verified = _current_fingerprint(app) \
+        if RUNNER.codesign_verify_seal(app) else None
     rec.update({
         "status": "embedded", "generation": generation,
         "tcc_migration": tcc,
         "bundle_id": C.bundle_id(app), "profile_sha256": profile_sha,
         "hao_runtime_commit": tc["hao_runtime_commit"],
         "members": member_recs, "coderesources": cr_backups,
+        "verified_fingerprint": verified,
         "warnings": warnings, "updated": int(time.time()),
     })
     rec.pop("hold_reason", None)
@@ -1538,6 +1640,30 @@ def serve_once():
         return _serve_once_locked()
 
 
+def _read_request(req_dir, name):
+    """-> (uid, request dict). Raises Hold/OSError/ValueError."""
+    path = os.path.join(req_dir, name)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        raise Hold("bad request file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fst = os.fstat(fd)
+        if (fst.st_ino, fst.st_dev, fst.st_uid) != \
+                (st.st_ino, st.st_dev, st.st_uid) or \
+                fst.st_size > 65536:
+            raise Hold("request file changed")
+        with os.fdopen(fd, "r") as f:
+            fd = None
+            req = json.load(f)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not isinstance(req, dict):
+        raise Hold("bad request file")
+    return st.st_uid, req
+
+
 def _serve_once_locked():
     _safe_state_dir()
     req_dir = os.path.join(STATE_DIR, "requests")
@@ -1548,58 +1674,73 @@ def _serve_once_locked():
         os.chmod(req_dir, 0o1777)
     except OSError:
         pass
-    results = []
+    # Read the whole queue first and collapse duplicates: identical
+    # (uid, action, app) requests -- including the random-named ones
+    # older watchers already queued -- are served once, and every
+    # duplicate gets a copy of that result instead of another full
+    # prepare. The preparer acts on the bundle's current state, so
+    # serving the first copy is equivalent to serving any of them.
+    # Unreadable/invalid requests are never grouped; each keeps its
+    # own error result.
+    groups = []          # [(key, [(name, uid, req), ...]), ...]
+    by_key = {}
     for name in sorted(os.listdir(req_dir)):
         if not re.match(r"^[A-Za-z0-9._-]{1,80}\.json$", name):
             continue
-        path = os.path.join(req_dir, name)
         try:
-            st = os.lstat(path)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
-                raise Hold("bad request file")
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                fst = os.fstat(fd)
-                if (fst.st_ino, fst.st_dev, fst.st_uid) != \
-                        (st.st_ino, st.st_dev, st.st_uid) or \
-                        fst.st_size > 65536:
-                    raise Hold("request file changed")
-                with os.fdopen(fd, "r") as f:
-                    fd = None
-                    req = json.load(f)
-            finally:
-                if fd is not None:
-                    os.close(fd)
+            uid, req = _read_request(req_dir, name)
             action, app = req.get("action"), req.get("app")
+            if action not in ("prepare", "revert") \
+                    or not isinstance(app, str):
+                raise Hold("unknown action %r" % (action,))
+            key = (uid, action, app)
+        except (Hold, OSError, ValueError) as e:
+            key = ("invalid", name)
+            uid, req = None, {"error": str(e)}
+        if key in by_key:
+            by_key[key].append((name, uid, req))
+        else:
+            entry = [(name, uid, req)]
+            by_key[key] = entry
+            groups.append((key, entry))
+    results = []
+    for key, entries in groups:
+        name, uid, req = entries[0]
+        try:
+            if key[0] == "invalid":
+                raise Hold(req["error"])
+            action, app = req["action"], req["app"]
             if action == "prepare":
-                result = prepare(app, requester_uid=st.st_uid)
-            elif action == "revert":
+                result = prepare(app, requester_uid=uid)
+            else:
                 # Revert downgrades a prepared app; only its owner
                 # (or root/admin) may request it through the queue.
-                if st.st_uid != 0 and isinstance(app, str) and \
-                        os.path.isdir(app) and \
-                        os.lstat(app).st_uid != st.st_uid:
+                if uid != 0 and os.path.isdir(app) and \
+                        os.lstat(app).st_uid != uid:
                     try:
                         admin = 80 in os.getgrouplist(
-                            pwd.getpwuid(st.st_uid).pw_name,
-                            pwd.getpwuid(st.st_uid).pw_gid)
+                            pwd.getpwuid(uid).pw_name,
+                            pwd.getpwuid(uid).pw_gid)
                     except (KeyError, OSError):
                         admin = False
                     if not admin:
                         raise Hold("revert refused: not the app owner")
-                result = revert(app, requester_uid=st.st_uid)
-            else:
-                raise Hold("unknown action %r" % (action,))
+                result = revert(app, requester_uid=uid)
             result["ok"] = True
         except (Hold, OSError, ValueError) as e:
             result = {"ok": False, "error": str(e)}
-        _atomic_write(os.path.join(res_dir, name),
-                      (json.dumps(result, indent=1) + "\n").encode(), 0o644)
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        results.append(result)
+        for i, (dup_name, _uid, _req) in enumerate(entries):
+            dup_result = result if i == 0 else dict(
+                result, duplicate=True, duplicate_of=name)
+            _atomic_write(
+                os.path.join(res_dir, dup_name),
+                (json.dumps(dup_result, indent=1) + "\n").encode(),
+                0o644)
+            try:
+                os.unlink(os.path.join(req_dir, dup_name))
+            except OSError:
+                pass
+            results.append(dup_result)
     return results
 
 

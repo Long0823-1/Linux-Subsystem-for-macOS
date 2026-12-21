@@ -723,6 +723,63 @@ def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# ------------------------------------------- queue dedupe / fingerprints
+#
+# Measured on run37: the watcher re-requested the same five embedded
+# apps on every scan (login, WatchPaths, 30-minute interval), the
+# random request filenames kept every duplicate, and each duplicate
+# prepare re-ran codesign verification over every member (176 for
+# GitHub Desktop) even when the result was "already current". The
+# queue grew faster than the preparer could drain it.
+#
+# Two bounds, neither of which weakens the preparer's checks:
+#   * request filenames are deterministic per (uid, action, app), so
+#     a second request for an app that is already queued cannot
+#     create another queue entry (and results overwrite instead of
+#     accumulating);
+#   * a bundle fingerprint lets the watcher suppress re-requests for
+#     an unchanged bundle, and lets the preparer skip codesign
+#     re-verification only when the exact bytes it verified before
+#     are still in place (see preparer: member/CodeResources content
+#     hashes are part of its fingerprint, so a tampered executable
+#     never takes the fast path).
+
+def request_name(uid, action, app):
+    """Deterministic queue filename for one (uid, action, app)."""
+    digest = sha256_hex(("%s\0%s" % (action, app)).encode())[:16]
+    return "%d-%s-%s.json" % (uid, action, digest)
+
+
+def bundle_stat_fingerprint(app):
+    """Cheap change detector over the whole bundle tree: relative
+    path, type, size and mtime_ns of every entry (symlinks by target,
+    never followed). Stat-only, so it costs a directory walk instead
+    of hashing bundle contents. It is a change detector, not a
+    security proof: the preparer additionally content-hashes every
+    executable member and CodeResources seal before trusting it."""
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(app):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, app)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                h.update(("%s\0missing\0" % rel).encode())
+                continue
+            if os.path.islink(path):
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    target = "?"
+                h.update(("%s\0link\0%s\0" % (rel, target)).encode())
+            else:
+                h.update(("%s\0%d\0%d\0%d\0" % (
+                    rel, st.st_mode, st.st_size, st.st_mtime_ns)).encode())
+    return h.hexdigest()
+
+
 def entitlements_sha256(entitlements):
     if not entitlements:
         return "-"
