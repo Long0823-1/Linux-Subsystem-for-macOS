@@ -27,8 +27,9 @@ fi
 # refresh rate may stand above the host screen's (120 Hz guest on a
 # 60 Hz panel; rootless presented FPS); the desktop window is
 # titled "Linux Subsystem for macOS - <VM>", never steals focus
-# when it appears, and the GoldenGate VM alone gets debounced
-# auto-resolution on window move/resize. See each patch.
+# when it appears, and every VM gets debounced auto-resolution
+# on window move/resize by default (a fixed guest-resolution
+# choice in Manager opts a VM out). See each patch.
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 for patch in "$SCRIPT_DIR"/patches/*.patch; do
   [ -f "$patch" ] || continue

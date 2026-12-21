@@ -784,7 +784,7 @@ function renderVmSettings(r) {
   $("vm-rootless-scale").value = r.rootless_scale || "auto";
   $("vm-guest-performance").value = r.guest_performance || "balanced";
   $("vm-cpu-pinning").value = r.cpu_pinning === false ? "off" : "on";
-  if (r.guest_resolution) $("vm-guest-resolution").value = r.guest_resolution;
+  $("vm-guest-resolution").value = r.guest_resolution_auto === false ? (r.guest_resolution || "1920x1080") : "auto";
   const monitors = (r.monitors || []).map(m =>
     `${m.name} ${m.width}x${m.height} @ ${Number(m.scale || 1).toFixed(2)}x (${Math.round(m.dpi || 96)} DPI)`).join(" · ");
   $("vm-scale-note").textContent =
@@ -854,7 +854,7 @@ $("vm-guest-resolution").onchange = async () => {
     method: "POST", body: `guest_resolution=${res}\n`,
   }).catch(() => ({ ok: false }));
   if (!r.ok) { toast(r.error || "Couldn't save the guest resolution.", "bad"); await refreshVmSettings(name); return; }
-  toast(`Guest display resolution: ${res}. Applies at next VM start.`);
+  toast(res === "auto" ? "Guest display resolution: auto (follows the window). Applies at next VM start." : `Guest display resolution: ${res} (fixed). Applies at next VM start.`);
   await refreshVmSettings(name);
 };
 

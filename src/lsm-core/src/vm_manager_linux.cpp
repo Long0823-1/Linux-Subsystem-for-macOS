@@ -54,7 +54,18 @@ std::vector<std::string> VmManager::build_qemu_argv(const VmConfig& cfg) const {
    if(std::filesystem::exists(cfg.reims_rom_path))d+=",romfile="+cfg.reims_rom_path;
    add(d);
  } else {add("-device");add("VGA,vgamem_mb=64");}
- if(cfg.headless||cfg.display_backend=="none"){add("-display");add("none");}
+ // Window-following resolution is a reims-vgpu feature of its own
+ // window, which the device opens only under -display none
+ // (REIMS_VGPU_WINDOW != 0). A QEMU GTK/SDL window instead shows
+ // the console readback at the fixed resolution= mode, so resizing
+ // it only scales the image and the guest never follows. In auto
+ // mode a local QEMU window backend therefore gives way to the
+ // reims window; VNC (a remote fixed console) and an explicit
+ // fixed-resolution choice keep the backend as configured.
+ bool reims_window=cfg.enable_reims_vgpu&&cfg.display_auto_resolution&&
+   !cfg.headless&&(cfg.display_backend=="gtk"||cfg.display_backend=="sdl"||
+                   cfg.display_backend=="none"||cfg.display_backend.empty());
+ if(cfg.headless||cfg.display_backend=="none"||reims_window){add("-display");add("none");}
  else if(cfg.display_backend=="vnc"){add("-display");add("vnc=127.0.0.1:15");}
  else {add("-display");add(cfg.display_backend);}
  if(cfg.usb_controller=="ehci"){
@@ -113,6 +124,11 @@ bool VmManager::start(const VmConfig& cfg,std::string& err){
    if(devnull>=0)::dup2(devnull,STDIN_FILENO);
    if(log>=0){::dup2(log,STDOUT_FILENO);::dup2(log,STDERR_FILENO);}
    ::setenv("REIMS_VGPU_WINDOW",cfg.headless?"0":"1",1);::setenv("REIMS_VGPU_LOG","info",1);
+   // Debounced DISPLAY_CHANGED + move re-layout in the reims
+   // library (lsm-window-focus-resolution.patch). Set explicitly
+   // either way so a stray host value cannot leak in.
+   ::setenv("LSM_AUTO_RESOLUTION",cfg.display_auto_resolution?"1":"0",1);
+   ::setenv("LSM_VM_NAME",cfg.name.c_str(),1);
    std::vector<char*> cargv;for(auto&s:argv)cargv.push_back(s.data());cargv.push_back(nullptr);
    ::execvp(cargv[0],cargv.data());
    std::perror("execvp qemu");::_exit(127);

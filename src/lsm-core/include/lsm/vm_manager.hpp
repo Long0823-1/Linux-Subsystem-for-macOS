@@ -53,6 +53,11 @@ struct VmConfig {
     uint32_t ram_mb = 5120;
     uint32_t display_width = 1920;
     uint32_t display_height = 1080;
+    // Guest resolution follows the reims-vgpu window (its own SDL
+    // window under -display none; resolution= is only the size it
+    // opens at / the headless mode). Default on; an explicit fixed
+    // guest-resolution choice turns it off (LSM_AUTO_RESOLUTION=0).
+    bool display_auto_resolution = true;
     bool headless = true;
     bool enable_reims_vgpu = true;
     // Legacy guests (vm.toml os profile, docs/LEGACY_MACOS.md):

@@ -340,12 +340,40 @@ struct Daemon{
        }
      }
    }
+   // Guest resolution: vm.toml [display] resolution is the size
+   // the reims window opens at (and the headless mode); the guest
+   // then follows the window unless the person picked a fixed
+   // size in Manager, which records LSM_AUTO_RESOLUTION=0 in
+   // [extra_env] (reims-ctl passes it to QEMU; the direct VmManager
+   // path below reads the same flag). Auto is the default.
+   {
+     std::string toml=read_file(fs::path(root)/"runtime"/"reims-ctl"/"vms"/cfg.name/"vm.toml");
+     std::istringstream is(toml);std::string line;
+     while(std::getline(is,line)){
+       auto eq=line.find('=');if(eq==std::string::npos)continue;
+       std::string k=line.substr(0,eq);
+       while(!k.empty()&&(k.back()==' '||k.back()=='\t'))k.pop_back();
+       std::string v=line.substr(eq+1);
+       size_t b=v.find_first_not_of(" \t\"");size_t e=v.find_last_not_of(" \t\"\r");
+       if(b==std::string::npos)continue;
+       v=v.substr(b,e-b+1);
+       if(k=="resolution"){
+         unsigned w=0,h=0;char x=0;
+         if(std::sscanf(v.c_str(),"%u%c%u",&w,&x,&h)==3&&x=='x'&&w>=320&&h>=200&&w<=16384&&h<=16384){
+           cfg.display_width=w;cfg.display_height=h;
+         }
+       }else if(k=="LSM_AUTO_RESOLUTION"){
+         cfg.display_auto_resolution=!(v=="0"||v=="false"||v=="no"||v=="off");
+       }
+     }
+   }
    auto env=[&](const char* k,std::string& dst){const char*v=std::getenv(k);if(v&&*v)dst=v;};
    env("LSM_QEMU_BINARY",cfg.qemu_binary);env("LSM_SYSTEM_DISK",cfg.system_disk);env("LSM_OPENCORE_DISK",cfg.opencore_disk);
    env("LSM_OVMF_CODE",cfg.ovmf_code_path);env("LSM_OVMF_VARS",cfg.ovmf_vars_path);env("LSM_QMP_SOCKET",cfg.qmp_socket);
    env("LSM_DISPLAY",cfg.display_backend);env("LSM_AUDIO",cfg.audio_backend);
    if(const char*v=(std::getenv("LSM_GPU")?std::getenv("LSM_GPU"):(std::getenv("LSM_REIMS_VGPU")?std::getenv("LSM_REIMS_VGPU"):std::getenv("WSM_REIMS_VGPU"))))cfg.enable_reims_vgpu=std::string(v)!="0";
    if(const char*v=(std::getenv("LSM_HEADLESS")?std::getenv("LSM_HEADLESS"):std::getenv("WSM_HEADLESS")))cfg.headless=std::string(v)!="0";
+   if(const char*v=std::getenv("LSM_AUTO_RESOLUTION"))cfg.display_auto_resolution=std::string(v)!="0";
    // Standard QEMU from PATH when the bundled custom QEMU is absent.
    if(!fs::exists(cfg.qemu_binary)&&has_cmd("qemu-system-x86_64"))cfg.qemu_binary="qemu-system-x86_64";
  }
@@ -1670,6 +1698,7 @@ struct Daemon{
     <<",\"guest_performance\":\""<<vm_guest_performance(name)<<"\""
     <<",\"cpu_pinning\":"<<(settings.cpu_pinning?"true":"false")
     <<",\"guest_resolution\":\""<<esc(toml_value(toml,"resolution"))<<"\""
+    <<",\"guest_resolution_auto\":"<<(toml_value(toml,"LSM_AUTO_RESOLUTION")=="0"?"false":"true")
     <<",\"guest_refresh_rate\":\""<<esc(toml_value(toml,"refresh_rate"))<<"\""
     <<",\"host_scale\":"<<compositor.host_scale()
     <<",\"effective_scale\":"<<compositor.effective_scale()
@@ -2930,15 +2959,30 @@ struct Daemon{
       apply_cpu_pinning(true);
     }
     if(kv.count("guest_resolution")){
-      // Guest framebuffer size in vm.toml [display]. 3840x2160 lets
+      // Guest resolution mode + framebuffer size in vm.toml
+      // [display]. "auto" (default) follows the window; a fixed
+      // size is the opening/headless framebuffer. 3840x2160 lets
       // macOS pick a HiDPI "looks like 1920x1080" mode, which is what
       // makes rootless capture truly sharp on a scaled host display;
       // at 1920x1080 the guest is 1x and WindowServer upscales.
       std::string res=kv["guest_resolution"];
       static const char* allowed[]={"1280x720","1600x900","1920x1080",
         "2560x1440","3200x1800","3840x2160"};
-      bool ok=false;for(auto a:allowed)if(res==a)ok=true;
-      if(!ok){code=400;return err_json("guest resolution must be one of 1280x720, 1600x900, 1920x1080, 2560x1440, 3200x1800, 3840x2160");}
+      bool ok=res=="auto";for(auto a:allowed)if(res==a)ok=true;
+      if(!ok){code=400;return err_json("guest resolution must be auto or one of 1280x720, 1600x900, 1920x1080, 2560x1440, 3200x1800, 3840x2160");}
+      // "auto": the guest follows the reims window's size (debounced
+      // DISPLAY_CHANGED + move re-layout, LSM_AUTO_RESOLUTION=1 in
+      // [extra_env], which reims-ctl passes to QEMU and build_cfg
+      // reads for the direct path). The stored resolution stays as
+      // the size the window opens at. A fixed size records
+      // LSM_AUTO_RESOLUTION=0 and writes the resolution below.
+      {
+        std::string out;int rc=provisioner.reims(
+          "set "+name+" --env LSM_AUTO_RESOLUTION="+(res=="auto"?"1":"0"),&out);
+        if(rc!=0){code=409;return err_json("Could not save guest resolution mode: "+failure_detail(out,rc,"LSM runtime set"));}
+        if(res=="auto"){/* initial size unchanged; nothing else to write */}
+      }
+      if(res!="auto"){
       fs::path toml_path=dir/"vm.toml";
       std::string toml=read_file(toml_path);
       if(toml.empty()){code=409;return err_json("vm.toml not found for "+name);}
@@ -2961,6 +3005,7 @@ struct Daemon{
       {std::ofstream f(tmp,std::ios::trunc);f<<out;if(!f){code=500;return err_json("could not write vm.toml");}}
       std::error_code ec;fs::rename(tmp,toml_path,ec);
       if(ec){code=500;return err_json("could not replace vm.toml");}
+      }
     }
     if(kv.count("guest_refresh_rate")){
       // Guest display refresh rate in vm.toml [display] refresh_rate.
