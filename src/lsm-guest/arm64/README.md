@@ -236,12 +236,13 @@ sh scripts/lsm-electron-launch.sh "/path/to/GitHub Desktop.app"
 ```
 
 `LSM_ELECTRON_DISABLE_GPU=1` restores the old diagnostic fallback for
-an app whose GPU process crashes. The flags still cannot be applied
-automatically on a Finder/`open` launch: LaunchServices starts the
-embedded bundle directly and Electron/Chromium take these switches
-only from argv (packaged apps reject `NODE_OPTIONS`), so auto-applying
-them would need argv injection in the hao stub, which is hao-runtime
-territory and out of scope here.
+an app whose GPU process crashes. Finder/`open` launches get the same
+switches from libhao stub argv injection (hao-runtime patch in
+ARM-Support, built into libhao 2026-12-21): the preparer records them
+in the root-owned `/Library/Application Support/LSM/hao-app-launch-args`
+and `hao_self_main` inserts them for the exact executable path.
+Verified on fresh-install run 38: `open` launched GitHub Desktop to
+its Welcome window with no explicit flags.
 
 VS Code's renderer crash (ARM `brk`, EXC_BREAKPOINT code 5, same with
 GPU on/off) was isolated the same day: VS Code enables the Chromium
@@ -252,27 +253,29 @@ editor render (screenshot-verified); without `--no-sandbox` both
 renderer attempts crash and the window stays blank. The launcher
 therefore adds `--no-sandbox` automatically only for
 `com.microsoft.VSCode` (`LSM_ELECTRON_NO_SANDBOX=1` opts another app
-in); it drops Chromium's renderer sandbox. The preparer also records
-the same switches in the root-owned
-`/Library/Application Support/LSM/hao-app-launch-args` for embedded
-Electron bundles, for libhao stub argv injection on Finder/`open`
-launches (hao-runtime patch in ARM-Support; needs a libhao rebuild).
+in); it drops Chromium's renderer sandbox. On fresh-install run 38
+the VS Code renderer still crashed (code 5, same `brk`) via `open`
+with injected switches and via explicit
+`--js-flags=--jitless --no-sandbox` (also with `--disable-gpu`), so
+the run 37 retry-render result did not reproduce there; VS Code GUI
+rendering remains unverified on a fresh install.
 
-VLC's GUI interface plugin (`libmacosx_plugin.dylib`) fails to load
-with "guest library's required dependency closure refused": its
+VLC's GUI interface plugin (`libmacosx_plugin.dylib`) used to fail to
+load with "guest library's required dependency closure refused": its
 Sparkle dependency's legacy bind-opcode stream ends after the last
-DO_BIND without a DONE opcode, which hao's loader refuses (real dyld
+DO_BIND without a DONE opcode, which hao's loader refused (real dyld
 accepts end-of-stream; several other VLC plugins share the pattern).
-Weakening the Sparkle load command in a copy of the bundle (ad-hoc
-re-sign) made the macosx interface load and render the playlist
-window, proving the closure refusal is the only GUI blocker; the
-proper fix is the hao loader accepting bind-stream end-of-stream
-(ARM-Support patch, needs libhao rebuild). The remaining
-`__objc_empty_vtable` unresolved imports are an absolute-0 symbol
-(`.set __objc_empty_vtable, 0` in libobjc) that hao's resolver treats
-as missing; also fixed in the same patch. Decode/transcode unaffected.
+The hao loader now accepts bind-stream end-of-stream and binds the
+absolute-0 `__objc_empty_vtable` to 0 (ARM-Support patch, libhao
+rebuilt 2026-12-21). Verified on fresh-install run 38: `--version`
+reports no unresolved imports, the playlist window renders via
+`open`, the Sparkle update dialog appears, playback position
+advances and the AUHAL output opens on the virtual sound device.
+Video frames are black with the default VideoToolbox decoder but
+render correctly with `--codec=avcodec` (software decode), so the
+remaining defect is the VT/CVPixelBuffer presentation path.
 Zed renders through Metal but then spins at several hundred percent
-CPU after a Hao refusal for generated code.
+CPU after a Hao refusal for generated code (still measured run 38).
 
 ## ARM64 Homebrew (measured 2026-12-21)
 
@@ -285,8 +288,10 @@ the environment but passes `HOMEBREW_*`), `utils/os.sh` honours it for
 bottle arch while keeping the physical processor native (an arm64
 portable ruby aborts in hao variadic interposers:
 `native rb_struct_define/rb_funcall not found`, provider is the
-translated guest ruby), and `hardware/cpu.rb` reports `:arm` instead
-of trusting `sysctl hw.cputype`. Verified on run 37: `brew config`,
+translated guest ruby; the guest-variadic-provider redirect in the
+2026-12-21 libhao also covers that abort), and `hardware/cpu.rb`
+reports `:arm` instead of trusting `sysctl hw.cputype`. Verified on
+run 37 and fresh-install run 38: `brew config`,
 `brew doctor` (only CLT/PATH warnings), arm64 bottles for git, jq and
 ripgrep poured and executed (`jq-1.8.2`, `git version 2.56.1`,
 `ripgrep 16.0.0`, all `Mach-O 64-bit executable arm64`). Source builds
