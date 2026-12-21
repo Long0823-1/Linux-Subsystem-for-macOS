@@ -12,6 +12,16 @@
 # LSM_ELECTRON_DISABLE_GPU=1 only as a fallback for an app whose GPU
 # process crashes.
 #
+# VS Code (com.microsoft.VSCode) additionally needs --no-sandbox: its
+# renderer enables the Chromium seatbelt sandbox, and the sandboxed
+# renderer dies with an ARM brk (EXC_BREAKPOINT, code 5) under HaoExec
+# while the same launch with --no-sandbox renders the Welcome window
+# (measured run 37, 2026-12-21; GitHub Desktop already passes
+# --no-sandbox to its renderer itself, which is why it rendered).
+# --no-sandbox drops Chromium's renderer sandbox, so it is applied
+# automatically only to VS Code; set LSM_ELECTRON_NO_SANDBOX=1 to opt
+# another Electron app in explicitly.
+#
 # Usage: lsm-electron-launch.sh /path/to/App.app [extra Electron args...]
 # Extra arguments are passed after the jitless flag, so a caller can
 # still add e.g. --enable-gpu-rasterization for an experiment.
@@ -37,7 +47,15 @@ fi
 if [ -x /usr/bin/codesign ]; then
   /usr/bin/codesign --verify --deep --strict --arch x86_64 "$app"
 fi
-if [ "${LSM_ELECTRON_DISABLE_GPU:-0}" = "1" ]; then
-  exec "$app/Contents/MacOS/$exe" --js-flags=--jitless --disable-gpu "$@"
+bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)
+sandbox_args=""
+if [ "$bundle_id" = "com.microsoft.VSCode" ] || \
+   [ "${LSM_ELECTRON_NO_SANDBOX:-0}" = "1" ]; then
+  sandbox_args="--no-sandbox"
 fi
-exec "$app/Contents/MacOS/$exe" --js-flags=--jitless "$@"
+if [ "${LSM_ELECTRON_DISABLE_GPU:-0}" = "1" ]; then
+  # shellcheck disable=SC2086
+  exec "$app/Contents/MacOS/$exe" --js-flags=--jitless $sandbox_args --disable-gpu "$@"
+fi
+# shellcheck disable=SC2086
+exec "$app/Contents/MacOS/$exe" --js-flags=--jitless $sandbox_args "$@"
