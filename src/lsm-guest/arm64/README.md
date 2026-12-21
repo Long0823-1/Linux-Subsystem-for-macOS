@@ -59,6 +59,19 @@ in-place + identity registry**.
   Xcode/Library-Developer paths, so third-party rows are not
   written there; widening that reader is the bridge half of
   Phase 1.)
+- Queue bounds (run37: duplicates grew the queue 42 -> 47 and each
+  duplicate re-verified every member): request filenames are
+  deterministic per (uid, action, app), so an already-queued app
+  cannot be queued twice; the preparer collapses identical queued
+  requests (including random-named ones from older watchers) into
+  one prepare; the watcher suppresses re-requests for an unchanged
+  bundle (embedded/universal at most daily, arm64-only holds retried
+  every 5 minutes, any bundle or toolchain change re-requests at
+  once); and an already-current bundle whose member/CodeResources
+  content hashes and whole-bundle stat fingerprint match the state
+  recorded after full verification skips codesign re-verification.
+  A tampered or fake-stub member changes the content hash, so it
+  still takes the full path and is refused.
 - Existing TCC grants are migrated to the fat DR's csreq following
   the `lsm-tcc-grant.sh` pattern (csreq generation + TCC.db update
   of already-granted rows only; no new grants). DR extraction from

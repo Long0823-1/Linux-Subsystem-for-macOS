@@ -629,6 +629,14 @@ class PreparerTest(unittest.TestCase):
         # the main stub instead of reporting "already current".
         app, _members = make_app()
         self.assertEqual(P.prepare(app)["generation"], 1)
+        # The seal changed on disk (partial-then-full embed resealed
+        # it): the verified fingerprint no longer matches, so the
+        # full verification path runs and finds the broken seal.
+        seal = os.path.join(app, "Contents/_CodeSignature/CodeResources")
+        with open(seal, "rb") as f:
+            cr = plistlib.load(f)
+        cr["resealed"] = True
+        write(seal, plistlib.dumps(cr), 0o644)
         self.fake.seal_ok = False
         orig_rebind = P._rebind_embedded_main
         def fake_rebind(member, member_recs):
@@ -645,6 +653,11 @@ class PreparerTest(unittest.TestCase):
     def test_dry_run_does_not_repair_broken_seal(self):
         app, _members = make_app()
         P.prepare(app)
+        seal = os.path.join(app, "Contents/_CodeSignature/CodeResources")
+        with open(seal, "rb") as f:
+            cr = plistlib.load(f)
+        cr["resealed"] = True
+        write(seal, plistlib.dumps(cr), 0o644)
         self.fake.seal_ok = False
         main = C.bundle_executable(app)
         with open(main, "rb") as f:
@@ -706,6 +719,169 @@ class PreparerTest(unittest.TestCase):
                 P.prepare(app)
         finally:
             os.environ.pop("LSM_ARM64_RENAME_FALLBACK", None)
+
+
+    # ------------------------------------------------ queue dedupe
+    def _queue(self, name, action, app):
+        req_dir = os.path.join(STATE, "requests")
+        os.makedirs(req_dir, exist_ok=True)
+        with open(os.path.join(req_dir, name), "w") as f:
+            json.dump({"action": action, "app": app,
+                       "requested_at": 1}, f)
+
+    def test_serve_collapses_duplicate_requests(self):
+        app, _ = make_app()
+        # Random-named duplicates as queued by older watchers.
+        for name in ("501-aaa.json", "501-bbb.json", "501-ccc.json"):
+            self._queue(name, "prepare", app)
+        results = P.serve_once()
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(r["ok"] for r in results))
+        self.assertEqual([bool(r.get("duplicate")) for r in results],
+                         [False, True, True])
+        self.assertEqual(results[1]["duplicate_of"], "501-aaa.json")
+        # Embedded once, not three times.
+        self.assertEqual(len(self.fake.embed_order), 5)
+        self.assertEqual(os.listdir(os.path.join(STATE, "requests")), [])
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(STATE, "results"))),
+            ["501-aaa.json", "501-bbb.json", "501-ccc.json"])
+        with open(os.path.join(STATE, "results", "501-bbb.json")) as f:
+            self.assertTrue(json.load(f)["duplicate"])
+
+    def test_serve_does_not_collapse_different_actions(self):
+        app, members = make_app()
+        self._queue("501-a.json", "prepare", app)
+        self._queue("501-b.json", "prepare", app)
+        self._queue("501-c.json", "revert", app)
+        results = P.serve_once()
+        self.assertEqual([r.get("status") for r in results],
+                         ["embedded", "embedded", "reverted"])
+        self.assertTrue(results[1]["duplicate"])
+        with open(os.path.join(app, "Contents/MacOS/Test"), "rb") as f:
+            self.assertEqual(f.read(), members["Contents/MacOS/Test"])
+
+    def test_serve_duplicate_of_held_request_shares_error(self):
+        app, _ = make_app()
+        self.fake.anchor = "adhoc"
+        self._queue("501-a.json", "prepare", app)
+        self._queue("501-b.json", "prepare", app)
+        results = P.serve_once()
+        self.assertEqual([r["ok"] for r in results], [False, False])
+        self.assertTrue(results[1]["duplicate"])
+        self.assertEqual(results[0]["error"], results[1]["error"])
+
+    def test_watcher_request_is_deterministic_and_deduped(self):
+        app, _ = make_app()
+        first = W.request("prepare", app)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, C.request_name(os.getuid(), "prepare", app))
+        self.assertIsNone(W.request("prepare", app))  # already queued
+        req_dir = os.path.join(STATE, "requests")
+        self.assertEqual(os.listdir(req_dir), [first])
+        other, _ = make_app("Other.app")
+        self.assertIsNotNone(W.request("prepare", other))
+        self.assertEqual(len(os.listdir(req_dir)), 2)
+
+    def test_watcher_suppresses_unchanged_embedded_app(self):
+        app, _ = make_app()
+        P.prepare(app)
+        watcher_state = {}
+        W.process_app(app, watcher_state=watcher_state)
+        req_dir = os.path.join(STATE, "requests")
+        self.assertEqual(len(os.listdir(req_dir)), 1)
+        # Preparer drains the queue; unchanged bundle: no re-request.
+        os.unlink(os.path.join(req_dir, os.listdir(req_dir)[0]))
+        W.process_app(app, watcher_state=watcher_state)
+        self.assertEqual(os.listdir(req_dir), [])
+        # Bundle changed: re-request immediately.
+        helper = os.path.join(app, "Contents/Helpers/helper")
+        with open(helper, "ab") as f:
+            f.write(b"\x00")
+        W.process_app(app, watcher_state=watcher_state)
+        self.assertEqual(len(os.listdir(req_dir)), 1)
+        # Toolchain commit moved: re-request even if bundle unchanged.
+        os.unlink(os.path.join(req_dir, os.listdir(req_dir)[0]))
+        watcher_state[app]["toolchain_commit"] = "b" * 40
+        W.process_app(app, watcher_state=watcher_state)
+        self.assertEqual(len(os.listdir(req_dir)), 1)
+
+    def test_watcher_arm64_only_retry_window(self):
+        app, _ = make_app()
+        watcher_state = {}
+        with mock.patch.object(W, "bundle_ready", return_value=True), \
+                mock.patch.object(W, "log"):
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            req_dir = os.path.join(STATE, "requests")
+            self.assertEqual(len(os.listdir(req_dir)), 1)
+            os.unlink(os.path.join(req_dir, os.listdir(req_dir)[0]))
+            # Inside the retry window an unchanged held app is not
+            # re-queued on every scan...
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            self.assertEqual(os.listdir(req_dir), [])
+            # ...but it is retried once the window passes.
+            watcher_state[app]["requested_at"] -= \
+                W.ARM64_RETRY_SECONDS + 1
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            self.assertEqual(len(os.listdir(req_dir)), 1)
+
+    def test_already_current_fast_path_skips_codesign(self):
+        app, _ = make_app()
+        P.prepare(app)
+        calls = []
+        for name in ("codesign_info", "codesign_verify",
+                     "codesign_verify_seal"):
+            orig = getattr(self.fake, name)
+            def counting(*args, _orig=orig, _name=name, **kwargs):
+                calls.append(_name)
+                return _orig(*args, **kwargs)
+            setattr(self.fake, name, counting)
+        result = P.prepare(app)
+        self.assertEqual(result["detail"], "already current")
+        self.assertEqual(calls, [])
+
+    def test_legacy_state_records_fingerprint_then_fast(self):
+        # State written before verified_fingerprint existed: first
+        # prepare fully verifies and records it, second is fast.
+        app, _ = make_app()
+        P.prepare(app)
+        state = P.load_state()
+        del state["bundles"][app]["verified_fingerprint"]
+        P.save_state(state)
+        calls = []
+        orig = self.fake.codesign_verify
+        self.fake.codesign_verify = \
+            lambda *a, **k: calls.append(a) or orig(*a, **k)
+        self.assertEqual(P.prepare(app)["detail"], "already current")
+        self.assertTrue(calls)  # full verification ran
+        self.assertIn("verified_fingerprint",
+                      P.load_state()["bundles"][app])
+        calls.clear()
+        self.assertEqual(P.prepare(app)["detail"], "already current")
+        self.assertEqual(calls, [])
+
+    def test_tampered_embedded_member_still_refused(self):
+        app, _ = make_app()
+        P.prepare(app)
+        helper = os.path.join(app, "Contents/Helpers/helper")
+        st = os.stat(helper)
+        with open(helper, "r+b") as f:
+            data = bytearray(f.read())
+            data[-1] ^= 0xFF  # flip a code byte, same size
+            f.seek(0)
+            f.write(data)
+        # Preserve mtime: only the content hash can catch this.
+        os.utime(helper, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaisesRegex(P.Hold, "cdhash mismatch|tampered"):
+            P.prepare(app)
+
+    def test_fake_stub_member_still_refused(self):
+        app, _ = make_app()
+        P.prepare(app)
+        helper = os.path.join(app, "Contents/Helpers/helper")
+        write(helper, make_fat(arm_exe("evil")))
+        with self.assertRaisesRegex(P.Hold, "cdhash mismatch|tampered"):
+            P.prepare(app)
 
 
 class PureLogicTest(unittest.TestCase):
