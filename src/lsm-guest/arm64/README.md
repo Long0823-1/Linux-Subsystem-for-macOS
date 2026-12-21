@@ -243,15 +243,54 @@ only from argv (packaged apps reject `NODE_OPTIONS`), so auto-applying
 them would need argv injection in the hao stub, which is hao-runtime
 territory and out of scope here.
 
-Known non-graphics limits measured the same day: VS Code's renderer
-crashes with the same ARM `brk` (EXC_BREAKPOINT, code 5) with the GPU
-enabled and disabled, so it is the V8 generated-code limitation, not
-the GPU path. VLC's GUI interface plugin (`libmacosx_plugin.dylib`)
-fails to load with "guest library's required dependency closure
-refused" (its Sparkle dependency is the known missing-DONE-opcode
-library), so VLC falls back to the Lua CLI interface and exits; decode
-and transcode are unaffected. Zed renders through Metal but then spins
-at several hundred percent CPU after a Hao refusal for generated code.
+VS Code's renderer crash (ARM `brk`, EXC_BREAKPOINT code 5, same with
+GPU on/off) was isolated the same day: VS Code enables the Chromium
+seatbelt sandbox for its renderer, GitHub Desktop passes `--no-sandbox`
+itself. With `--js-flags=--jitless --no-sandbox` the first renderer
+still crashes once, VS Code retries, and the Welcome window and a text
+editor render (screenshot-verified); without `--no-sandbox` both
+renderer attempts crash and the window stays blank. The launcher
+therefore adds `--no-sandbox` automatically only for
+`com.microsoft.VSCode` (`LSM_ELECTRON_NO_SANDBOX=1` opts another app
+in); it drops Chromium's renderer sandbox. The preparer also records
+the same switches in the root-owned
+`/Library/Application Support/LSM/hao-app-launch-args` for embedded
+Electron bundles, for libhao stub argv injection on Finder/`open`
+launches (hao-runtime patch in ARM-Support; needs a libhao rebuild).
+
+VLC's GUI interface plugin (`libmacosx_plugin.dylib`) fails to load
+with "guest library's required dependency closure refused": its
+Sparkle dependency's legacy bind-opcode stream ends after the last
+DO_BIND without a DONE opcode, which hao's loader refuses (real dyld
+accepts end-of-stream; several other VLC plugins share the pattern).
+Weakening the Sparkle load command in a copy of the bundle (ad-hoc
+re-sign) made the macosx interface load and render the playlist
+window, proving the closure refusal is the only GUI blocker; the
+proper fix is the hao loader accepting bind-stream end-of-stream
+(ARM-Support patch, needs libhao rebuild). The remaining
+`__objc_empty_vtable` unresolved imports are an absolute-0 symbol
+(`.set __objc_empty_vtable, 0` in libobjc) that hao's resolver treats
+as missing; also fixed in the same patch. Decode/transcode unaffected.
+Zed renders through Metal but then spins at several hundred percent
+CPU after a Hao refusal for generated code.
+
+## ARM64 Homebrew (measured 2026-12-21)
+
+Stock Homebrew sees an x86_64 kernel and installs the Intel prefix.
+`scripts/lsm-homebrew-arm64.sh` installs/repairs `/opt/homebrew` so
+bottles are `arm64_golden_gate` while brew's own shell/ruby stay
+native x86_64: `etc/homebrew/brew.env` sets
+`HOMEBREW_FORCE_PROCESSOR=arm64-...` (bin/brew filters MACHTYPE out of
+the environment but passes `HOMEBREW_*`), `utils/os.sh` honours it for
+bottle arch while keeping the physical processor native (an arm64
+portable ruby aborts in hao variadic interposers:
+`native rb_struct_define/rb_funcall not found`, provider is the
+translated guest ruby), and `hardware/cpu.rb` reports `:arm` instead
+of trusting `sysctl hw.cputype`. Verified on run 37: `brew config`,
+`brew doctor` (only CLT/PATH warnings), arm64 bottles for git, jq and
+ripgrep poured and executed (`jq-1.8.2`, `git version 2.56.1`,
+`ripgrep 16.0.0`, all `Mach-O 64-bit executable arm64`). Source builds
+still need Command Line Tools, which are not installed.
 
 ## Runtime diagnostics
 

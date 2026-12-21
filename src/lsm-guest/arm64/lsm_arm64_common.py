@@ -880,3 +880,46 @@ def bind_special_slots(thin, data_by_slot):
     if not found:
         raise ValueError("no CodeDirectory in signature")
     return bytes(out)
+
+
+# Electron launch arguments for the hao stub argv injection
+# (hao-app-launch-args, read by libhao's hao_self_main). HaoExec cannot
+# run V8-generated arm64 code, so Electron apps need --js-flags=--jitless
+# on every launch, including Finder/open launches where no launcher
+# script runs. VS Code's sandboxed renderer additionally dies with an
+# ARM brk under HaoExec; --no-sandbox is the measured fix and is
+# therefore recorded only for com.microsoft.VSCode (it drops Chromium's
+# renderer sandbox, so other apps do not get it implicitly).
+ELECTRON_LAUNCH_ARGS = ("--js-flags=--jitless",)
+VSCODE_LAUNCH_ARGS = ELECTRON_LAUNCH_ARGS + ("--no-sandbox",)
+_LAUNCH_ARG_RE = re.compile(r"^--[a-z0-9][a-z0-9-]*(=--?[a-z0-9][a-z0-9-]*)?$")
+
+
+def electron_launch_args(bundle_id, is_electron):
+    """Launch args to inject for an embedded bundle, or ()."""
+    if not is_electron:
+        return ()
+    if bundle_id == "com.microsoft.VSCode":
+        return VSCODE_LAUNCH_ARGS
+    return ELECTRON_LAUNCH_ARGS
+
+
+def format_launch_args(rows):
+    """Serialize hao-app-launch-args rows: path TAB arg [TAB arg...].
+
+    Rows are (executable_path, args) pairs. Paths and args are
+    validated so a crafted bundle cannot smuggle extra rows or
+    arbitrary switches into the root-owned file libhao reads.
+    """
+    lines = []
+    for path, args in rows:
+        if (not isinstance(path, str) or not path.startswith("/")
+                or any(c in path for c in "\t\n\r\0")):
+            raise RegistryError("invalid launch-args path: %r" % (path,))
+        if not args:
+            continue
+        for arg in args:
+            if not _LAUNCH_ARG_RE.match(arg):
+                raise RegistryError("invalid launch arg: %r" % (arg,))
+        lines.append("\t".join([path, *args]))
+    return "".join(line + "\n" for line in lines)

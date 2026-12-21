@@ -77,6 +77,7 @@ STATE_DIR = os.environ.get(
 TOOLCHAIN = os.environ.get(
     "LSM_ARM64_TOOLCHAIN", "/usr/local/lib/lsm/hao-embed")
 REGISTRY_NAME = "hao-app-identities"
+LAUNCH_ARGS_NAME = "hao-app-launch-args"
 STATE_NAME = "arm64-state.json"
 X86_CACHE = os.environ.get(
     "LSM_ARM64_X86_CACHE",
@@ -465,6 +466,45 @@ def publish_registry(state):
     C.validate_registry(rows)
     _atomic_write(os.path.join(STATE_DIR, REGISTRY_NAME),
                   C.format_registry(rows).encode(), 0o644)
+    publish_launch_args(state)
+    return rows
+
+
+def publish_launch_args(state):
+    """Write hao-app-launch-args for embedded Electron bundles.
+
+    libhao's stub entry (hao_self_main) reads this root-owned file and
+    injects the recorded switches into argv, so Finder/open launches
+    get the same flags scripts/lsm-electron-launch.sh passes. Only
+    the bundle's main executable row is recorded; helpers inherit the
+    switches from the main process like a normal Electron launch.
+    """
+    rows = []
+    for app, rec in state["bundles"].items():
+        if rec.get("status") not in ("embedded", "partial-embedded"):
+            continue
+        is_electron = os.path.isdir(os.path.join(
+            app, "Contents", "Frameworks", "Electron Framework.framework"))
+        args = C.electron_launch_args(rec.get("bundle_id"), is_electron)
+        if not args:
+            continue
+        main_rel = rec.get("main_rel") or rec.get("main")
+        if not main_rel:
+            # Fall back to the shallowest registered member.
+            members = [rel for rel, m in rec.get("members", {}).items()
+                       if m.get("registered") and m.get("kind") == "main"]
+            if not members:
+                members = [rel for rel, m in rec.get("members", {}).items()
+                           if m.get("registered")]
+            if not members:
+                continue
+            main_rel = sorted(members, key=lambda r: (r.count("/"), r))[0]
+        if os.path.isabs(main_rel) or ".." in main_rel.split("/"):
+            continue
+        rows.append((os.path.join(app, main_rel), args))
+    rows.sort()
+    _atomic_write(os.path.join(STATE_DIR, LAUNCH_ARGS_NAME),
+                  C.format_launch_args(rows).encode(), 0o644)
     return rows
 
 
