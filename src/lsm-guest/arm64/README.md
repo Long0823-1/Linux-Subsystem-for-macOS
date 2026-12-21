@@ -257,8 +257,15 @@ in); it drops Chromium's renderer sandbox. On fresh-install run 38
 the VS Code renderer still crashed (code 5, same `brk`) via `open`
 with injected switches and via explicit
 `--js-flags=--jitless --no-sandbox` (also with `--disable-gpu`), so
-the run 37 retry-render result did not reproduce there; VS Code GUI
-rendering remains unverified on a fresh install.
+the run 37 retry-render result did not reproduce there. The root
+cause was hao's PIE slide: dyld slides arm64 images by a multiple
+of the 16 KiB arm64 page and V8's ThreadIsolation CHECKs its
+16 KiB-aligned trusted-data page, brk-crashing the renderer when
+hao placed Electron Framework at a 4 KiB-only boundary. With the
+16 KiB slide fix (ARM-Support patch, combined libhao 2026-12-21)
+fresh-install run 39 verified VS Code via `open` with injected
+switches: Welcome window and editor render, a file opens, and
+keyboard input dismisses the trust dialog; no renderer crash.
 
 VLC's GUI interface plugin (`libmacosx_plugin.dylib`) used to fail to
 load with "guest library's required dependency closure refused": its
@@ -271,11 +278,29 @@ rebuilt 2026-12-21). Verified on fresh-install run 38: `--version`
 reports no unresolved imports, the playlist window renders via
 `open`, the Sparkle update dialog appears, playback position
 advances and the AUHAL output opens on the virtual sound device.
-Video frames are black with the default VideoToolbox decoder but
-render correctly with `--codec=avcodec` (software decode), so the
-remaining defect is the VT/CVPixelBuffer presentation path.
-Zed renders through Metal but then spins at several hundred percent
-CPU after a Hao refusal for generated code (still measured run 38).
+Video frames were black with the default VideoToolbox decoder on
+run 38: VTDecompressionSessionCreate's callback record was not in
+hao's callback table, so the plain register bridge marshalled the
+24-byte CMTime arguments wrongly and every decoded frame was
+dropped. With the VideoToolbox callback signature thunk
+(ARM-Support patch, combined libhao 2026-12-21) run 39 verified
+VT GUI playback rendering (crop YAVG 132) and VT sout transcode
+producing 599 of 600 frames.
+Zed rendered through Metal on run 38 but spun at ~800% CPU:
+hao_probe_safe trusted interposer mask tracking, and a signal
+mask changed past the hooks left SIGSEGV/SIGBUS blocked so probed
+arguments spun at hao_probe_read8. With the kernel mask query
+(ARM-Support patch, combined libhao 2026-12-21) run 39 measured
+Zed idle at ~1.5% CPU with the editor rendering. Residual: Zed's
+auto-installed html WASM extension aborts the process through the
+generated-code bridge refusal (hao does not run guest-generated
+arm64 code); with extensions removed and auto-install disabled
+Zed is stable. OBS's bare-name dlopen of libobs-opengl.dylib now
+resolves through the guest caller's runpaths (ARM-Support patch);
+run 39 verified the permissions dialog, main window, and OpenGL
+initialization on the RX 570 (30/30 FPS, preview glBlitFramebuffer
+GL_INVALID_ENUM errors logged). Camera/mic capture remains
+unverified; permissions were not granted.
 
 ## ARM64 Homebrew (measured 2026-12-21)
 
