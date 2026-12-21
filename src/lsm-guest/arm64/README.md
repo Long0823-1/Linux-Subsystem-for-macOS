@@ -191,6 +191,68 @@ logged-in user. It verifies the x86_64 signature and creates and reads a
 disposable key-file database in a private temporary directory. The test
 removes the temporary files on exit and never uses an existing database.
 
+## Graphics / hardware acceleration (measured 2026-12-21)
+
+ARM apps get real GPU hardware acceleration through the paravirtual
+reims GPU; no per-app opt-in is needed beyond the jitless flag for
+Electron. Measured on the isolated run 37 GoldenGate guest (host AMD
+Radeon RX 570 via RADV, guest reports Metal 3, 8 GiB VRAM,
+`MTLGPUFamily` Mac1/Mac2/Common1-3) with
+`tests/lsm-metal-timing-probe.py`:
+
+- Device creation 65-102 ms in a fresh process. Shader compilation
+  11-25 ms for a new source after the first compile in the process
+  (first: 0.3-1.3 s under load); the on-disk shader cache makes a
+  repeat compile 0.1-0.7 ms, so no extra warmup machinery is needed.
+- A light 1920x1080 render pass: 0.43-0.67 ms wall, 0.062 ms GPU.
+  A fragment-heavy 1080p pass (64 FMA/pixel): 0.16 ms GPU
+  (~1.7 TFLOPS effective). Compute dispatch throughput is similar
+  (~1.1-1.9 TFLOPS on a serial-FMA kernel).
+- Fixed submission overhead is the main cost: a trivial private-buffer
+  dispatch is 0.32-0.44 ms wall (pipelined: ~0.13 ms each). A dispatch
+  touching a 16 MiB *shared* buffer costs ~2.5-3.1 ms wall / ~2.0 ms
+  GPU versus 0.54-0.65 ms for the same buffer private: shared-buffer
+  synchronisation, not shader execution, dominates there. Apps using
+  private textures (the normal Metal/CoreAnimation path) do not pay it.
+- Blit private->shared 16 MiB: 2.48 ms (~6.5 GB/s).
+- OpenGL reports an accelerated pixel format
+  (`kCGLPFAAccelerated=1`). `CGDisplayModeGetRefreshRate` returns 0,
+  but `CVDisplayLink` callbacks arrive at exactly 60 Hz, so
+  vsync-driven compositing is paced correctly.
+- VideoToolbox decode is already the default and is hardware backed:
+  VLC decoded a synthetic 20 s 1080p30 H.264 file in 4.7 s wall /
+  2.5 s user CPU with VideoToolbox versus 17.6 s / 55.2 s with the
+  software avcodec decoder (~129 fps vs ~34 fps). No flag changes this;
+  `--avcodec-hw=none` still selects VideoToolbox.
+
+Electron: `--disable-gpu` is **not** required. GitHub Desktop launched
+with only `--js-flags=--jitless` started its GPU process, created
+GPUCache/DawnGraphiteCache and rendered the Welcome window (verified
+by screenshot). Use the opt-in launcher, which verifies the prepared
+signature and keeps GPU acceleration enabled:
+
+```sh
+sh scripts/lsm-electron-launch.sh "/path/to/GitHub Desktop.app"
+```
+
+`LSM_ELECTRON_DISABLE_GPU=1` restores the old diagnostic fallback for
+an app whose GPU process crashes. The flags still cannot be applied
+automatically on a Finder/`open` launch: LaunchServices starts the
+embedded bundle directly and Electron/Chromium take these switches
+only from argv (packaged apps reject `NODE_OPTIONS`), so auto-applying
+them would need argv injection in the hao stub, which is hao-runtime
+territory and out of scope here.
+
+Known non-graphics limits measured the same day: VS Code's renderer
+crashes with the same ARM `brk` (EXC_BREAKPOINT, code 5) with the GPU
+enabled and disabled, so it is the V8 generated-code limitation, not
+the GPU path. VLC's GUI interface plugin (`libmacosx_plugin.dylib`)
+fails to load with "guest library's required dependency closure
+refused" (its Sparkle dependency is the known missing-DONE-opcode
+library), so VLC falls back to the Lua CLI interface and exits; decode
+and transcode are unaffected. Zed renders through Metal but then spins
+at several hundred percent CPU after a Hao refusal for generated code.
+
 ## Runtime diagnostics
 
 The optional `tests/lsm-arm64-runtime-check.py` runs a command as the
