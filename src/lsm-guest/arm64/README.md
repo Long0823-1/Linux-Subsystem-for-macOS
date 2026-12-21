@@ -291,16 +291,28 @@ hao_probe_safe trusted interposer mask tracking, and a signal
 mask changed past the hooks left SIGSEGV/SIGBUS blocked so probed
 arguments spun at hao_probe_read8. With the kernel mask query
 (ARM-Support patch, combined libhao 2026-12-21) run 39 measured
-Zed idle at ~1.5% CPU with the editor rendering. Residual: Zed's
-auto-installed html WASM extension aborts the process through the
-generated-code bridge refusal (hao does not run guest-generated
-arm64 code); with extensions removed and auto-install disabled
-Zed is stable. OBS's bare-name dlopen of libobs-opengl.dylib now
-resolves through the guest caller's runpaths (ARM-Support patch);
-run 39 verified the permissions dialog, main window, and OpenGL
-initialization on the RX 570 (30/30 FPS, preview glBlitFramebuffer
-GL_INVALID_ENUM errors logged). Camera/mic capture remains
-unverified; permissions were not granted.
+Zed idle at ~1.5% CPU with the editor rendering. Zed's
+auto-installed html WASM extension then aborted the process:
+wasmtime JIT-compiles it to arm64 code in guest-mapped executable
+memory, which hao classified as a native call and refused. hao now
+interprets guest-generated arm64 code from the live mapping (never
+JIT-cached or chained, so rewrites and address reuse are seen as
+written; ARM-Support patch, combined libhao 2026-12-21). Fresh-
+install run 40 verified Zed auto-installing html 0.3.2, the
+extension loading, test.html open, idle ~0.4% CPU, no crash
+report. Guest JIT code runs interpreted, so JIT-heavy guests are
+slow (managed Node: --version 0.97 s, a 1e7-iteration loop 17 s).
+OBS's bare-name dlopen of libobs-opengl.dylib now resolves through
+the guest caller's runpaths (ARM-Support patch); run 39 verified
+the permissions dialog, main window, and OpenGL initialization on
+the RX 570 (30/30 FPS). The preview then logged glBlitFramebuffer
+GL_INVALID_ENUM every frame: glBlitFramebuffer was missing from
+hao's stackargs table, so its narrow stack arguments were copied
+verbatim instead of repacked to SysV slots. With the OpenGL
+stackargs entries (ARM-Support patch, same combined libhao) run
+40 verified OBS startup complete, OpenGL loaded, video settings
+reset at 30/1 FPS, and zero GL_INVALID_ENUM in the log. Camera/mic
+capture remains unverified; permissions were not granted.
 
 ## ARM64 Homebrew (measured 2026-12-21)
 
