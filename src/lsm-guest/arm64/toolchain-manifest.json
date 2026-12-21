@@ -26,8 +26,8 @@
    "source": "generated minimal stub (only _hao_self_main) by build-guest-toolchain.py"
   },
   "build/libhao.dylib": {
-   "sha256": "0c1e7f5e02afa94071449659e54dc28f6f773a4b94d4ae1c8c0da1c565beeabf",
-   "source": "hao-runtime d25585f + sdk26/narrowret patches + hao-runtime-app-identities.patch (bridge) + hao-runtime-export-trie-empty-edge.patch (strict-prefix exports via empty trie edges; libhao carries the hao-export-trie-empty-edge marker). Tahoe guest build 2026-12-20; all other build products unchanged"
+   "sha256": "b6f27d844a134989e4b8e5a1ca15145ceb109cba4d771810f504c0e9b5c76810",
+   "source": "hao-runtime d25585f + sdk26/narrowret patches + hao-runtime-avx512-resume.patch + hao-runtime-app-identities.patch (bridge) + hao-runtime-export-trie-empty-edge.patch (strict-prefix exports via empty trie edges; libhao carries the hao-export-trie-empty-edge marker) + hao-runtime-vlc-electron-homebrew.patch (legacy bind EOF for Sparkle/VLC GUI, absolute-0 __objc_empty_vtable, guest variadic provider redirect, hao stub argv injection from hao-app-launch-args). Tahoe guest build 2026-12-21; all other build products unchanged"
   },
   "build/libhao_codeid.a": {
    "sha256": "d3733ab3272eda5dcb5738f586099bc7904d200c16214872969b75a563a3da14",
