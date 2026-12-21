@@ -320,11 +320,19 @@ Only clicking the window, or pressing macOS Desktop explicitly,
 brings it to the front. Each VM window is titled
 "Linux Subsystem for macOS - <VM name>", so two running VMs are
 told apart (window switching matches by QEMU pid). The
-GoldenGate VM alone gets debounced auto-resolution: moving or
-resizing its window re-lays out for the new screen/DPI and the
-guest mode change is told once the size is stable (400 ms), so a
-drag does not thrash WindowServer. Every other VM keeps its
-existing display behaviour exactly.
+guest resolution follows the window by default (Manager's Guest
+display resolution: "Auto (follow window)"): moving or resizing
+the window re-lays out for the new screen/DPI and the guest mode
+change is told once the size is stable (400 ms), so a drag does
+not thrash WindowServer. This is the reims-vgpu window's own
+feature -- the device opens its window only under `-display
+none`, and `resolution=` is just the size it opens at (the
+headless mode); a QEMU GTK/SDL window would only scale the fixed
+console image, so the direct launch path gives way to the reims
+window in auto mode. Choosing a fixed size in Manager records
+`LSM_AUTO_RESOLUTION=0` for that VM and keeps the fixed
+opening/headless framebuffer (e.g. 3840x2160 for HiDPI rootless
+capture).
 
 ## Variable disk size and memory
 - Memory/CPUs: Manager settings or `POST /api/settings/resources`

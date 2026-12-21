@@ -163,6 +163,24 @@ int main(){
  CHECK(joined.find("reims-graphics-pci")!=std::string::npos);
  CHECK(joined.find("hostfwd=tcp:127.0.0.1:2222-:22")!=std::string::npos);
  CHECK(vm.build_qemu_command(cfg).find("qemu-system-x86_64")!=std::string::npos);
+ // Window-following resolution: auto (default) + a local QEMU
+ // window backend gives way to -display none so the reims device
+ // opens its own window (the guest follows its size); a fixed
+ // choice keeps the QEMU window, and VNC is never overridden.
+ {lsm::core::VmConfig a=cfg;a.headless=false;a.display_backend="gtk";
+  std::string aj;for(auto&x:vm.build_qemu_argv(a))aj+=x+" ";
+  CHECK(aj.find("-display none")!=std::string::npos);
+  CHECK(aj.find("-display gtk")==std::string::npos);
+  CHECK(aj.find("resolution=1920x1080")!=std::string::npos);
+  lsm::core::VmConfig f=a;f.display_auto_resolution=false;
+  std::string fj;for(auto&x:vm.build_qemu_argv(f))fj+=x+" ";
+  CHECK(fj.find("-display gtk")!=std::string::npos);
+  lsm::core::VmConfig v=a;v.display_backend="vnc";
+  std::string vj;for(auto&x:vm.build_qemu_argv(v))vj+=x+" ";
+  CHECK(vj.find("-display vnc=127.0.0.1:15")!=std::string::npos);
+  lsm::core::VmConfig h=a;h.headless=true;
+  std::string hj;for(auto&x:vm.build_qemu_argv(h))hj+=x+" ";
+  CHECK(hj.find("-display none")!=std::string::npos);}
  // Legacy hardware profile argv: e1000 + EHCI + std VGA, no virtio/reims.
  {lsm::core::VmConfig legacy=cfg;legacy.nic_model="e1000-82545em";
   legacy.usb_controller="ehci";legacy.enable_reims_vgpu=false;

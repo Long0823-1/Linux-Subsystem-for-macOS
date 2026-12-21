@@ -1,5 +1,5 @@
 LSM patch for steelbrain/reims-vgpu (base 43208fdfd, applied after
-lsm-120hz.patch): window title, focus and GoldenGate auto-resolution.
+lsm-120hz.patch): window title, focus and window-following auto-resolution.
 
 - Title: "Linux Subsystem for macOS - <VM name>" (reims-ctl passes
   LSM_VM_NAME per VM). Two VMs running at once (Tahoe beside
@@ -11,10 +11,12 @@ lsm-120hz.patch): window title, focus and GoldenGate auto-resolution.
   the keyboard (asking at open grabbed every key on X11), and is
   let go on focus loss. Clicking the window, or LSM's explicit
   macOS Desktop press, is what focuses it.
-- Auto-resolution, GoldenGate only: reims-ctl sets
-  LSM_AUTO_RESOLUTION=1 for the VM named GoldenGate and explicitly
-  unsets it for every other VM (Tahoe keeps its existing display
-  behaviour, e.g. 960x1052@240Hz, exactly). With it, a window move
+- Auto-resolution, every VM by default (2026-12-21; GoldenGate
+  only before that): reims-ctl sets LSM_AUTO_RESOLUTION=1 for
+  every library VM. A fixed guest-resolution choice in LSM
+  Manager records LSM_AUTO_RESOLUTION=0 in the VM's [extra_env],
+  which is applied after this default and opts that VM out.
+  With it, a window move
   re-lays out (screen/DPI change) and DISPLAY_CHANGED to the guest
   is debounced until the offered modes are stable for 400 ms
   (never held over 2 s), so a drag does not thrash WindowServer
@@ -26,28 +28,25 @@ diff --git a/crates/reims-ctl/src/qemu.rs b/crates/reims-ctl/src/qemu.rs
 index dc2ded25a..b69b6ea93 100644
 --- a/crates/reims-ctl/src/qemu.rs
 +++ b/crates/reims-ctl/src/qemu.rs
-@@ -310,8 +310,24 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
+@@ -310,11 +310,21 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
      if library && c.display.borderless {
          env.push(("REIMS_VGPU_WINDOW_BORDERLESS".into(), "1".into()));
      }
 +    if library {
-+        // LSM patch: the window title names the VM, and the
-+        // GoldenGate VM alone gets debounced auto-resolution on
-+        // window move/resize. Every other VM (Tahoe included)
-+        // keeps its existing display behaviour: the variable is
-+        // explicitly unset so a stray host value cannot leak in.
++        // LSM patch: the window title names the VM, and every VM
++        // gets debounced auto-resolution on window move/resize by
++        // default, so the guest resolution follows the window. A
++        // fixed guest-resolution choice records
++        // LSM_AUTO_RESOLUTION=0 in the VM's extra_env, applied
++        // after this default below, and opts that VM out.
 +        env.push(("LSM_VM_NAME".into(), c.name.clone()));
-+        if c.name == "GoldenGate" {
-+            env.push(("LSM_AUTO_RESOLUTION".into(), "1".into()));
-+        } else {
-+            unset.push("LSM_AUTO_RESOLUTION".into());
-+        }
++        env.push(("LSM_AUTO_RESOLUTION".into(), "1".into()));
 +    }
      if let Some(hz) = c.display.refresh_rate.filter(|_| library) {
          env.push(("REIMS_VGPU_WINDOW_REFRESH_RATE".into(), hz.to_string()));
-+        // LSM patch: a rate set for the VM stands even above the host
-+        // screen's (a 120 Hz guest display on a 60 Hz panel).
-+        env.push(("REIMS_VGPU_ALLOW_HIGH_REFRESH".into(), "1".into()));
+         // LSM patch: a rate set for the VM stands even above the host
+         // screen's (a 120 Hz guest display on a 60 Hz panel).
+         env.push(("REIMS_VGPU_ALLOW_HIGH_REFRESH".into(), "1".into()));
      }
      if library && c.profile.gpu_choice(ctx.host) {
          let dri_prime = c.gpu.dri_prime()?;
@@ -59,7 +58,7 @@ index 2e281806b..2c1692e9e 100644
      pub(crate) rate_mhz: Option<u32>,
      /// A `DISPLAY_CHANGED` is owed.
      changed: bool,
-+    /// LSM patch (GoldenGate auto-resolution): modes seen but not
++    /// LSM patch (window auto-resolution): modes seen but not
 +    /// yet told, and when they were first seen (monotonic ns).
 +    /// A window drag changes the offered mode at every refresh;
 +    /// telling the guest each one thrashes WindowServer, so the
@@ -73,9 +72,9 @@ index 2e281806b..2c1692e9e 100644
  }
  
 +/// LSM patch: whether `LSM_AUTO_RESOLUTION` asks for debounced
-+/// guest-resolution following. reims-ctl sets it for the
-+/// GoldenGate VM only; other VMs (Tahoe) keep the existing
-+/// behaviour exactly. Read once.
++/// guest-resolution following. reims-ctl sets it for every VM by
++/// default; a fixed guest-resolution choice sets it to 0. Read
++/// once.
 +fn lsm_auto_resolution() -> bool {
 +    use std::sync::OnceLock;
 +    static AUTO: OnceLock<bool> = OnceLock::new();
@@ -151,8 +150,8 @@ index b3da78788..efd6619ae 100644
      pub refresh_mhz: Option<u32>,
 +    /// LSM patch: the guest resolution follows the window's move
 +    /// and resize, debounced (`LSM_AUTO_RESOLUTION`). Set by
-+    /// reims-ctl for the GoldenGate VM only; every other VM keeps
-+    /// its existing display behaviour exactly.
++    /// reims-ctl for every VM by default; a fixed
++    /// guest-resolution choice sets it to 0.
 +    pub auto_resolution: bool,
  }
  
@@ -306,7 +305,7 @@ diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-windo
 index ae13309a3..93feb6557 100644
 --- a/crates/reims-vgpu-window/src/sdl/shell.rs
 +++ b/crates/reims-vgpu-window/src/sdl/shell.rs
-@@ -390,9 +390,17 @@ impl Shell {
+@@ -390,9 +390,16 @@ impl Shell {
                  }
                  false
              }
@@ -314,10 +313,9 @@ index ae13309a3..93feb6557 100644
              k if k == SDL_EVENT_WINDOW_MOVED.0 => {
 +                #[cfg(windows)]
                  os::moved(self);
-+                // LSM patch (GoldenGate auto-resolution): a move to
++                // LSM patch (window auto-resolution): a move to
 +                // another screen changes the scale the guest is
-+                // told, so lay out again there. Other VMs keep the
-+                // existing behaviour (no move handling on Linux).
++                // told, so lay out again there.
 +                if crate::env::settings().auto_resolution {
 +                    self.relayout();
 +                    self.tell_filled();
