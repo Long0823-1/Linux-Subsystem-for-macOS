@@ -493,6 +493,22 @@ class PreparerTest(unittest.TestCase):
         self.assertEqual(P.prepare(app)["status"], "embedded")
         self.assertIsNone(self.fake.quarantine)  # cleared under record
 
+    def test_approve_and_prepare_embeds_immediately(self):
+        # One call: approval record + embed, no daemon poll between
+        # (the ~70 s invisible-unopenable window, 2026-12-22).
+        app, _ = make_app()
+        self.fake.quarantine = b"0083;00000000;Safari;"
+        result = P.approve_and_prepare(app)
+        self.assertEqual(result["status"], "embedded")
+        self.assertEqual(result["quarantine_approval"],
+                         "quarantine-approved")
+        self.assertIsNone(self.fake.quarantine)
+        # Not quarantined: still prepares (approval is a no-op record).
+        app2, _ = make_app()
+        result = P.approve_and_prepare(app2)
+        self.assertEqual(result["status"], "embedded")
+        self.assertEqual(result["quarantine_approval"], "not-quarantined")
+
     def test_adhoc_restricted_refused(self):
         app, _ = make_app()
         self.fake.anchor = "adhoc"
@@ -871,7 +887,7 @@ class PreparerTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         return calls
 
-    def test_quarantine_prompt_approved_requeues_and_never_repeats(self):
+    def test_quarantine_prompt_approved_embeds_and_never_repeats(self):
         app, _ = make_app()
         calls = self._prompting("approved")
         watcher_state = {}
@@ -879,14 +895,41 @@ class PreparerTest(unittest.TestCase):
         self.assertEqual(calls, [app])
         rec = watcher_state[app]["quarantine_prompt"]
         self.assertEqual(rec["outcome"], "approved")
-        # Approval re-queued prepare at once (the held request was
-        # already consumed); drain it and rescan unchanged bytes:
-        # no second dialog for the same fingerprint + quarantine.
+        # Approval embedded synchronously (approve-and-prepare), so
+        # only the initial scan request is queued -- no re-queue for
+        # the preparer daemon poll. Drain it and rescan unchanged
+        # bytes: no second dialog for the same fingerprint +
+        # quarantine.
         req_dir = os.path.join(STATE, "requests")
+        self.assertEqual(len(os.listdir(req_dir)), 1)
         for name in os.listdir(req_dir):
             os.unlink(os.path.join(req_dir, name))
         W.process_app(app, pending=[], watcher_state=watcher_state)
         self.assertEqual(calls, [app])
+
+    def test_prompt_script_approves_and_prepares_with_dialogs(self):
+        # The administrator-authenticated command must be
+        # approve-and-prepare (approval + embed in one process/lock),
+        # the approval dialog must say to wait for preparation, and
+        # a completion dialog must follow a successful embed.
+        self.assertIn("approve-and-prepare --uid", W.PROMPT_SCRIPT)
+        self.assertNotIn("approve-quarantine --uid", W.PROMPT_SCRIPT)
+        self.assertIn("準備が完了するまで", W.PROMPT_SCRIPT)
+        self.assertIn("準備が完了しました", W.PROMPT_SCRIPT)
+        self.assertIn("prepare-failed", W.PROMPT_SCRIPT)
+        self.assertIn("with administrator privileges", W.PROMPT_SCRIPT)
+
+    def test_quarantine_prompt_prepare_failed_cools_down(self):
+        app, _ = make_app()
+        calls = self._prompting("prepare-failed")
+        watcher_state = {}
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app])
+        watcher_state[app]["quarantine_prompt"]["at"] -= \
+            W.PROMPT_COOLDOWN_SECONDS["prepare-failed"] + 1
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app, app])
 
     def test_quarantine_prompt_declined_cools_down_a_day(self):
         app, _ = make_app()

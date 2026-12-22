@@ -199,10 +199,18 @@ fi
 mkdir -p "$VM_DIR"
 if [ ! -f "$VM_DIR/lsm-settings.conf" ]; then
   printf 'display_mode=desktop\nguest_performance=off\n' > "$VM_DIR/lsm-settings.conf"
-elif ! grep -q '^guest_performance=' "$VM_DIR/lsm-settings.conf"; then
-  # A pre-created settings file (lsmd) must not inherit another VM's
-  # global performance mode: new Golden Gate defaults to full glass.
-  printf 'guest_performance=off\n' >> "$VM_DIR/lsm-settings.conf"
+else
+  # A pre-created settings file (lsmd/Manager) must not carry another
+  # VM's performance mode into a fresh Golden Gate: measured
+  # 2026-12-22, an inherited guest_performance=performance made the
+  # guest agent overwrite offline-setup's full-glass defaults with
+  # reduceTransparency=1. This script only runs for a new/resumed
+  # assembly, so normalize to full glass (off); the mode can be
+  # raised per-VM in Manager after install.
+  _gp_tmp="$VM_DIR/.lsm-settings.conf.tmp.$$"
+  grep -v '^guest_performance=' "$VM_DIR/lsm-settings.conf" > "$_gp_tmp" || true
+  printf 'guest_performance=off\n' >> "$_gp_tmp"
+  mv -f "$_gp_tmp" "$VM_DIR/lsm-settings.conf"
 fi
 if [ ! -f "$VM_DIR/vm.toml" ]; then
   SSH_PORT=2222

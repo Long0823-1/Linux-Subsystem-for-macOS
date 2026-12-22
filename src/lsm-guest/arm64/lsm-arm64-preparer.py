@@ -49,6 +49,7 @@ Usage:
   lsm-arm64-preparer.py revert <app>
   lsm-arm64-preparer.py status [--json] [app ...]
   lsm-arm64-preparer.py approve-quarantine <app>
+  lsm-arm64-preparer.py approve-and-prepare <app>  # approve + embed now
   lsm-arm64-preparer.py serve          # process the request queue once
   lsm-arm64-preparer.py check-toolchain
 """
@@ -1644,6 +1645,22 @@ def status(apps=None):
     return out
 
 
+def approve_and_prepare(app, requester_uid=None):
+    """Record the quarantine approval and embed immediately, in this
+    same process. main() holds state_lock() across the whole dispatch,
+    so approval + prepare run under one lock with no daemon poll in
+    between: measured 2026-12-22, approving first and re-queueing for
+    the preparer daemon (30 s StartInterval) left VS Code unopenable
+    and invisible for ~70 s. The approval record is exactly the one
+    approve-quarantine writes (bound to executable bytes + quarantine
+    value); quarantine is still never cleared silently. If prepare
+    holds, the approval record stays and the Hold propagates."""
+    approval = approve_quarantine(app, requester_uid=requester_uid)
+    result = prepare(app, requester_uid=requester_uid)
+    result["quarantine_approval"] = approval.get("status")
+    return result
+
+
 def approve_quarantine(app, requester_uid=None):
     roots = allowed_roots_for(requester_uid)
     app = C.normalize_request_path(app, roots)
@@ -1801,6 +1818,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("approve-quarantine"); p.add_argument("app")
     p.add_argument("--uid", type=int)
+    p = sub.add_parser("approve-and-prepare"); p.add_argument("app")
+    p.add_argument("--uid", type=int)
     sub.add_parser("serve")
     sub.add_parser("check-toolchain")
     a = ap.parse_args(argv)
@@ -1825,6 +1844,10 @@ def _dispatch(a):
         elif a.cmd == "approve-quarantine":
             print(json.dumps(approve_quarantine(a.app,
                                                 requester_uid=uid),
+                             indent=1))
+        elif a.cmd == "approve-and-prepare":
+            print(json.dumps(approve_and_prepare(a.app,
+                                                 requester_uid=uid),
                              indent=1))
         elif a.cmd == "status":
             print(json.dumps(status(a.apps or None), indent=1))
