@@ -345,6 +345,16 @@ ProvPlan Provisioner::plan() const {
 }
 
 bool Provisioner::ensure_runtime(std::string& err) const {
+ // Fast path: assets verified ready for this root within the last
+ // 60 s and reims-ctl still exists. A storage switch changes
+ // root_ (cache miss); a deleted asset is re-checked within a
+ // minute and any reims-ctl failure still surfaces to the caller.
+ if(runtime_ok_root_==root_&&!reims_ctl_.empty()&&
+    std::chrono::steady_clock::now()-runtime_ok_at_<
+      std::chrono::seconds(60)){
+   std::error_code ec;
+   if(fs::is_regular_file(reims_ctl_,ec))return true;
+ }
  std::string preferred;
  {
    std::ifstream f(fs::path(vm_dir_)/"lsm-vm.json");
@@ -374,8 +384,15 @@ bool Provisioner::ensure_runtime(std::string& err) const {
    snap_.runtime_repair_detail=status.detail;
    snap_.runtime_repair_error=ok?"":err;
  }
- if(ok)const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
- log(std::string("runtime repair ")+(ok?"ok: ":"failed: ")+(ok?status.detail:err));
+ if(ok){
+   const_cast<Provisioner*>(this)->reims_ctl_=find_reims_ctl(root_);
+   runtime_ok_root_=root_;
+   runtime_ok_at_=std::chrono::steady_clock::now();
+ }
+ // Only log failures and actual repairs; the steady-state "ok"
+ // line was written on every status poll.
+ if(!ok||!status.source_root.empty())
+   log(std::string("runtime repair ")+(ok?"ok: ":"failed: ")+(ok?status.detail:err));
  return ok;
 }
 int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* out) const {
@@ -421,8 +438,16 @@ int Provisioner::reims_argv(const std::vector<std::string>& args,std::string* ou
  if(rc!=0&&captured.empty())
    captured="reims-ctl exited with code "+std::to_string(rc)+" and produced no output (binary: "+reims_ctl_+", LSM root: "+root_+"). Check that the reims/QEMU runtime assets are installed in this LSM root, then try again.";
  if(out)*out=captured;
- std::string joined;for(auto&a:args)joined+=a+" ";
- log("lsm-runtime "+joined+"-> "+std::to_string(rc)+"\n"+captured);return rc;
+ // Read-only status polls (show/list) succeed every few seconds
+ // while the Manager is open; logging their full output grew
+ // provisioner.log to ~199 MB (149k shows, measured 2026-12-22).
+ // Failures and state-changing commands are still logged in full.
+ bool quiet_poll=rc==0&&!args.empty()&&(args[0]=="show"||args[0]=="list");
+ if(!quiet_poll){
+   std::string joined;for(auto&a:args)joined+=a+" ";
+   log("lsm-runtime "+joined+"-> "+std::to_string(rc)+"\n"+captured);
+ }
+ return rc;
 }
 int Provisioner::reims(const std::string& args,std::string* out) const {
  std::vector<std::string> argv;std::istringstream is(args);std::string tok;while(is>>tok)argv.push_back(tok);

@@ -41,7 +41,7 @@
 
 #define LSM_MAGIC 0x57534D31u
 #define LSM_PROTO_VERSION 1u
-#define LSM_AGENT_VERSION "0.3.34"
+#define LSM_AGENT_VERSION "0.3.35"
 
 // Self-pipe waking the sync loop the moment an SCK complete frame
 // lands. The pacing select() only watched the host socket, so a
@@ -2187,18 +2187,32 @@ static BOOL lsm_cadence_due(uint64_t wid, int cls, double interval) {
 }
 
 static void sync_visible_windows(int fd) {
+    static BOOL logged_hidden = NO;
     if (!g_rootless_visible) {
 #if LSM_HAVE_SCK
+        // Log/stop only on the transition into Desktop mode. This
+        // runs every sync tick; logging unconditionally emitted
+        // ~45 lines/s forever (measured 2026-12-22: +1352 lines in
+        // 30 s idle, agent+logd ~2% of a vCPU, 9 MB err log in
+        // 27 min) and kept waking the guest while it should idle.
         if (g_focus_stream.stream) {
             [g_focus_stream.stream stopCaptureWithCompletionHandler:nil];
             g_focus_stream = nil;
+            logged_hidden = NO;
         }
-        for (NSNumber *key in [g_window_streams.allKeys copy])
-            stop_window_stream(key);
-        NSLog(@"[lsm-guest-agent] rootless hidden (Desktop mode); capture stopped");
+        if (g_window_streams.count) {
+            for (NSNumber *key in [g_window_streams.allKeys copy])
+                stop_window_stream(key);
+            logged_hidden = NO;
+        }
+        if (!logged_hidden) {
+            logged_hidden = YES;
+            NSLog(@"[lsm-guest-agent] rootless hidden (Desktop mode); capture stopped");
+        }
 #endif
         return; // no descriptors, no frames, no screen sharing
     }
+    logged_hidden = NO;
     maybe_run_per_window_probe();
     static NSDate *lastSync = nil;
     static double tickMsAccum = 0; static int tickCount = 0;
@@ -3459,8 +3473,15 @@ int main(int argc, const char *argv[]) {
                         }
                     }
 #endif
+                    // Desktop mode: no capture at all, so the tick
+                    // only services host commands (select wakes on
+                    // socket input immediately), the 250 ms
+                    // clipboard check and the 1 s stats. Pacing at
+                    // 8 ms spun ~45-125 ticks/s of pure overhead in
+                    // the guest (measured 2026-12-22).
                     struct timeval tv = {0, frameWaiting ? 0
-                                                  : (flowing ? 1000 : 8000)};
+                                                  : (!g_rootless_visible ? 250000
+                                                     : (flowing ? 1000 : 8000))};
                     // SCK complete callbacks write to the wake
                     // pipe, so this returns the moment a frame
                     // lands instead of after the pacing wait.

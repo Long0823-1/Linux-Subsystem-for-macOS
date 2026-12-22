@@ -234,6 +234,7 @@ struct Daemon{
  std::mutex usb_mu;
  std::map<std::string,std::string> shared_applied; // vm -> config hash mounted in guest
  std::map<std::string,std::chrono::steady_clock::time_point> shared_retry_after;
+ std::map<std::string,int> shared_failures; // consecutive mount failures (backoff)
  std::set<std::string> shared_applying;
  std::mutex compositor_mu; // serializes ensure_compositor (tick vs HTTP)
  std::mutex desktop_window_mu; // serializes KWin desktop-window scripts
@@ -1559,11 +1560,22 @@ struct Daemon{
      shared_applying.erase(name);
      if(rc==0){
        shared_applied[name]=hash;
+       shared_failures[name]=0;
        daemon_log("shared folders mounted in "+name+" at ~/Linux");
      }else{
+       // Exponential backoff (30 s -> 300 s cap) and log only the
+       // first failure plus every 10th: a guest where mount_webdav
+       // keeps failing (measured 2026-12-22 GoldenGate: rc=22,
+       // 1570 identical log lines) otherwise gets an SSH+mount
+       // attempt every 30 s forever, hitching the guest each time.
+       int fails=++shared_failures[name];
+       int delay=std::min(300,30<<std::min(4,fails-1));
        shared_retry_after[name]=
-         std::chrono::steady_clock::now()+std::chrono::seconds(30);
-       daemon_log("shared folders mount failed for "+name+": "+out);
+         std::chrono::steady_clock::now()+std::chrono::seconds(delay);
+       if(fails==1||fails%10==0)
+         daemon_log("shared folders mount failed for "+name+
+                    " (attempt "+std::to_string(fails)+", retry in "+
+                    std::to_string(delay)+"s): "+out);
      }
    }).detach();
  }

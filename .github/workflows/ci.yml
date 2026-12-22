@@ -15,6 +15,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The guest agent prebuilts must commit together with
+  # lsm_guest_agent.m (docs/LEGACY_MACOS.md sync rule). Building
+  # both flavors here keeps that verifiable without booting a
+  # macOS guest; the artifact is what gets committed to
+  # src/lsm-guest-agent/prebuilt/.
+  guest-agent:
+    name: Guest agent build (macOS)
+    # Intel runner: native x86_64 like the guest, and the macOS 15
+    # SDK still accepts the legacy flavor's 10.11 deployment target.
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build both agent flavors (x86_64)
+        working-directory: src/lsm-guest-agent
+        run: make CC="clang -arch x86_64"
+      - name: Verify architectures and minimum OS versions
+        working-directory: src/lsm-guest-agent
+        run: |
+          file lsm-guest-agent lsm-guest-agent-legacy
+          otool -l lsm-guest-agent | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN"
+          otool -l lsm-guest-agent-legacy | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN"
+          # Modern uses LC_BUILD_VERSION (minos), legacy may use
+          # LC_VERSION_MIN_MACOSX (version).
+          otool -l lsm-guest-agent | grep -qE "(minos|version) 14\.0"
+          otool -l lsm-guest-agent-legacy | grep -qE "(minos|version) 10\.11"
+      - name: Upload agent prebuilts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lsm-guest-agent-prebuilt
+          path: |
+            src/lsm-guest-agent/lsm-guest-agent
+            src/lsm-guest-agent/lsm-guest-agent-legacy
+          if-no-files-found: error
   linux:
     name: Linux build and tests
     runs-on: ubuntu-24.04

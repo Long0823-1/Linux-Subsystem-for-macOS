@@ -164,7 +164,10 @@ Source and prebuilt binaries commit together: never commit an
 `lsm_guest_agent.m` change without both rebuilt prebuilts, the
 version bump (`LSM_AGENT_VERSION`, `Info.plist`,
 `install-in-guest-linux.sh`, `version.hpp`) and the payload sync.
-Build on a macOS guest (Tahoe) with Command Line Tools:
+Build on a macOS guest (Tahoe) with Command Line Tools, or take
+both binaries from the CI `guest-agent` job artifact
+(`lsm-guest-agent-prebuilt`, built `clang -arch x86_64` on a
+macOS runner) when no guest with CLT is available:
 
     cd src/lsm-guest-agent && make        # both flavors
     otool -l lsm-guest-agent | grep -A2 LC_BUILD_VERSION   # minos 14.0
