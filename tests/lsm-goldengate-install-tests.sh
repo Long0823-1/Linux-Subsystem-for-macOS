@@ -91,6 +91,9 @@ assert gg.recovery_screen("macOS Tahoe を再インストール\nディスクユ
 assert gg.recovery_screen("macOS Tahoe を 再 イ ンス トー ル\nディ スク ユー ティ リティ") == "utilities"
 assert gg.recovery_screen("Choose a language\nEnglish") == "language"
 assert gg.recovery_screen("主に日本語") == "language"
+# Japanese utilities screen OCR'd with Latin-only data (afr): only the
+# Latin fragments survive (measured 2026-12-22).
+assert gg.recovery_screen("Time Machine #5#5\nmacos Tahoe") == "utilities"
 assert gg.recovery_screen("Utilities") is None  # menu bar alone is ambiguous
 assert gg.assembly_launch_status("Started erase on disk0\nFormatting disk0s2") is None
 assert gg.assembly_launch_status("install started pid 123") == "started"
