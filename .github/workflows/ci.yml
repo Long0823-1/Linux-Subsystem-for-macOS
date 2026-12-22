@@ -22,7 +22,7 @@ jobs:
   # src/lsm-guest-agent/prebuilt/.
   guest-agent:
     name: Guest agent build (macOS)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - name: Check out source
