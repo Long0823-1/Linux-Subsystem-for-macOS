@@ -3378,6 +3378,13 @@ struct Daemon{
      if(name.empty())name=cfg.name;
      if(!valid_vm_name(name)){code=400;return err_json("invalid VM name");}
      bool current=name==cfg.name;
+     // A stale bridge_vm_name (previous VM stopped, this one
+     // running with its agent connected) made a running guest
+     // report "booting" forever -- Manager stuck on
+     // "Waking up..." with 67 apps listed (2026-12-22). Adopt the
+     // connected agent for the running current VM before judging
+     // readiness.
+     reconcile_bridge_vm();
      auto st=vm.status(bridge_for(name));
      std::string state="stopped";
      long long pid=current?st.pid:0;
