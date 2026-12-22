@@ -96,6 +96,37 @@ Do not treat unverified items as finished features.
 - **Integration**: Linux `.desktop` shortcuts launch macOS apps; the
   daemon wakes the VM and verifies a logged-in Finder session first.
 
+## Homebrew in the Golden Gate guest
+
+Do **not** use the official Homebrew installer inside a Golden Gate
+guest:
+
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+# Homebrew on macOS is only supported on Apple Silicon processors!
+```
+
+The guest kernel reports x86_64, so the official installer refuses
+to run, and a stock install would select the Intel prefix and
+x86_64 bottles anyway. ARM64 binaries run in the guest through
+HaoExec, so use the bundled script instead, which installs ARM64
+Homebrew into `/opt/homebrew` and forces arm64 bottle selection
+while Homebrew's own shell/ruby stay native:
+
+```sh
+# inside the Golden Gate guest, as the logged-in user (not root)
+sh scripts/lsm-homebrew-arm64.sh
+eval "$(/opt/homebrew/bin/brew shellenv)"
+brew install git jq ripgrep   # arm64_golden_gate bottles
+```
+
+Notes:
+
+- Re-running the script is idempotent; if a `brew update`
+  overwrites the patched files, re-run it to repair the install.
+- Bottles are `arm64_golden_gate`. Source builds still need a
+  compiler (Command Line Tools), which the script does not install.
+
 ## Install
 
 One line, Homebrew-style. An install dialog opens (confirmation,
