@@ -11,6 +11,7 @@
 // /Volumes/Untitled is what made the old script install "at base path /" and fail with
 // "can't create the folder //Install.XXXX".)
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -203,6 +204,12 @@ public:
 private:
 
     std::string root_, vm_dir_, reims_ctl_, qemu_img_, share_dir_;
+    // ensure_runtime() success cache: reims() runs it before every
+    // reims-ctl call, and status polls (show) arrive every few
+    // seconds, so the full asset check + log line ran ~150k times
+    // and grew provisioner.log to ~199 MB (measured 2026-12-22).
+    mutable std::chrono::steady_clock::time_point runtime_ok_at_{};
+    mutable std::string runtime_ok_root_;
 #ifdef _WIN32
     std::string vm_ = "wsm-default";
     int ssh_port_ = 2222;

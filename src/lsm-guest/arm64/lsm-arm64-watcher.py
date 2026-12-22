@@ -423,7 +423,10 @@ def process_app(app, check=False, pending=None, watcher_state=None,
         now = int(time.time())
         if watcher_state is not None and _suppressed(
                 watcher_state, app, state, fingerprint, commit, now):
-            log("unchanged, not re-requesting: %s (%s)" % (app, state))
+            # Steady state: do not log every minute per app
+            # (measured 2026-12-22: 3 lines/min forever). State
+            # changes and requests below still log.
+            pass
         else:
             try:
                 rid = request("prepare", app)
