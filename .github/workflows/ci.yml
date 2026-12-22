@@ -38,10 +38,12 @@ jobs:
         working-directory: src/lsm-guest-agent
         run: |
           file lsm-guest-agent lsm-guest-agent-legacy
-          otool -l lsm-guest-agent | grep -A2 LC_BUILD_VERSION
-          otool -l lsm-guest-agent-legacy | grep -A2 LC_BUILD_VERSION
-          otool -l lsm-guest-agent | grep -q "minos 14.0"
-          otool -l lsm-guest-agent-legacy | grep -q "minos 10.11"
+          otool -l lsm-guest-agent | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN"
+          otool -l lsm-guest-agent-legacy | grep -A3 -E "LC_BUILD_VERSION|LC_VERSION_MIN"
+          # Modern uses LC_BUILD_VERSION (minos), legacy may use
+          # LC_VERSION_MIN_MACOSX (version).
+          otool -l lsm-guest-agent | grep -qE "(minos|version) 14\.0"
+          otool -l lsm-guest-agent-legacy | grep -qE "(minos|version) 10\.11"
       - name: Upload agent prebuilts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
