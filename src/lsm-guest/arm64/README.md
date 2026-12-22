@@ -14,7 +14,10 @@ Current design (Phase 1 of
 in-place + identity registry**.
 
 - `lsm-arm64-watcher.py` (user LaunchAgent `com.lsm.arm64-fixer`,
-  RunAtLoad + WatchPaths + 30-minute interval; `lsm-arm64-fixer.sh`
+  RunAtLoad + WatchPaths + 1-minute poll -- WatchPaths alone missed
+  a Finder copy into `/Applications` on 2026-12-22, leaving VS Code
+  unprepared with only Finder's "not supported" error visible;
+  `lsm-arm64-fixer.sh`
   is a compatibility shim) scans `/Applications` and
   `~/Applications`, detects arm64-only bundles and updates, and
   drops a JSON request into the sticky request directory. It never
@@ -80,7 +83,13 @@ in-place + identity registry**.
 - Quarantine is never cleared silently: a quarantined bundle is
   held (`quarantine-pending`) until `approve-quarantine` records a
   root approval bound to the exact executable bytes and quarantine
-  value.
+  value. The watcher surfaces that hold as an approval dialog in
+  the user's GUI session (approving runs `approve-quarantine` under
+  macOS administrator authentication, then re-queues prepare);
+  re-prompts for unchanged bytes are cooled down per outcome
+  (approved: never, declined: a day, dialog timeout: 30 minutes,
+  failed/cancelled password: 5 minutes), at most one dialog per
+  watcher run.
 - Fallback policy: if hao-embed is unavailable or fails,
   entitlement-claiming apps are **held with a warning** — never
   rename-fallback'ed. Entitlement-less apps may use the old rename

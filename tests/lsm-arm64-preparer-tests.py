@@ -77,6 +77,33 @@ class LaunchDaemonTests(unittest.TestCase):
             xml = section.split("<<'PLIST'\n", 1)[1].split("\nPLIST", 1)[0]
             self.assertEqual(plistlib.loads(xml.encode()), config, name)
 
+    def test_watcher_polls_because_watchpaths_can_miss_copies(self):
+        # Measured 2026-12-22: a Finder copy into /Applications never
+        # fired WatchPaths, and the old 1800s interval left the app
+        # unprepared. All three install paths must poll every minute.
+        cases = (
+            (os.path.join(ROOT, "src/lsm-guest-agent",
+                          "install-in-guest-linux.sh"),
+             'cat > "$STAGE/com.lsm.arm64-fixer.plist"', "\nEOF"),
+            (os.path.join(ARM64_DIR, "..", "provision",
+                          "lsm-offline-setup.sh"),
+             'cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist"',
+             "\nEOF"),
+            (os.path.join(ARM64_DIR, "..", "provision",
+                          "lsm-offline-repair.sh"),
+             'cat > "$H/Library/LaunchAgents/com.lsm.arm64-fixer.plist"',
+             "\nEOF"),
+        )
+        for path, marker, end in cases:
+            with open(path) as f:
+                section = f.read().split(marker, 1)[1]
+            xml = section.split("<<EOF\n", 1)[1].split(end, 1)[0]
+            config = plistlib.loads(xml.encode())
+            self.assertEqual(config["Label"], "com.lsm.arm64-fixer", path)
+            self.assertIn("/Applications", config["WatchPaths"], path)
+            self.assertGreaterEqual(config["StartInterval"], 30, path)
+            self.assertLessEqual(config["StartInterval"], 60, path)
+
 
 
 def thin_macho(cputype, tag):
@@ -824,6 +851,93 @@ class PreparerTest(unittest.TestCase):
                 W.ARM64_RETRY_SECONDS + 1
             W.process_app(app, pending=[], watcher_state=watcher_state)
             self.assertEqual(len(os.listdir(req_dir)), 1)
+
+    def _prompting(self, outcome, qval=b"0183;6b2a3bb8;Safari;UUID"):
+        """Patch the dialog + quarantine probe; returns prompt calls."""
+        calls = []
+        patches = [
+            mock.patch.object(W, "bundle_ready", return_value=True),
+            mock.patch.object(W, "quarantine_value", return_value=qval),
+            mock.patch.object(W, "run_quarantine_prompt",
+                              side_effect=lambda app: calls.append(app)
+                              or outcome),
+            mock.patch.object(W, "OSASCRIPT", "/bin/sh"),
+            mock.patch.object(W, "PREPARER", __file__),
+            mock.patch.object(W, "PREPARER_PYTHON", "/bin/sh"),
+            mock.patch.object(W, "log"),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return calls
+
+    def test_quarantine_prompt_approved_requeues_and_never_repeats(self):
+        app, _ = make_app()
+        calls = self._prompting("approved")
+        watcher_state = {}
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app])
+        rec = watcher_state[app]["quarantine_prompt"]
+        self.assertEqual(rec["outcome"], "approved")
+        # Approval re-queued prepare at once (the held request was
+        # already consumed); drain it and rescan unchanged bytes:
+        # no second dialog for the same fingerprint + quarantine.
+        req_dir = os.path.join(STATE, "requests")
+        for name in os.listdir(req_dir):
+            os.unlink(os.path.join(req_dir, name))
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app])
+
+    def test_quarantine_prompt_declined_cools_down_a_day(self):
+        app, _ = make_app()
+        calls = self._prompting("declined")
+        watcher_state = {}
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app])
+        watcher_state[app]["quarantine_prompt"]["at"] -= \
+            W.PROMPT_COOLDOWN_SECONDS["declined"] + 1
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app, app])
+
+    def test_quarantine_prompt_gave_up_and_auth_failed_cooldowns(self):
+        for outcome in ("gave-up", "auth-failed"):
+            app, _ = make_app()
+            calls = self._prompting(outcome)
+            watcher_state = {}
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            self.assertEqual(calls, [app], outcome)
+            watcher_state[app]["quarantine_prompt"]["at"] -= \
+                W.PROMPT_COOLDOWN_SECONDS[outcome] + 1
+            W.process_app(app, pending=[], watcher_state=watcher_state)
+            self.assertEqual(calls, [app, app], outcome)
+
+    def test_no_quarantine_no_prompt_and_budget_caps_dialogs(self):
+        app, _ = make_app()
+        calls = self._prompting("approved", qval=None)
+        W.process_app(app, pending=[], watcher_state={})
+        self.assertEqual(calls, [])
+        # Budget exhausted (another app already prompted this run).
+        calls = self._prompting("approved")
+        W.process_app(app, pending=[], watcher_state={},
+                      prompt_budget=[0])
+        self.assertEqual(calls, [])
+
+    def test_quarantine_prompt_record_survives_re_request(self):
+        # process_app used to replace the whole watcher-state record
+        # on request; that would forget a decline and re-prompt.
+        app, _ = make_app()
+        calls = self._prompting("declined")
+        watcher_state = {}
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        watcher_state[app]["requested_at"] -= W.ARM64_RETRY_SECONDS + 1
+        req_dir = os.path.join(STATE, "requests")
+        for name in os.listdir(req_dir):
+            os.unlink(os.path.join(req_dir, name))
+        W.process_app(app, pending=[], watcher_state=watcher_state)
+        self.assertEqual(calls, [app])
+        self.assertIn("quarantine_prompt", watcher_state[app])
 
     def test_already_current_fast_path_skips_codesign(self):
         app, _ = make_app()

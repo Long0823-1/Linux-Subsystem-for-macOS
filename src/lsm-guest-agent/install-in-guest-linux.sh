@@ -646,7 +646,9 @@ if [ -x /usr/libexec/hao ] && [ -f "$SCRIPT_DIR/lsm-arm64-fixer.sh" ]; then
     <string>/Applications</string>
     <string>$HOME/Applications</string>
   </array>
-  <key>StartInterval</key><integer>1800</integer>
+  <!-- WatchPaths can miss a Finder copy into /Applications
+       (measured 2026-12-22); poll every minute as well. -->
+  <key>StartInterval</key><integer>60</integer>
   <key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 EOF

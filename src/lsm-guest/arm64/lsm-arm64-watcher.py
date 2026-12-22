@@ -26,11 +26,29 @@ bundle change re-requests immediately.
 
 Holds (quarantine-pending, entitlement-hold, toolchain-missing) are
 surfaced in the log and via `status`; nothing is silently
-rename-fallback'ed from here.
+rename-fallback'ed from here. A quarantine-pending hold must not be
+invisible, though: measured 2026-12-22, a downloaded arm64-only app
+placed in /Applications only showed Finder's "not supported on this
+Mac" error -- WatchPaths never fired for the copy, and once a manual
+scan queued the request the preparer held it for approval that nobody
+was ever asked for. So the LaunchAgent also polls every minute
+(WatchPaths alone is not reliable), and a quarantined arm64-only app
+gets an approval dialog in the user's GUI session: approving runs
+`approve-quarantine` under macOS administrator authentication (the
+user types their own password; it is never seen or stored here),
+then re-queues prepare so the embed proceeds. Quarantine is still
+never cleared silently -- the root approval record stays bound to
+the exact executable bytes and quarantine value. Prompt spam is
+bounded per bundle fingerprint + quarantine value: an approval is
+not re-asked for the same bytes, a decline cools down for a day, a
+dialog that times out (user away) for 30 minutes, and a failed or
+cancelled password entry for 5 minutes. At most one dialog is shown
+per watcher run. LSM_ARM64_NO_PROMPT=1 disables the dialog.
 
 No-op without /usr/libexec/hao (Tahoe) unless LSM_ARM64_FORCE=1.
 Usage: lsm-arm64-watcher.py [--check] [--status] [dir ...]
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -54,6 +72,22 @@ TOOLCHAIN = os.environ.get(
 # Unchanged-bundle re-request bounds (see module docstring).
 EMBEDDED_RECHECK_SECONDS = 24 * 60 * 60
 ARM64_RETRY_SECONDS = 5 * 60
+# Quarantine approval prompt: installed preparer entry points (the
+# approval must run as root, via macOS administrator authentication),
+# and per-outcome re-prompt cooldowns for unchanged bytes.
+PREPARER_PYTHON = os.environ.get(
+    "LSM_ARM64_PREPARER_PYTHON",
+    "/usr/local/lib/lsm/hao-embed/python/bin/python3")
+PREPARER = os.environ.get(
+    "LSM_ARM64_PREPARER", "/usr/local/lib/lsm/lsm-arm64-preparer.py")
+OSASCRIPT = os.environ.get("LSM_ARM64_OSASCRIPT", "/usr/bin/osascript")
+PROMPT_GIVE_UP_SECONDS = 300
+PROMPT_COOLDOWN_SECONDS = {
+    "declined": 24 * 60 * 60,
+    "gave-up": 30 * 60,
+    "auth-failed": 5 * 60,
+    "error": 5 * 60,
+}
 
 
 def log(msg):
@@ -222,7 +256,136 @@ def bundle_ready(app):
         return False
 
 
-def process_app(app, check=False, pending=None, watcher_state=None):
+def quarantine_value(app):
+    """com.apple.quarantine xattr on the bundle or main executable,
+    mirroring the preparer's check. Returns bytes or None."""
+    for path in (app, C.bundle_executable(app) or app):
+        try:
+            if hasattr(os, "getxattr"):
+                return os.getxattr(path, "com.apple.quarantine")
+        except OSError:
+            pass
+        try:
+            r = subprocess.run(
+                ["/usr/bin/xattr", "-p", "com.apple.quarantine", path],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+# The app path/name/uid travel via the environment, never string
+# interpolation, so a bundle name cannot inject AppleScript or shell.
+# "後で" is a plain button (not the cancel button) so that error
+# -128 unambiguously means the administrator password dialog was
+# cancelled, not the approval dialog itself. No `tell application
+# "System Events"`: that raises an Automation TCC prompt for the
+# responsible process (measured 2026-12-22); a top-level display
+# dialog needs no such grant.
+PROMPT_SCRIPT = """
+set appPath to system attribute "LSM_PROMPT_APP"
+set appName to system attribute "LSM_PROMPT_NAME"
+set uid to system attribute "LSM_PROMPT_UID"
+set dlg to display dialog "「" & appName & "」はダウンロードされたarm64アプリのため、このままでは開けません。" & return & return & "LSMで開けるように準備するには、隔離（quarantine）の解除承認が必要です。承認すると管理者パスワードの入力を求められます。" buttons {"後で", "承認して準備"} default button "承認して準備" with title "LSM arm64アプリの承認" giving up after %d
+if gave up of dlg then
+  return "gave-up"
+end if
+if button returned of dlg is "後で" then
+  return "declined"
+end if
+do shell script "%s %s approve-quarantine --uid " & uid & " " & quoted form of appPath with administrator privileges
+return "approved"
+"""
+
+
+def run_quarantine_prompt(app):
+    """Show the approval dialog; on approval the administrator-
+    authenticated approve-quarantine has already recorded the root
+    approval. -> approved | declined | gave-up | auth-failed | error.
+    The password is entered into the macOS dialog only."""
+    env = dict(os.environ)
+    env["LSM_PROMPT_APP"] = app
+    env["LSM_PROMPT_NAME"] = os.path.basename(app)[:-len(".app")] \
+        if app.endswith(".app") else os.path.basename(app)
+    env["LSM_PROMPT_UID"] = str(os.getuid())
+    script = PROMPT_SCRIPT % (PROMPT_GIVE_UP_SECONDS,
+                              PREPARER_PYTHON, PREPARER)
+    try:
+        r = subprocess.run(
+            [OSASCRIPT, "-e", script], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=PROMPT_GIVE_UP_SECONDS + 600)
+    except (OSError, subprocess.TimeoutExpired):
+        return "gave-up"
+    out = r.stdout.decode("utf-8", "replace").strip()
+    if r.returncode == 0 and out in ("approved", "declined", "gave-up"):
+        return out
+    err = r.stderr.decode("utf-8", "replace")
+    # -60007: wrong administrator name/password. -128: the password
+    # dialog was cancelled (see PROMPT_SCRIPT note).
+    if "-60007" in err or "-128" in err:
+        return "auth-failed"
+    log("quarantine prompt failed for %s: %s" % (app, err.strip()))
+    return "error"
+
+
+def maybe_prompt_quarantine(app, fingerprint, watcher_state,
+                            prompt_budget=None):
+    """Ask for quarantine approval when an arm64-only app is held.
+    Returns the prompt outcome, or None when no dialog was shown."""
+    if watcher_state is None or os.environ.get("LSM_ARM64_NO_PROMPT") == "1":
+        return None
+    if prompt_budget is not None and prompt_budget[0] <= 0:
+        return None
+    if not (os.access(OSASCRIPT, os.X_OK)
+            and os.path.isfile(PREPARER)
+            and os.access(PREPARER_PYTHON, os.X_OK)):
+        return None  # No GUI prompt path / preparer not installed.
+    qval = quarantine_value(app)
+    if qval is None:
+        return None
+    qhash = hashlib.sha256(qval).hexdigest()
+    rec = watcher_state.setdefault(app, {})
+    prev = rec.get("quarantine_prompt") or {}
+    now = int(time.time())
+    if prev.get("fingerprint") == fingerprint \
+            and prev.get("quarantine_sha256") == qhash:
+        outcome = prev.get("outcome")
+        if outcome == "approved":
+            return None  # Same bytes already approved; embed pending.
+        cooldown = PROMPT_COOLDOWN_SECONDS.get(outcome)
+        if cooldown is not None and now - prev.get("at", 0) < cooldown:
+            return None
+    if prompt_budget is not None:
+        prompt_budget[0] -= 1
+    log("quarantine approval prompt: " + app)
+    outcome = run_quarantine_prompt(app)
+    rec["quarantine_prompt"] = {
+        "fingerprint": fingerprint,
+        "quarantine_sha256": qhash,
+        "outcome": outcome,
+        "at": int(time.time()),
+    }
+    log("quarantine approval prompt outcome %s: %s" % (outcome, app))
+    if outcome == "approved":
+        # Re-queue at once, bypassing the arm64 retry suppression:
+        # the earlier request is already held as quarantine-pending.
+        try:
+            rid = request("prepare", app)
+            rec["requested_at"] = int(time.time())
+            log("re-requested prepare after approval: %s (%s)"
+                % (app, rid or "already queued"))
+        except OSError as e:
+            log("re-request after approval failed: %s: %s" % (app, e))
+    return outcome
+
+
+
+def process_app(app, check=False, pending=None, watcher_state=None,
+                prompt_budget=None):
     state, detail = classify_app(app)
     if check:
         if state == "arm64-only":
@@ -253,20 +416,31 @@ def process_app(app, check=False, pending=None, watcher_state=None):
                     log("requested prepare: %s (%s, %s)"
                         % (app, detail, rid))
                 if watcher_state is not None:
-                    watcher_state[app] = {
+                    # Keep any quarantine_prompt record: replacing the
+                    # whole record would forget a decline/approval and
+                    # re-prompt on the next scan.
+                    rec = watcher_state.setdefault(app, {})
+                    rec.update({
                         "fingerprint": fingerprint,
                         "toolchain_commit": commit,
                         "state": state,
                         "requested_at": now,
-                    }
+                    })
             except OSError as e:
                 if state == "arm64-only":
                     log("request failed (preparer daemon installed?): "
                         "%s: %s" % (app, e))
+        if state == "arm64-only":
+            # Even when the prepare request itself was suppressed as
+            # unchanged, a quarantine hold still needs its approval
+            # dialog -- that is the only user-visible path out.
+            maybe_prompt_quarantine(app, fingerprint, watcher_state,
+                                    prompt_budget)
     return app, state, detail
 
 
-def scan(dirs, check=False, pending=None, watcher_state=None):
+def scan(dirs, check=False, pending=None, watcher_state=None,
+         prompt_budget=None):
     results = []
     for d in dirs:
         if not os.path.isdir(d):
@@ -276,12 +450,12 @@ def scan(dirs, check=False, pending=None, watcher_state=None):
             if name.endswith(".app") and os.path.isdir(app) \
                     and not os.path.islink(app):
                 results.append(process_app(
-                    app, check, pending, watcher_state))
+                    app, check, pending, watcher_state, prompt_budget))
     return results
 
 
 def retry_pending(pending, delays=(2, 5, 10, 20, 40, 60),
-                  watcher_state=None):
+                  watcher_state=None, prompt_budget=None):
     """Retry incomplete copies without rescanning unrelated applications."""
     for delay in delays:
         if not pending:
@@ -291,14 +465,16 @@ def retry_pending(pending, delays=(2, 5, 10, 20, 40, 60),
         for app in pending:
             if os.path.isdir(app) and not os.path.islink(app):
                 process_app(app, pending=remaining,
-                            watcher_state=watcher_state)
+                            watcher_state=watcher_state,
+                            prompt_budget=prompt_budget)
         pending = remaining
     for app in pending:
         if os.path.isdir(app) and not os.path.islink(app) and \
                 classify_app(app)[0] == "arm64-only":
             # Preserve the existing policy for unsealed apps. The privileged
             # preparer independently verifies any present resource seal.
-            process_app(app, watcher_state=watcher_state)
+            process_app(app, watcher_state=watcher_state,
+                        prompt_budget=prompt_budget)
         else:
             log("deferred incomplete app until next scan: " + app)
 
@@ -313,10 +489,12 @@ def main(argv=None):
     dirs = argv or ["/Applications", os.path.expanduser("~/Applications")]
     pending = None if check else []
     watcher_state = None if check else load_watcher_state()
+    prompt_budget = [1]  # At most one approval dialog per run.
     scan(dirs, check=check, pending=pending,
-         watcher_state=watcher_state)
+         watcher_state=watcher_state, prompt_budget=prompt_budget)
     if pending:
-        retry_pending(pending, watcher_state=watcher_state)
+        retry_pending(pending, watcher_state=watcher_state,
+                      prompt_budget=prompt_budget)
     if watcher_state is not None:
         for app in list(watcher_state):
             if not os.path.isdir(app):
