@@ -45,6 +45,15 @@ dialog that times out (user away) for 30 minutes, and a failed or
 cancelled password entry for 5 minutes. At most one dialog is shown
 per watcher run. LSM_ARM64_NO_PROMPT=1 disables the dialog.
 
+Approval embeds immediately (2026-12-22): the administrator-
+authenticated command is approve-and-prepare, so the approval record
+and the embed run back to back under the preparer's lock in one
+process -- no re-queue for the preparer daemon's 30 s poll, which
+left the app unopenable and invisible for ~70 s. The approval dialog
+says to wait until preparation finishes, and a completion dialog is
+shown when the embed is done (a failure dialog when prepare holds;
+the approval record is kept either way).
+
 No-op without /usr/libexec/hao (Tahoe) unless LSM_ARM64_FORCE=1.
 Usage: lsm-arm64-watcher.py [--check] [--status] [dir ...]
 """
@@ -86,6 +95,7 @@ PROMPT_COOLDOWN_SECONDS = {
     "declined": 24 * 60 * 60,
     "gave-up": 30 * 60,
     "auth-failed": 5 * 60,
+    "prepare-failed": 30 * 60,
     "error": 5 * 60,
 }
 
@@ -289,23 +299,34 @@ PROMPT_SCRIPT = """
 set appPath to system attribute "LSM_PROMPT_APP"
 set appName to system attribute "LSM_PROMPT_NAME"
 set uid to system attribute "LSM_PROMPT_UID"
-set dlg to display dialog "「" & appName & "」はダウンロードされたarm64アプリのため、このままでは開けません。" & return & return & "LSMで開けるように準備するには、隔離（quarantine）の解除承認が必要です。承認すると管理者パスワードの入力を求められます。" buttons {"後で", "承認して準備"} default button "承認して準備" with title "LSM arm64アプリの承認" giving up after %d
+set dlg to display dialog "「" & appName & "」はダウンロードされたarm64アプリのため、このままでは開けません。" & return & return & "LSMで開けるように準備するには、隔離（quarantine）の解除承認が必要です。承認すると管理者パスワードの入力を求められ、そのまま準備（embed）が始まります。" & return & return & "準備が完了するまで（数十秒かかる場合があります）このままお待ちください。完了するとお知らせします。" buttons {"後で", "承認して準備"} default button "承認して準備" with title "LSM arm64アプリの承認" giving up after %d
 if gave up of dlg then
   return "gave-up"
 end if
 if button returned of dlg is "後で" then
   return "declined"
 end if
-do shell script "%s %s approve-quarantine --uid " & uid & " " & quoted form of appPath with administrator privileges
+try
+  do shell script "%s %s approve-and-prepare --uid " & uid & " " & quoted form of appPath with administrator privileges
+on error errMsg number errNum
+  if errNum is -60007 or errNum is -128 then
+    return "auth-failed"
+  end if
+  display dialog "「" & appName & "」の準備に失敗しました。承認は記録されています。" & return & return & errMsg buttons {"OK"} default button "OK" with title "LSM arm64アプリの準備"
+  return "prepare-failed"
+end try
+display dialog "「" & appName & "」の準備が完了しました。開けます。" buttons {"OK"} default button "OK" with title "LSM arm64アプリの準備"
 return "approved"
 """
 
 
 def run_quarantine_prompt(app):
     """Show the approval dialog; on approval the administrator-
-    authenticated approve-quarantine has already recorded the root
-    approval. -> approved | declined | gave-up | auth-failed | error.
-    The password is entered into the macOS dialog only."""
+    authenticated approve-and-prepare has already recorded the root
+    approval AND finished the embed (the completion dialog is shown
+    by the script). -> approved | declined | gave-up | auth-failed |
+    prepare-failed | error. The password is entered into the macOS
+    dialog only."""
     env = dict(os.environ)
     env["LSM_PROMPT_APP"] = app
     env["LSM_PROMPT_NAME"] = os.path.basename(app)[:-len(".app")] \
@@ -317,11 +338,14 @@ def run_quarantine_prompt(app):
         r = subprocess.run(
             [OSASCRIPT, "-e", script], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=PROMPT_GIVE_UP_SECONDS + 600)
+            # Dialog wait + password + the embed itself (VS Code
+            # measured tens of seconds; large bundles longer).
+            timeout=PROMPT_GIVE_UP_SECONDS + 1800)
     except (OSError, subprocess.TimeoutExpired):
         return "gave-up"
     out = r.stdout.decode("utf-8", "replace").strip()
-    if r.returncode == 0 and out in ("approved", "declined", "gave-up"):
+    if r.returncode == 0 and out in ("approved", "declined", "gave-up",
+                                     "auth-failed", "prepare-failed"):
         return out
     err = r.stderr.decode("utf-8", "replace")
     # -60007: wrong administrator name/password. -128: the password
@@ -370,16 +394,9 @@ def maybe_prompt_quarantine(app, fingerprint, watcher_state,
         "at": int(time.time()),
     }
     log("quarantine approval prompt outcome %s: %s" % (outcome, app))
-    if outcome == "approved":
-        # Re-queue at once, bypassing the arm64 retry suppression:
-        # the earlier request is already held as quarantine-pending.
-        try:
-            rid = request("prepare", app)
-            rec["requested_at"] = int(time.time())
-            log("re-requested prepare after approval: %s (%s)"
-                % (app, rid or "already queued"))
-        except OSError as e:
-            log("re-request after approval failed: %s: %s" % (app, e))
+    # No re-queue on approval: approve-and-prepare embedded the app
+    # synchronously under the administrator authentication, so there
+    # is nothing left for the preparer daemon's poll to do.
     return outcome
 
 

@@ -333,10 +333,12 @@ for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
   : > "$PAYLOAD/$f"
 done
 DISK2="$TMP/secondary/lsm-vms/GoldenGate-10/disk.qcow2"
-# lsmd may pre-create the settings file without guest_performance;
-# the installer must still default this VM to full glass (off).
+# lsmd/Manager may pre-create the settings file, even carrying
+# another VM's guest_performance=performance; a fresh GoldenGate
+# must still default to full glass (off), or the guest agent
+# overwrites offline-setup with reduceTransparency=1 (2026-12-22).
 mkdir -p "$(dirname "$DISK2")"
-printf 'display_mode=desktop\n' > "$(dirname "$DISK2")/lsm-settings.conf"
+printf 'guest_performance=performance\ndisplay_mode=desktop\n' > "$(dirname "$DISK2")/lsm-settings.conf"
 PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \
 LSM_GG_WORK_DIR="$TMP/workarea" \
 BOOT_LOG="$TMP/boot-cmd.log" LSM_GG_BOOT_CMD='echo "payload=$LSM_GG_ACCOUNT_PAYLOAD {account_payload}" > "$BOOT_LOG"' \
@@ -347,6 +349,10 @@ grep -q "payload=$PAYLOAD $PAYLOAD" "$TMP/boot-cmd.log" \
   || fail "account payload not passed to boot command"
 grep -q '^guest_performance=off$' "$(dirname "$DISK2")/lsm-settings.conf" \
   || fail "pre-created settings did not gain guest_performance=off"
+grep -q '^guest_performance=performance$' "$(dirname "$DISK2")/lsm-settings.conf" \
+  && fail "inherited guest_performance=performance survived fresh install"
+grep -q '^display_mode=desktop$' "$(dirname "$DISK2")/lsm-settings.conf" \
+  || fail "pre-created display_mode lost by guest_performance normalization"
 # incomplete payload refuses before creating a VM
 rm "$PAYLOAD/password"
 if PATH="$BIN:$PATH" XDG_CONFIG_HOME="$TMP/config" \

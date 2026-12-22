@@ -1218,7 +1218,10 @@ struct Daemon{
    std::string saved=read_file(vm_dir_for(name)/"lsm-settings.conf");
    if(saved.find("display_mode=desktop")!=std::string::npos)settings.display_mode="desktop";
    else if(saved.find("display_mode=window")!=std::string::npos)settings.display_mode="window";
-   settings.guest_performance=vm_guest_performance(name);
+   // guest_performance is per-VM only: mirroring the selected VM's
+   // mode into the global settings made the next VM inherit it
+   // (Tahoe "performance" -> new GoldenGate reduceTransparency=1,
+   // measured 2026-12-22).
    save_settings();build_cfg();
    update_env_file("LSM_VM_NAME",name);
    // Rootless windows belong to the bridge VM; never show them as
@@ -1279,12 +1282,17 @@ struct Daemon{
  }
  // Guest performance is per VM: Tahoe rootless may want "performance"
  // (reduced transparency) while a Golden Gate desktop wants "off"
- // for full Liquid Glass/Metal effects. Fall back to the legacy
- // global setting for VMs that never set their own.
+ // for full Liquid Glass/Metal effects. A VM that never set its own
+ // mode defaults to "balanced" -- never the legacy global setting,
+ // which mirrors whichever VM was selected last and leaked Tahoe's
+ // "performance" (reduceTransparency) into a new GoldenGate whose
+ // offline-setup had written full-glass defaults (2026-12-22).
+ // GoldenGate fresh installs write guest_performance=off per-VM
+ // (goldengate-install.sh), so "off" still wins there.
  std::string vm_guest_performance(const std::string& name)const{
    std::string v=vm_setting(name,"guest_performance");
    if(v=="off"||v=="balanced"||v=="performance")return v;
-   return settings.guest_performance;
+   return "balanced";
  }
  // Seamless Desktop/Window switching: the VM always starts with
  // its desktop window (never headless outside fresh install), and
@@ -2949,7 +2957,9 @@ struct Daemon{
       }
       if(!save_vm_setting(name,"guest_performance",mode)){
         code=500;return err_json("could not save guest performance");}
-      if(name==cfg.name){settings.guest_performance=mode;save_settings();}
+      // Per-VM only; do not mirror into the global settings (that
+      // mirror is what other VMs used to inherit).
+      reconcile_bridge_vm();
       if(name==bridge_vm_name)send_guest_performance();
     }
     if(kv.count("cpu_pinning")){
@@ -4039,8 +4049,30 @@ struct Daemon{
    bridge.send_frame(lsm::proto::Channel::Window,
      lsm::proto::MsgType::SetRootlessVisible,&ev,sizeof(ev));
  }
+ // bridge_vm_name can go stale across VM switches: it is only set
+ // at daemon start / VM start / app launch, so after Tahoe stops
+ // and GoldenGate starts (agent reconnects), the tick kept sending
+ // Tahoe's guest_performance=performance to the GoldenGate agent,
+ // which overwrote its full-glass defaults with
+ // reduceTransparency=1 every 30 s (measured 2026-12-22, even
+ // after GoldenGate was set to off). If the bridge VM's QEMU is
+ // gone but the current VM's is running and an agent is connected,
+ // that agent is the current VM's: adopt it before sending
+ // per-VM state.
+ void reconcile_bridge_vm(){
+   if(!bridge.is_connected())return;
+   build_cfg();
+   if(bridge_vm_name==cfg.name)return;
+   if(!bridge_vm_name.empty()&&vm_qemu_pid(bridge_vm_name)>0)return;
+   if(vm_qemu_pid(cfg.name)>0){
+     daemon_log("bridge agent adopted for current VM: "+cfg.name+
+                " (was "+(bridge_vm_name.empty()?"<none>":bridge_vm_name)+")");
+     bridge_vm_name=cfg.name;
+   }
+ }
  void send_guest_performance(){
    if(!bridge.is_connected())return;
+   reconcile_bridge_vm();
    lsm::proto::GuestPerformanceEvent ev{};
    std::string mode=vm_guest_performance(bridge_vm_name);
    ev.mode=mode=="performance"?2u:mode=="off"?0u:1u;

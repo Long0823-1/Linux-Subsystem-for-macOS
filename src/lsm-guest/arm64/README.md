@@ -84,10 +84,15 @@ in-place + identity registry**.
   held (`quarantine-pending`) until `approve-quarantine` records a
   root approval bound to the exact executable bytes and quarantine
   value. The watcher surfaces that hold as an approval dialog in
-  the user's GUI session (approving runs `approve-quarantine` under
-  macOS administrator authentication, then re-queues prepare);
-  re-prompts for unchanged bytes are cooled down per outcome
-  (approved: never, declined: a day, dialog timeout: 30 minutes,
+  the user's GUI session; approving runs `approve-and-prepare`
+  under macOS administrator authentication, so the approval record
+  and the embed run back to back under the preparer lock in one
+  process (no re-queue for the daemon poll -- that left VS Code
+  unopenable and invisible for ~70 s, measured 2026-12-22). The
+  dialog says to wait until preparation finishes, and a completion
+  dialog follows a successful embed. Re-prompts for unchanged
+  bytes are cooled down per outcome (approved: never, declined:
+  a day, dialog timeout / prepare failure: 30 minutes,
   failed/cancelled password: 5 minutes), at most one dialog per
   watcher run.
 - Fallback policy: if hao-embed is unavailable or fails,
