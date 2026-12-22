@@ -207,8 +207,14 @@ def contains_marker(text, marker):
 
 def recovery_screen(text):
     """Identify the Recovery pane before sending keyboard input."""
+    # "time machine" alone: on a Japanese Recovery screen with only
+    # Latin OCR data installed (Arch tesseract-data-afr, measured
+    # 2026-12-22 fresh install), the Japanese markers are unreadable
+    # but "Time Machine" and "macOS Tahoe" still OCR cleanly. The
+    # language picker contains neither.
     if any(contains_marker(text, s) for s in ("disk utility", "reinstall macos",
-                             "restore from time machine",
+                             "restore from time machine", "time machine",
+                             "macos tahoe",
                              "ディスクユーティリティ", "再インストール",
                              "time machine から復元")):
         return "utilities"
@@ -760,6 +766,7 @@ class Driver:
         # Language picker / Recovery UI.
         markers = ("English", "Choose a language", "Disk Utility",
                    "Reinstall macOS", "Restore from Time Machine",
+                   "Time Machine", "macOS Tahoe",
                    "ディスクユーティリティ", "再インストール",
                    "言語を選択", "主に日本語")
         pane = self.wait_screen("b-lang", min_wait=15, timeout=210,
