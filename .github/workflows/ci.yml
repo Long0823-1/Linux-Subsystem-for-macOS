@@ -22,7 +22,9 @@ jobs:
   # src/lsm-guest-agent/prebuilt/.
   guest-agent:
     name: Guest agent build (macOS)
-    runs-on: macos-latest
+    # Intel runner: native x86_64 like the guest, and the macOS 15
+    # SDK still accepts the legacy flavor's 10.11 deployment target.
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - name: Check out source
