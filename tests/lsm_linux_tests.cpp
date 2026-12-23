@@ -24,6 +24,7 @@
 #include "lsm/graphical_session_linux.hpp"
 #include <arpa/inet.h>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -163,6 +164,26 @@ int main(){
  CHECK(joined.find("reims-graphics-pci")!=std::string::npos);
  CHECK(joined.find("hostfwd=tcp:127.0.0.1:2222-:22")!=std::string::npos);
  CHECK(vm.build_qemu_command(cfg).find("qemu-system-x86_64")!=std::string::npos);
+ // Graphics ROM resolution: reims-ctl writes ReimsGraphics-<hash>.rom,
+ // so a hard-coded hash goes stale. Newest hashed ROM wins; the
+ // unhashed install-time name is the fallback.
+ {fs::path rom_root=root/"rom-root";
+  fs::path pre=rom_root/"runtime/reims-ctl/prebuilt";
+  fs::create_directories(pre);
+  CHECK(lsm::core::resolve_reims_rom_path(rom_root.string())==(pre/"ReimsGraphics.rom").string());
+  {std::ofstream(pre/"ReimsGraphics.rom")<<"rom";}
+  CHECK(lsm::core::resolve_reims_rom_path(rom_root.string())==(pre/"ReimsGraphics.rom").string());
+  {std::ofstream(pre/"ReimsGraphics-aaaa.rom")<<"old";}
+  {std::ofstream(pre/"ReimsGraphics-bbbb.rom")<<"new";}
+  {std::ofstream(pre/"Other-cccc.rom")<<"no";}
+  auto now=fs::file_time_type::clock::now();
+  fs::last_write_time(pre/"ReimsGraphics-aaaa.rom",now-std::chrono::hours(2));
+  fs::last_write_time(pre/"ReimsGraphics-bbbb.rom",now-std::chrono::hours(1));
+  CHECK(lsm::core::resolve_reims_rom_path(rom_root.string())==(pre/"ReimsGraphics-bbbb.rom").string());
+  lsm::core::VmConfig rc=cfg;
+  rc.reims_rom_path=lsm::core::resolve_reims_rom_path(rom_root.string());
+  std::string rj;for(auto&a:vm.build_qemu_argv(rc))rj+=a+" ";
+  CHECK(rj.find("romfile="+(pre/"ReimsGraphics-bbbb.rom").string())!=std::string::npos);}
  // Window-following resolution: auto (default) + a local QEMU
  // window backend gives way to -display none so the reims device
  // opens its own window (the guest follows its size); a fixed
