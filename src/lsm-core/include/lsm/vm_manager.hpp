@@ -1,7 +1,9 @@
 #pragma once
 #include "lsm/paths.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace lsm::core {
@@ -18,6 +20,39 @@ enum class VmState {
     Crashed,
 };
 
+
+// reims-ctl embeds the graphics option ROM and writes it out as
+// ReimsGraphics-<content-hash>.rom under prebuilt/ when it first
+// starts a VM, so the file name changes whenever the ROM does. A
+// hard-coded hash silently stops matching after a reims update and
+// the direct-QEMU path then launches without romfile=. Resolve the
+// newest hashed ROM instead, falling back to the unhashed name an
+// install may carry before reims-ctl has ever run.
+inline std::string resolve_reims_rom_path(const std::string& root) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(root) / "runtime" / "reims-ctl" / "prebuilt";
+    std::error_code ec;
+    fs::path best;
+    fs::file_time_type best_time{};
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("ReimsGraphics-", 0) != 0 ||
+            name.size() < 4 || name.substr(name.size() - 4) != ".rom")
+            continue;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec)) continue;
+        const auto t = entry.last_write_time(fec);
+        if (fec) continue;
+        if (best.empty() || t > best_time ||
+            (t == best_time && name > best.filename().string())) {
+            best = entry.path();
+            best_time = t;
+        }
+    }
+    if (!best.empty()) return best.string();
+    return (dir / "ReimsGraphics.rom").string();
+}
+
 struct VmConfig {
 #ifdef _WIN32
     std::string name = "wsm-default";
@@ -30,7 +65,7 @@ struct VmConfig {
     std::string ovmf_vars_path = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\OVMF_VARS.fd";
     std::string opencore_disk = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\opencore.qcow2";
     std::string system_disk = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\vms\\lsm-default\\disk.qcow2";
-    std::string reims_rom_path = lsm::core::resolve_lsm_root() + "\\runtime\\reims-ctl\\prebuilt\\ReimsGraphics-4da5fbb5f7090a4f.rom";
+    std::string reims_rom_path = resolve_reims_rom_path(resolve_lsm_root());
     std::string shared_dir = lsm::core::resolve_lsm_root() + "\\fs";
     std::string log_dir = lsm::core::resolve_lsm_root() + "\\logs";
 #else
@@ -39,7 +74,7 @@ struct VmConfig {
     std::string ovmf_vars_path = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/OVMF_VARS.fd";
     std::string opencore_disk = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/opencore.qcow2";
     std::string system_disk = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/disk.qcow2";
-    std::string reims_rom_path = lsm::core::resolve_lsm_root() + "/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
+    std::string reims_rom_path = resolve_reims_rom_path(resolve_lsm_root());
     std::string shared_dir = lsm::core::resolve_lsm_root() + "/fs";
     std::string log_dir = lsm::core::resolve_lsm_root() + "/logs";
     std::string qmp_socket = lsm::core::resolve_vm_dir(lsm::core::resolve_lsm_root()) + "/qmp.sock";

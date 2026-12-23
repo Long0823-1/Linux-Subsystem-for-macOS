@@ -307,7 +307,7 @@ struct Daemon{
    {std::string vd=(fs::path(root)/"runtime"/"reims-ctl"/"vms"/cfg.name).string();cfg.ovmf_code_path=vd+"/OVMF_CODE.fd";cfg.ovmf_vars_path=vd+"/OVMF_VARS.fd";
     cfg.opencore_disk=vd+"/opencore.qcow2";cfg.system_disk=vd+"/disk.qcow2";cfg.qmp_socket=vd+"/qmp.sock";
     cfg.qemu_binary=root+"/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64";
-    cfg.reims_rom_path=root+"/runtime/reims-ctl/prebuilt/ReimsGraphics-4da5fbb5f7090a4f.rom";
+    cfg.reims_rom_path=lsm::core::resolve_reims_rom_path(root);
     cfg.shared_dir=root+"/fs";cfg.log_dir=root+"/logs";}
    // Legacy VM profile: vm.toml `os = "<catalog id>"` selects the
    // verified legacy hardware (docs/LEGACY_MACOS.md): e1000 NIC
